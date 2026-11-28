@@ -62,7 +62,29 @@ done && : >checksums.txt)
 
 # --- server ------------------------------------------------------------------------------
 port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$work/srv" >/dev/null 2>&1 &
+# http.server plus one redirect, /releases/latest -> /releases/tag/v$ver, as github.com does.
+cat >"$work/server.py" <<PY
+import functools, http.server, sys
+class H(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _redir(self):
+        if self.path == "/releases/latest":
+            self.send_response(302)
+            self.send_header("Location", "http://127.0.0.1:$port/releases/tag/v$ver")
+            self.end_headers()
+            return True
+        if self.path.startswith("/releases/tag/"):
+            self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers()
+            if self.command == "GET": self.wfile.write(b"ok")
+            return True
+        return False
+    def do_GET(self):
+        if not self._redir(): super().do_GET()
+    def do_HEAD(self):
+        if not self._redir(): super().do_HEAD()
+http.server.ThreadingHTTPServer(("127.0.0.1", $port), functools.partial(H, directory=sys.argv[1])).serve_forever()
+PY
+python3 "$work/server.py" "$work/srv" >/dev/null 2>&1 &
 server_pid=$!
 i=0
 until python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$port/latest.json')" 2>/dev/null; do
@@ -88,6 +110,7 @@ run() {
 	dest="$work/bin-$name"
 	rm -rf "$dest"
 	env WORMHOLE_RS_BASE_URL="$base/download" WORMHOLE_RS_API_URL="$base/latest.json" \
+		WORMHOLE_RS_LATEST_URL="$base/releases/latest" \
 		WORMHOLE_RS_INSTALL_DIR="$dest" WORMHOLE_RS_NO_SUDO=1 "$@" >"$work/out" 2>&1
 }
 
@@ -113,6 +136,24 @@ for dl in $downloaders; do
 		grep -q "signature: not checked" "$work/out" && grep -q "sha256:    ok" "$work/out"; then
 		ok "$t latest release installs, sha256 checked, cosign absent noted"
 	else bad "$t latest release installs"; fi
+
+	if run "redirect-$dl" PATH="$nocosign_path" WORMHOLE_RS_DOWNLOADER="$dl" \
+		WORMHOLE_RS_API_URL="$base/no-api" sh "$script" &&
+		[ -x "$work/bin-redirect-$dl/wormhole-rs" ]; then
+		ok "$t latest found from the /releases/latest redirect (API unreachable)"
+	else bad "$t latest from redirect"; fi
+
+	if run "apifallback-$dl" PATH="$nocosign_path" WORMHOLE_RS_DOWNLOADER="$dl" \
+		WORMHOLE_RS_LATEST_URL="$base/no-redirect" sh "$script" &&
+		[ -x "$work/bin-apifallback-$dl/wormhole-rs" ]; then
+		ok "$t latest falls back to the API when the redirect fails"
+	else bad "$t latest falls back to the API"; fi
+
+	if ! run "nolatest-$dl" PATH="$nocosign_path" WORMHOLE_RS_DOWNLOADER="$dl" \
+		WORMHOLE_RS_LATEST_URL="$base/no-redirect" WORMHOLE_RS_API_URL="$base/no-api" sh "$script" &&
+		grep -q "could not find the latest release" "$work/out"; then
+		ok "$t neither redirect nor API: clear error"
+	else bad "$t neither redirect nor API"; fi
 
 	if run "pinned-$dl" PATH="$nocosign_path" WORMHOLE_RS_DOWNLOADER="$dl" sh "$script" --version "v$ver" &&
 		[ -x "$work/bin-pinned-$dl/wormhole-rs" ]; then
@@ -159,7 +200,7 @@ mkdir -p "$work/bin-replace"
 printf '#!/bin/sh\necho old\n' >"$work/bin-replace/wormhole-rs"
 chmod 755 "$work/bin-replace/wormhole-rs"
 if env WORMHOLE_RS_BASE_URL="$base/download" WORMHOLE_RS_API_URL="$base/latest.json" \
-	WORMHOLE_RS_INSTALL_DIR="$work/bin-replace" PATH="$nocosign_path" sh "$script" >"$work/out" 2>&1 &&
+	WORMHOLE_RS_LATEST_URL="$base/releases/latest" WORMHOLE_RS_INSTALL_DIR="$work/bin-replace" PATH="$nocosign_path" sh "$script" >"$work/out" 2>&1 &&
 	"$work/bin-replace/wormhole-rs" | grep -q "$ver" &&
 	grep -q "is not on your PATH" "$work/out" &&
 	[ -z "$(find "$work/bin-replace" -name '.wormhole-rs.new.*')" ]; then
@@ -178,7 +219,7 @@ if [ "$(id -u)" != 0 ]; then
 	mkdir -p "$work/ro"
 	chmod 555 "$work/ro"
 	if ! env WORMHOLE_RS_BASE_URL="$base/download" WORMHOLE_RS_API_URL="$base/latest.json" \
-		WORMHOLE_RS_INSTALL_DIR="$work/ro/bin" PATH="$nocosign_path" sh "$script" --no-sudo >"$work/out" 2>&1 &&
+		WORMHOLE_RS_LATEST_URL="$base/releases/latest" WORMHOLE_RS_INSTALL_DIR="$work/ro/bin" PATH="$nocosign_path" sh "$script" --no-sudo >"$work/out" 2>&1 &&
 		grep -q "not writable" "$work/out"; then
 		ok "unwritable dir with --no-sudo fails clearly"
 	else bad "unwritable dir with --no-sudo fails clearly"; fi

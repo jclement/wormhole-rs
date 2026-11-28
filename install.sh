@@ -24,6 +24,7 @@ set -eu
 REPO="jclement/wormhole-rs"
 # Overridable so tests can serve a fake release from a local directory.
 BASE_URL="${WORMHOLE_RS_BASE_URL:-https://github.com/$REPO/releases/download}"
+LATEST_URL="${WORMHOLE_RS_LATEST_URL:-https://github.com/$REPO/releases/latest}"
 API_URL="${WORMHOLE_RS_API_URL:-https://api.github.com/repos/$REPO/releases/latest}"
 
 say() { printf '%s\n' "$*" >&2; }
@@ -40,18 +41,35 @@ usage() {
 
 # fetch URL FILE: download URL to FILE (FILE "-" writes stdout). WORMHOLE_RS_DOWNLOADER
 # forces one tool, for tests.
-fetch() {
-	downloader="${WORMHOLE_RS_DOWNLOADER:-}"
-	if [ -z "$downloader" ]; then
-		if have curl; then downloader=curl; elif have wget; then downloader=wget; else
-			die "need curl or wget to download"
-		fi
+pick_downloader() {
+	if [ -n "${WORMHOLE_RS_DOWNLOADER:-}" ]; then
+		printf '%s\n' "$WORMHOLE_RS_DOWNLOADER"
+	elif have curl; then
+		echo curl
+	elif have wget; then
+		echo wget
+	else
+		die "need curl or wget to download"
 	fi
+}
+
+fetch() {
+	downloader=$(pick_downloader)
 	case "$downloader" in
 	curl) curl -fsSL --proto '=https,http' --retry 3 -o "$2" "$1" ;;
 	wget) wget -q -O "$2" "$1" ;;
 	*) die "unknown downloader '$downloader'" ;;
 	esac
+}
+
+# final_url URL: where URL redirects to (printed), without downloading the page.
+final_url() {
+	if [ "$(pick_downloader)" = curl ]; then
+		curl -fsSIL --proto '=https,http' -o /dev/null -w '%{url_effective}' "$1"
+	else
+		# GNU and busybox wget both print each hop's headers with -S; the last Location wins.
+		wget -S --spider "$1" 2>&1 | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
+	fi
 }
 
 sha256_of() {
@@ -95,9 +113,19 @@ detect_platform() {
 	printf '%s_%s\n' "$os" "$arch"
 }
 
-# The latest release's version, without the leading v.
+# The latest release's version, without the leading v. github.com/…/releases/latest redirects
+# to …/releases/tag/vX.Y.Z and is not rate-limited; the API is (60 an hour per IP, which a
+# shared NAT or CI runner exhausts), so it is only the fallback.
 latest_version() {
-	json=$(fetch "$API_URL" -) || die "could not ask GitHub for the latest release ($API_URL)"
+	url=$(final_url "$LATEST_URL" 2>/dev/null || true)
+	case "$url" in
+	*/releases/tag/?*)
+		tag=${url##*/releases/tag/}
+		printf '%s\n' "${tag#v}"
+		return 0
+		;;
+	esac
+	json=$(fetch "$API_URL" -) || die "could not find the latest release (via $LATEST_URL or $API_URL)"
 	tag=$(printf '%s\n' "$json" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
 	[ -n "$tag" ] || die "could not find the latest release's tag in GitHub's answer"
 	printf '%s\n' "${tag#v}"

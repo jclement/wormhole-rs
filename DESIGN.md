@@ -616,7 +616,8 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
    header) checks the core layer alone against a real local Python mailbox server and the Python
    CLI: text both ways, matching verifier, wrong code.
 4. **install.sh** (`mise run test:install`; `tests/install/run.sh`): a fake release served
-   from a temp dir by python3's http.server. Latest and pinned installs with curl and with
+   from a temp dir by python3's http.server, with github.com's `/releases/latest` redirect.
+   Latest (via the redirect, and via the API fallback) and pinned installs with curl and with
    wget, a tampered archive, an archive missing from `checksums.txt`, a nonexistent release,
    malformed versions and options, cosign accepting (exact identity checked) and rejecting,
    replacing an existing binary, PATH hints, and an unwritable directory. CI runs it under
@@ -665,14 +666,17 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
    crypto provider at all. The tar reader is our own (~60 lines) rather than the `tar` crate.
 11. **`install.sh` for curl-to-shell installs** (Jeff, 2026-11-28). For machines with neither
    Homebrew nor mise. POSIX `sh`, wrapped in one `main` called on the last line so a truncated
-   download runs nothing. It resolves "latest" through the GitHub API (`tag_name`) rather than
-   the `/releases/latest` redirect, because busybox wget cannot show a redirect target. It
+   download runs nothing. It resolves "latest" from where `github.com/…/releases/latest`
+   redirects (curl's `url_effective`; `wget -S --spider` on GNU and busybox), falling back to
+   the API's `tag_name`: the API allows 60 unauthenticated requests an hour per IP, and the
+   first CI run got 403 from shared runner IPs, as users behind a shared NAT would. It
    verifies the SHA-256 against `checksums.txt` always and the cosign bundle when `cosign` is
    on PATH, with `--certificate-identity` pinned to `ci.yml@refs/tags/v<version>` exactly, so
    a branch build or another tag's signature fails. That is opportunistic, not required:
    requiring cosign would make the script useless on the bare machines it exists for, and the
    SHA-256 check over TLS is the same assurance `wormhole-rs update` gives (decision 10).
-   `WORMHOLE_RS_BASE_URL`, `WORMHOLE_RS_API_URL` and `WORMHOLE_RS_DOWNLOADER` exist for the
+   `WORMHOLE_RS_BASE_URL`, `WORMHOLE_RS_LATEST_URL`, `WORMHOLE_RS_API_URL` and
+   `WORMHOLE_RS_DOWNLOADER` exist for the
    offline tests (`tests/install/run.sh`), which serve a fake release with stub binaries and
    put a fake `cosign` on PATH to exercise both signature outcomes.
 
