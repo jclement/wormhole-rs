@@ -29,6 +29,7 @@ use std::time::Duration;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+pub(crate) use connect::Listeners;
 pub use connect::Transit;
 pub use hints::{
     DirectHint, Hint, HintParseError, RelayHint, TransitMessage, parse_tcp_hint_string,

@@ -20,11 +20,16 @@
 //!
 //! The behaviour follows upstream's state machines (`_boss.py`, `_key.py`, `_receive.py`,
 //! `_mailbox.py`, `_nameplate.py`), simplified to the straight line a CLI needs: no
-//! reconnection (a lost server connection is an error), no journal, no dilation yet.
+//! reconnection (a lost server connection is an error), no journal.
+//!
+//! Dilation (`crate::dilation`) needs three small hooks here, mirroring `_boss.py`: extra
+//! top-level keys in our version message (`can-dilate`, `dilation-abilities`), the peer's whole
+//! version object, and an ordered stream of `dilate-N` phases beside the numbered application
+//! phases ([`Wormhole::send_dilate`], [`Wormhole::receive_any`]).
 
 use std::collections::BTreeMap;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 
 use super::crypto::{self, KEY_LENGTH};
@@ -61,7 +66,8 @@ impl Mood {
     }
 }
 
-/// Connection settings. `app_versions` is sent (encrypted) in the "version" phase.
+/// Connection settings. `app_versions` (and any `wormhole_versions`) are sent, encrypted, in
+/// the "version" phase.
 #[derive(Debug, Clone)]
 pub struct WormholeConfig {
     /// Websocket URL of the mailbox server, e.g. `ws://relay.magic-wormhole.io:4000/v1`.
@@ -70,6 +76,11 @@ pub struct WormholeConfig {
     pub appid: String,
     /// Application capabilities sent to the peer as `{"app_versions": ...}`.
     pub app_versions: Value,
+    /// Wormhole-level capabilities sent beside `app_versions` at the top level of the version
+    /// message. Empty unless dilation is enabled, when it holds Python's `can-dilate` and
+    /// `dilation-abilities` (see `crate::dilation::enable`). An `app_versions` key here is
+    /// ignored: the field above wins.
+    pub wormhole_versions: Map<String, Value>,
 }
 
 impl WormholeConfig {
@@ -80,8 +91,18 @@ impl WormholeConfig {
             mailbox_url: mailbox_url.into(),
             appid: crate::APPID.to_owned(),
             app_versions: json!({}),
+            wormhole_versions: Map::new(),
         }
     }
+}
+
+/// One in-order message from the peer, from [`Wormhole::receive_any`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Incoming {
+    /// The next numbered application message, decoded from JSON.
+    App(Value),
+    /// The plaintext of the next `dilate-N` message, for the dilation layer.
+    Dilate(Vec<u8>),
 }
 
 /// Everything that can end a wormhole early.
@@ -246,12 +267,14 @@ impl PendingWormhole {
             code,
             key,
             peer_versions: Value::Null,
+            peer_wormhole_versions: Value::Null,
             next_tx_phase: 0,
+            next_dilate_phase: 0,
             inbox: Inbox::default(),
             failed: None,
         };
         match wormhole
-            .confirm(&nameplate, &config.app_versions, early)
+            .confirm(&nameplate, &version_body(&config), early)
             .await
         {
             Ok(()) => Ok(Some(wormhole)),
@@ -330,7 +353,11 @@ pub struct Wormhole {
     code: String,
     key: [u8; KEY_LENGTH],
     peer_versions: Value,
+    /// The peer's whole version object (`app_versions` plus wormhole-level keys).
+    peer_wormhole_versions: Value,
     next_tx_phase: u64,
+    /// The next `dilate-N` phase number we send.
+    next_dilate_phase: u64,
     inbox: Inbox,
     /// Set once the wormhole has failed (and been torn down); later calls repeat it.
     failed: Option<WormholeError>,
@@ -387,13 +414,51 @@ impl Wormhole {
     /// Duplicates are dropped and early messages held until their turn. Waits indefinitely
     /// (the peer may be slow); the future is cancel-safe. A message that fails to decrypt
     /// tears the wormhole down with mood "scary" and returns [`WormholeError::WrongCode`].
+    /// `dilate-N` messages that arrive meanwhile are kept for [`Wormhole::receive_any`].
     pub async fn receive_json(&mut self) -> Result<Value, WormholeError> {
+        loop {
+            if let Incoming::App(value) = self.receive_filtered(false).await? {
+                return Ok(value);
+            }
+        }
+    }
+
+    /// Like [`Wormhole::receive_json`], but also returns the next in-order `dilate-N`
+    /// plaintext, whichever is ready first. The two streams are ordered independently, as
+    /// upstream's `_boss.py` orders them. Cancel-safe.
+    pub async fn receive_any(&mut self) -> Result<Incoming, WormholeError> {
+        self.receive_filtered(true).await
+    }
+
+    /// Encrypts and sends `plaintext` as the next `dilate-N` phase (`dilate-0`, `dilate-1`,
+    /// ... counted separately from application phases).
+    pub async fn send_dilate(&mut self, plaintext: &[u8]) -> Result<(), WormholeError> {
+        self.check_usable()?;
+        let phase = format!("dilate-{}", self.next_dilate_phase);
+        let sealed = crypto::seal(
+            &crypto::derive_phase_key(&self.key, &self.side, &phase),
+            plaintext,
+        );
+        self.mailbox.add(&phase, &sealed).await?;
+        self.next_dilate_phase += 1;
+        Ok(())
+    }
+
+    /// The receive loop behind [`Wormhole::receive_json`] and [`Wormhole::receive_any`]:
+    /// returns the next ready application message, or (when `dilate` is set) the next ready
+    /// dilation message, reading from the mailbox until one is ready.
+    async fn receive_filtered(&mut self, dilate: bool) -> Result<Incoming, WormholeError> {
         self.check_usable()?;
         loop {
             if let Some(plaintext) = self.inbox.pop_next() {
-                return serde_json::from_slice(&plaintext).map_err(|err| {
-                    WormholeError::Protocol(format!("peer message is not JSON: {err}"))
-                });
+                return serde_json::from_slice(&plaintext)
+                    .map(Incoming::App)
+                    .map_err(|err| {
+                        WormholeError::Protocol(format!("peer message is not JSON: {err}"))
+                    });
+            }
+            if dilate && let Some(plaintext) = self.inbox.pop_next_dilate() {
+                return Ok(Incoming::Dilate(plaintext));
             }
             let message = self.mailbox.next_message().await?;
             if let Err(err) = self.inbox.absorb(&self.key, message) {
@@ -414,6 +479,12 @@ impl Wormhole {
     /// The peer's decrypted `app_versions` from the version phase (`{}` if it sent none).
     pub fn peer_versions(&self) -> &Value {
         &self.peer_versions
+    }
+
+    /// The peer's whole decrypted version object: `app_versions` plus wormhole-level keys
+    /// such as `can-dilate`. Always a JSON object.
+    pub fn peer_wormhole_versions(&self) -> &Value {
+        &self.peer_wormhole_versions
     }
 
     /// The verifier: a hash of the shared key both sides compute identically. Its lowercase
@@ -448,13 +519,13 @@ impl Wormhole {
     async fn confirm(
         &mut self,
         nameplate: &str,
-        app_versions: &Value,
+        body: &Value,
         early: Vec<PeerMessage>,
     ) -> Result<(), WormholeError> {
         // Upstream releases the nameplate as soon as the peer is heard from, so the short
         // number can be reused while a long transfer runs.
         self.mailbox.release(nameplate).await?;
-        let body = json!({ "app_versions": app_versions }).to_string();
+        let body = body.to_string();
         let key = crypto::derive_phase_key(&self.key, &self.side, "version");
         self.mailbox
             .add("version", &crypto::seal(&key, body.as_bytes()))
@@ -492,6 +563,7 @@ impl Wormhole {
             .get("app_versions")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        self.peer_wormhole_versions = versions;
         Ok(())
     }
 
@@ -511,6 +583,13 @@ impl Wormhole {
     }
 }
 
+/// Our version message: the wormhole-level keys, then `app_versions` (which always wins).
+fn version_body(config: &WormholeConfig) -> Value {
+    let mut body = config.wormhole_versions.clone();
+    body.insert("app_versions".into(), config.app_versions.clone());
+    Value::Object(body)
+}
+
 // ---- Ordering ----
 
 /// The receive-side reorder buffer: decrypted application messages waiting for their turn,
@@ -522,38 +601,53 @@ struct Inbox {
     next_phase: u64,
     /// Decrypted messages for phases at or after `next_phase`.
     waiting: BTreeMap<u64, Vec<u8>>,
+    /// The same pair for the separately numbered `dilate-N` phases.
+    next_dilate: u64,
+    waiting_dilate: BTreeMap<u64, Vec<u8>>,
 }
 
 impl Inbox {
-    /// Files one peer message. Numeric phases are decrypted with `key` and buffered; other
-    /// phases (a late "version", future "dilate-N") are ignored, as upstream ignores
-    /// unrecognised phases. Fails with `WrongCode` if the message does not decrypt.
+    /// Files one peer message. Numeric phases and `dilate-N` phases are decrypted with `key`
+    /// and buffered in their own queues; other phases (a late "version", anything unknown)
+    /// are ignored, as upstream ignores unrecognised phases. Fails with `WrongCode` if the
+    /// message does not decrypt.
     fn absorb(
         &mut self,
         key: &[u8; KEY_LENGTH],
         message: PeerMessage,
     ) -> Result<(), WormholeError> {
-        let Some(number) = parse_app_phase(&message.phase)? else {
+        let (next, waiting, number) = if let Some(number) = parse_app_phase(&message.phase)? {
+            (self.next_phase, &mut self.waiting, number)
+        } else if let Some(number) = parse_dilate_phase(&message.phase)? {
+            (self.next_dilate, &mut self.waiting_dilate, number)
+        } else {
             return Ok(());
         };
-        if number < self.next_phase || self.waiting.contains_key(&number) {
+        if number < next || waiting.contains_key(&number) {
             return Ok(()); // a duplicate under a different spelling, e.g. "01"
         }
-        if number - self.next_phase >= MAX_PHASE_LOOKAHEAD {
+        if number - next >= MAX_PHASE_LOOKAHEAD {
             return Err(WormholeError::Protocol(format!(
-                "peer phase {number} is too far ahead of {}",
-                self.next_phase
+                "peer phase {:?} is too far ahead of {next}",
+                message.phase
             )));
         }
         let plaintext = decrypt(key, &message)?;
-        self.waiting.insert(number, plaintext);
+        waiting.insert(number, plaintext);
         Ok(())
     }
 
-    /// The next in-order plaintext, if it has arrived.
+    /// The next in-order application plaintext, if it has arrived.
     fn pop_next(&mut self) -> Option<Vec<u8>> {
         let plaintext = self.waiting.remove(&self.next_phase)?;
         self.next_phase += 1;
+        Some(plaintext)
+    }
+
+    /// The next in-order `dilate-N` plaintext, if it has arrived.
+    fn pop_next_dilate(&mut self) -> Option<Vec<u8>> {
+        let plaintext = self.waiting_dilate.remove(&self.next_dilate)?;
+        self.next_dilate += 1;
         Some(plaintext)
     }
 }
@@ -574,6 +668,15 @@ fn parse_app_phase(phase: &str) -> Result<Option<u64>, WormholeError> {
         .parse()
         .map(Some)
         .map_err(|_| WormholeError::Protocol(format!("peer phase {phase:?} is out of range")))
+}
+
+/// `Some(n)` for a dilation phase (`^dilate-(\d+)$`, upstream's `_boss.py` pattern), `None`
+/// for any other phase.
+fn parse_dilate_phase(phase: &str) -> Result<Option<u64>, WormholeError> {
+    match phase.strip_prefix("dilate-") {
+        Some(number) => parse_app_phase(number),
+        None => Ok(None),
+    }
 }
 
 #[cfg(test)]
@@ -675,13 +778,78 @@ mod tests {
             inbox.absorb(&key, far),
             Err(WormholeError::Protocol(_))
         ));
-        // Ignored phases are never decrypted, so garbage in them is harmless.
+        // Unknown phases are never decrypted, so garbage in them is harmless...
         let junk = PeerMessage {
             side: "aa".into(),
-            phase: "dilate-0".into(),
+            phase: "future-0".into(),
             body: vec![1],
         };
-        inbox.absorb(&key, junk).unwrap();
+        inbox.absorb(&key, junk.clone()).unwrap();
+        // ...but dilation phases are decrypted like application phases.
+        let junk = PeerMessage {
+            phase: "dilate-0".into(),
+            ..junk
+        };
+        assert!(matches!(
+            inbox.absorb(&key, junk),
+            Err(WormholeError::WrongCode)
+        ));
+        let far = sealed(&key, "aa", &format!("dilate-{MAX_PHASE_LOOKAHEAD}"), b"x");
+        assert!(matches!(
+            inbox.absorb(&key, far),
+            Err(WormholeError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn dilate_phases_are_a_separate_ordered_stream() {
+        let key = [3u8; 32];
+        let mut inbox = Inbox::default();
+        for phase in [
+            "dilate-1",
+            "0",
+            "dilate-0",
+            "dilate-1",
+            "dilate-01",
+            "1",
+            "dilate-2",
+        ] {
+            inbox
+                .absorb(&key, sealed(&key, "aa", phase, phase.as_bytes()))
+                .unwrap();
+        }
+        assert_eq!(inbox.pop_next_dilate().unwrap(), b"dilate-0");
+        assert_eq!(inbox.pop_next_dilate().unwrap(), b"dilate-1");
+        assert_eq!(inbox.pop_next_dilate().unwrap(), b"dilate-2");
+        assert_eq!(inbox.pop_next_dilate(), None);
+        assert_eq!(inbox.pop_next().unwrap(), b"0");
+        assert_eq!(inbox.pop_next().unwrap(), b"1");
+    }
+
+    #[test]
+    fn dilate_phase_names_follow_upstreams_pattern() {
+        assert_eq!(parse_dilate_phase("dilate-0").unwrap(), Some(0));
+        assert_eq!(parse_dilate_phase("dilate-17").unwrap(), Some(17));
+        assert_eq!(parse_dilate_phase("dilate-").unwrap(), None);
+        assert_eq!(parse_dilate_phase("dilate--1").unwrap(), None);
+        assert_eq!(parse_dilate_phase("DILATE-1").unwrap(), None);
+        assert_eq!(parse_dilate_phase("0").unwrap(), None);
+    }
+
+    #[test]
+    fn version_body_puts_wormhole_keys_beside_app_versions() {
+        let mut config = WormholeConfig::new("ws://example/v1");
+        config.app_versions = json!({"x": 1});
+        config
+            .wormhole_versions
+            .insert("can-dilate".into(), json!(["ged"]));
+        config
+            .wormhole_versions
+            .insert("app_versions".into(), json!("overridden"));
+        assert_eq!(
+            version_body(&config),
+            json!({"can-dilate": ["ged"], "app_versions": {"x": 1}})
+        );
     }
 
     #[test]
@@ -689,6 +857,7 @@ mod tests {
         let config = WormholeConfig::new("ws://example/v1");
         assert_eq!(config.appid, crate::APPID);
         assert_eq!(config.app_versions, json!({}));
+        assert!(config.wormhole_versions.is_empty());
     }
 
     /// An RNG that replays fixed bytes, so SPAKE2 can be checked against Python's vectors.

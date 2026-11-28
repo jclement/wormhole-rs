@@ -197,8 +197,9 @@ impl Transit {
 /// stranger. This was the intermittent 30 s interop failure: Python dialled our
 /// `127.0.0.1:P` hint and got `HTTP/1.1 400 Bad Request` from a local web server. A real
 /// IPv4 socket gets the kernel's full IPv4 conflict check.
+/// Our listening sockets. `pub(crate)` so the dilation connector can reuse them.
 #[derive(Debug)]
-struct Listeners {
+pub(crate) struct Listeners {
     v4: TcpListener,
     v4_port: u16,
     v6: Option<TcpListener>,
@@ -209,7 +210,7 @@ impl Listeners {
     /// Binds the IPv4 listener on `port` (0 = ephemeral; tests pass a fixed port) and, best
     /// effort, an IPv6-only listener on an ephemeral port of its own (its port need not match:
     /// each hint carries its port).
-    fn bind(port: u16) -> Result<Listeners, TransitError> {
+    pub(crate) fn bind(port: u16) -> Result<Listeners, TransitError> {
         let open = |e| TransitError::io("opening a listening socket", e);
         let v4 = bind_socket(
             Domain::IPV4,
@@ -230,8 +231,13 @@ impl Listeners {
         })
     }
 
+    /// Whether the IPv6 listener exists (the host has IPv6).
+    pub(crate) fn has_ipv6(&self) -> bool {
+        self.v6_port.is_some()
+    }
+
     /// The port a hint for `ip` should carry, or `None` if we cannot accept that family.
-    fn port_for(&self, ip: IpAddr) -> Option<u16> {
+    pub(crate) fn port_for(&self, ip: IpAddr) -> Option<u16> {
         match ip {
             IpAddr::V4(_) => Some(self.v4_port),
             IpAddr::V6(_) => self.v6_port,
@@ -239,7 +245,7 @@ impl Listeners {
     }
 
     /// Accepts from whichever listener has a connection first.
-    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+    pub(crate) async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
         match &self.v6 {
             Some(v6) => tokio::select! {
                 accepted = self.v4.accept() => accepted,

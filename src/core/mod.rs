@@ -6,4 +6,6 @@ pub mod mailbox;
 pub mod wordlist;
 mod wormhole;
 
-pub use wormhole::{Mood, PendingWormhole, Rendezvous, Wormhole, WormholeConfig, WormholeError};
+pub use wormhole::{
+    Incoming, Mood, PendingWormhole, Rendezvous, Wormhole, WormholeConfig, WormholeError,
+};
