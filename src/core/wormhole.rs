@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use unicode_normalization::UnicodeNormalization;
 
 use super::crypto::{self, KEY_LENGTH};
 use super::mailbox::{MailboxClient, PeerMessage, Welcome, random_side};
@@ -169,8 +170,8 @@ impl PendingWormhole {
         let mailbox_id = mailbox.claim(&nameplate).await?;
         mailbox.open(&mailbox_id).await?;
         let (spake, outbound) = Spake2::<Ed25519Group>::start_symmetric(
-            &Password::new(code.as_bytes()),
-            &Identity::new(config.appid.as_bytes()),
+            &Password::new(to_bytes(&code)),
+            &Identity::new(&to_bytes(&config.appid)),
         );
         let body = json!({ "pake_v1": hex::encode(outbound) }).to_string();
         mailbox.add("pake", body.as_bytes()).await?;
@@ -275,6 +276,14 @@ async fn await_pake(
         }
         early.push(message);
     }
+}
+
+/// Upstream's `util.to_bytes`: the NFC-normalised UTF-8 of `text`. Python applies it to the
+/// code and appid before SPAKE2 and to every `derive_key` purpose, so a code typed with a
+/// decomposed accent ("cafe\u{301}") is the same password as the composed one ("caf\u{e9}").
+/// ASCII (every generated code) is unchanged.
+fn to_bytes(text: &str) -> Vec<u8> {
+    text.nfc().collect::<String>().into_bytes()
 }
 
 /// The close mood for a failure: "scary" when a message failed to decrypt, else "errory".
@@ -408,7 +417,7 @@ impl Wormhole {
     /// # Panics
     /// If `length` exceeds [`crypto::MAX_DERIVED_LENGTH`] (8160 bytes).
     pub fn derive_key(&self, purpose: &str, length: usize) -> Vec<u8> {
-        crypto::derive_key(&self.key, purpose.as_bytes(), length)
+        crypto::derive_key(&self.key, &to_bytes(purpose), length)
     }
 
     /// The peer's decrypted `app_versions` from the version phase (`{}` if it sent none).
@@ -606,14 +615,25 @@ mod tests {
         for case in all["spake2"].as_array().unwrap() {
             let entropy = hex::decode(case["rust_entropy"].as_str().unwrap()).unwrap();
             let (spake, ours) = Spake2::<Ed25519Group>::start_symmetric_with_rng(
-                &Password::new(case["code"].as_str().unwrap().as_bytes()),
-                &Identity::new(case["appid"].as_str().unwrap().as_bytes()),
+                &Password::new(to_bytes(case["code"].as_str().unwrap())),
+                &Identity::new(&to_bytes(case["appid"].as_str().unwrap())),
                 FixedRng(entropy),
             );
             assert_eq!(hex::encode(&ours), case["rust_msg"].as_str().unwrap());
             let body = json!({ "pake_v1": case["python_msg"] }).to_string();
             let key = finish_pake(spake, body.as_bytes()).unwrap();
             assert_eq!(hex::encode(key), case["key"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn to_bytes_matches_python_nfc() {
+        let all: Value =
+            serde_json::from_str(include_str!("../../tests/vectors/core_vectors.json")).unwrap();
+        for case in all["nfc"].as_array().unwrap() {
+            let input = hex::decode(case["input"].as_str().unwrap()).unwrap();
+            let text = String::from_utf8(input).unwrap();
+            assert_eq!(hex::encode(to_bytes(&text)), case["output"].as_str().unwrap());
         }
     }
 

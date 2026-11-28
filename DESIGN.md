@@ -61,8 +61,8 @@ A code is `<nameplate>-<word>-<word>[-...]`, e.g. `7-crossover-clockwork`. The n
 decimal string allocated by the server. Words come from the PGP wordlist: alternating between
 the **odd** (three-syllable) and **even** (two-syllable) lists. Copy the list and the
 alternation order from upstream `src/wormhole/_wordlist.py` exactly (tab completion and
-`--code-length` must behave like Python's). The **whole code string, as UTF-8**, is the SPAKE2
-password.
+`--code-length` must behave like Python's). The **whole code string, NFC-normalised, as UTF-8**,
+is the SPAKE2 password.
 
 ### Mailbox server protocol (websocket, JSON frames)
 Every client→server message carries `"type"` and a random `"id"` (2 random bytes in hex, as
@@ -92,9 +92,10 @@ runs one background task per connection that owns the socket (answers pings, sen
 
 ### Key exchange and phase encryption
 - SPAKE2 **symmetric** mode over Ed25519, identity = APPID bytes, password = code bytes
-  (`spake2::Spake2::<Ed25519Group>::start_symmetric`). Python NFC-normalises the code first;
-  generated codes are ASCII, so this only matters for hand-typed non-ASCII codes, which we pass
-  through unnormalised.
+  (`spake2::Spake2::<Ed25519Group>::start_symmetric`). Like Python's `util.to_bytes`, the code
+  and appid are NFC-normalised before they reach SPAKE2 (and so is every `derive_key` purpose),
+  so a hand-typed decomposed accent matches a composed one; generated codes are ASCII and
+  unaffected. Vectors with both spellings come from Python (`tests/vectors/core_gen_vectors.py`).
 - Phase `"pake"`: body = UTF-8 JSON `{"pake_v1": "<hex spake2 message>"}` (then hex for `add`).
 - Shared key `K` = SPAKE2 output (32 bytes).
 - `derive_key(K, purpose, len)` = HKDF-SHA256(ikm=K, salt=None, info=purpose).
