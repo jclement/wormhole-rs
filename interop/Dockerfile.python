@@ -1,0 +1,11 @@
+# The Python reference: client, mailbox server and transit relay, pinned.
+FROM python:3.12-slim
+# Python discovers its direct-transit addresses by running `ip`/`ifconfig`; without
+# iproute2 it only offers 127.0.0.1 and every transfer silently falls back to the relay.
+RUN apt-get update && apt-get install -y --no-install-recommends iproute2 && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir \
+      magic-wormhole==0.25.0 \
+      magic-wormhole-mailbox-server==0.8.0 \
+      magic-wormhole-transit-relay==0.5.0
+WORKDIR /work
+CMD ["sleep", "infinity"]

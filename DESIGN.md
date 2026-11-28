@@ -161,6 +161,17 @@ by a 30 s timeout. There is no reconnection: a lost mailbox connection is an `Io
 - `wormhole ssh invite|accept`: follow upstream `cli/cmd_ssh.py` (the message shape and
   authorized_keys handling), including its prompts and its refusal to proceed on oddities.
 
+## CLI contract
+
+Flags mirror the Python client so scripts and muscle memory carry over, and so the interop
+harness drives every implementation the same way: global `--relay-url`, `--transit-helper`
+(and the `WORMHOLE_RELAY_URL`/`WORMHOLE_TRANSIT_HELPER` env vars); `send [--code C]
+[--code-length N] [--text T|-] [--hide-progress] [-v/--verify] [--no-listen] [-0] [--qr] [WHAT]`;
+`receive [--accept-file] [-o PATH] [--only-text] [--allocate] [--hide-progress] [-v] [-0] [CODE]`;
+`ssh invite|accept`. In plain (non-TUI) mode the transit path line matches Python's exactly:
+`Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and `Receiving (...)..`, because
+the harness asserts on it.
+
 ## ui
 
 `transfer` reports progress through `ui::Event` on a channel; it never prints. The CLI picks
@@ -182,12 +193,17 @@ wormhole-william does not support it.
 2. **In-process integration** (`tests/`): a tiny mock mailbox server and transit relay inside
    the test process; full send/receive of text, file, and directory, wrong code, cancellation,
    direct-only and relay-only.
-3. **Interop** (`mise run test:interop`, docker): the Python mailbox server and transit relay,
-   and the Python and wormhole-william clients, sending each way across rs↔py and rs↔go, for
-   text, file, directory, relay-only, and wrong code. CI runs it on every push.
-   Before that harness existed, `tests/core_interop_python.rs` (ignored; needs
-   `WORMHOLE_PY_VENV`, see its header) proves the core layer against a real local Python mailbox
-   server and the Python CLI: text both ways, matching verifier, wrong code.
+3. **Interop** (`mise run test:interop`, docker; `interop/`): the pinned Python mailbox server
+   and transit relay, plus Python, wormhole-william and wormhole-rs client containers. Every
+   ordered pair sends text, a 5 MiB file and a nested directory, over a shared LAN (direct
+   transit asserted) and across isolated networks (relay asserted), plus a wrong-code case that
+   must fail on both ends without leaking. The servers also answer to the public hostnames
+   inside the compose networks, so nothing ever reaches the real servers. CI runs it on every
+   push. Gotcha: Python finds its direct-hint addresses by running `ip`/`ifconfig`; without
+   iproute2 in its image it offers only 127.0.0.1 and silently falls back to the relay.
+   Separately, `tests/core_interop_python.rs` (ignored; needs `WORMHOLE_PY_VENV`, see its
+   header) checks the core layer alone against a real local Python mailbox server and the Python
+   CLI: text both ways, matching verifier, wrong code.
 
 ## Key decisions
 

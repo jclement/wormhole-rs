@@ -1,0 +1,52 @@
+# Interop harness: private rendezvous + transit relay, and one client container per
+# implementation on two network layouts:
+#   *_direct_{a,b}  share the "lan" network, so direct TCP hints work (direct transit expected)
+#   *_relay_{a,b}   each sit on their own isolated network, so only the relay can join them
+name: wormhole-interop
+
+x-python: &python
+  build: { context: ., dockerfile: Dockerfile.python }
+  image: wormhole-interop-python
+x-go: &go
+  build: { context: ., dockerfile: Dockerfile.go }
+  image: wormhole-interop-go
+x-rs: &rs
+  build: { context: .., dockerfile: interop/Dockerfile.rs }
+  image: wormhole-interop-rs
+  profiles: ["rs"]
+
+services:
+  mailbox:
+    <<: *python
+    command: ["twistd", "-n", "wormhole-mailbox", "--port", "tcp:4000"]
+    # Answer as the public hostname too, so clients on built-in defaults stay local.
+    networks:
+      lan: { aliases: [relay.magic-wormhole.io] }
+      iso_a: { aliases: [relay.magic-wormhole.io] }
+      iso_b: { aliases: [relay.magic-wormhole.io] }
+  relay:
+    <<: *python
+    command: ["twistd", "-n", "transitrelay", "--port", "tcp:4001"]
+    # wormhole-william's CLI cannot set a transit relay; this alias makes its default local.
+    networks:
+      lan: { aliases: [transit.magic-wormhole.io] }
+      iso_a: { aliases: [transit.magic-wormhole.io] }
+      iso_b: { aliases: [transit.magic-wormhole.io] }
+
+  py_direct_a: { <<: *python, networks: [lan] }
+  go_direct_a: { <<: *go, networks: [lan] }
+  rs_direct_a: { <<: *rs, networks: [lan] }
+  py_direct_b: { <<: *python, networks: [lan] }
+  go_direct_b: { <<: *go, networks: [lan] }
+  rs_direct_b: { <<: *rs, networks: [lan] }
+  py_relay_a: { <<: *python, networks: [iso_a] }
+  go_relay_a: { <<: *go, networks: [iso_a] }
+  rs_relay_a: { <<: *rs, networks: [iso_a] }
+  py_relay_b: { <<: *python, networks: [iso_b] }
+  go_relay_b: { <<: *go, networks: [iso_b] }
+  rs_relay_b: { <<: *rs, networks: [iso_b] }
+
+networks:
+  lan: {}
+  iso_a: { internal: true }
+  iso_b: { internal: true }
