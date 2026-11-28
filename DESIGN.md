@@ -234,9 +234,11 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   Publication never clobbers unless overwriting was chosen: the kernel's no-replace rename
   (`renameat2(RENAME_NOREPLACE)` / macOS `renamex_np(RENAME_EXCL)`, via rustix) decides
   atomically; elsewhere files are hard-linked into place (atomic too) and unlinked from the
-  temp name. **Still racy**: a directory on a Unix other than Linux/macOS, or on a filesystem
-  without no-replace rename, is checked then renamed (on Windows the rename itself refuses to
-  replace anything for a directory).
+  temp name. A **directory** with no atomic no-replace rename (a Unix other than Linux/macOS,
+  or a filesystem that answers `EINVAL`/`ENOTSUP`, e.g. some network mounts) is refused with
+  an unsupported-operation error rather than checked then renamed, which could replace an
+  empty directory created in between (finding r2#8); on Windows the rename itself refuses to
+  replace anything for a directory.
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
   soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear.
