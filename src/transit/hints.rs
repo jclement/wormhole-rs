@@ -483,6 +483,26 @@ mod tests {
         );
     }
 
+    /// The interop harness found Python offering only 127.0.0.1 in slim containers because it
+    /// shells out to `ip`/`ifconfig`. We read the OS interface list directly: whenever this
+    /// host has a non-loopback IPv4 interface, at least one non-loopback hint must be offered.
+    #[test]
+    fn real_host_offers_a_non_loopback_hint_when_it_has_one() {
+        let interfaces = if_addrs::get_if_addrs().expect("the OS interface list is readable");
+        let has_external_v4 = interfaces
+            .iter()
+            .any(|i| matches!(i.ip(), IpAddr::V4(v4) if !v4.is_loopback()));
+        let offered = local_addresses(true);
+        if has_external_v4 {
+            assert!(
+                offered.iter().any(|ip| !ip.is_loopback()),
+                "interfaces {interfaces:?} but offered only {offered:?}"
+            );
+        } else {
+            assert_eq!(offered, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        }
+    }
+
     #[test]
     fn display_brackets_ipv6() {
         assert_eq!(DirectHint::new("::1", 5).to_string(), "tcp:[::1]:5");
