@@ -24,6 +24,9 @@ use std::path::{Component, Path};
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
 /// Mode for every file we create while staging: owner read/write only.
 pub const PRIVATE_FILE_MODE: u32 = 0o600;
+/// Random probe names tried before [`Beneath::default_dir_mode`] gives up.
+#[cfg(unix)]
+const PROBE_ATTEMPTS: usize = 16;
 
 /// An open directory that every operation stays beneath.
 #[derive(Debug)]
@@ -124,13 +127,25 @@ mod imp {
 
         /// The mode a plain `mkdir(0777)` gets here, i.e. `0777 & !umask`, found by making
         /// and removing a probe directory. Reading the umask directly would mean setting it,
-        /// which races with every other thread creating files.
+        /// which races with every other thread creating files. The probe name is random and
+        /// created exclusively (retried on a collision), so nothing already in the directory,
+        /// such as a peer's archive entry, can stand in for it (finding r2#7).
         pub fn default_dir_mode(&self) -> io::Result<u32> {
-            let probe = ".wormhole-umask-probe";
-            mkdirat(&self.root, probe, Mode::from_raw_mode(0o777))?;
-            let stat = statat(&self.root, probe, AtFlags::SYMLINK_NOFOLLOW);
-            let _ = rustix::fs::unlinkat(&self.root, probe, AtFlags::REMOVEDIR);
-            Ok(u32::from(stat?.st_mode as u16) & 0o777)
+            for _ in 0..PROBE_ATTEMPTS {
+                let probe = format!(".wormhole-umask-probe.{:016x}", rand::random::<u64>());
+                match mkdirat(&self.root, probe.as_str(), Mode::from_raw_mode(0o777)) {
+                    Ok(()) => {}
+                    Err(Errno::EXIST) => continue,
+                    Err(err) => return Err(err.into()),
+                }
+                let stat = statat(&self.root, probe.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+                let _ = rustix::fs::unlinkat(&self.root, probe.as_str(), AtFlags::REMOVEDIR);
+                return Ok(u32::from(stat?.st_mode as u16) & 0o777);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not find an unused name for the umask probe",
+            ))
         }
     }
 }

@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::beneath::Beneath;
+use super::beneath::{Beneath, PRIVATE_DIR_MODE};
 use super::temp::TempPath;
 
 /// Unix file-type bits of a zip entry's external attributes (`st_mode & S_IFMT`).
@@ -346,6 +346,9 @@ pub struct Extracted {
     file_modes: Vec<(PathBuf, u32)>,
     /// Every directory under the root, with the zip's mode if it had an entry for it.
     dir_modes: BTreeMap<PathBuf, Option<u32>>,
+    /// What a plain `mkdir` gets here (`0777 & !umask`), for the root and the directories
+    /// the zip did not describe. Probed before any peer entry exists (finding r2#7).
+    default_dir_mode: u32,
 }
 
 impl Extracted {
@@ -364,9 +367,10 @@ impl Extracted {
             root,
             file_modes,
             dir_modes,
+            default_dir_mode,
         } = self;
         temp.persist(target, false)?;
-        restore_modes(&root, &file_modes, &dir_modes);
+        restore_modes(&root, &file_modes, &dir_modes, default_dir_mode);
         Ok(())
     }
 }
@@ -377,11 +381,11 @@ fn restore_modes(
     root: &Beneath,
     file_modes: &[(PathBuf, u32)],
     dir_modes: &BTreeMap<PathBuf, Option<u32>>,
+    default: u32,
 ) {
     for (path, mode) in file_modes {
         let _ = root.set_mode(path, sanitize_mode(*mode));
     }
-    let default = root.default_dir_mode().unwrap_or(0o755);
     let mut dirs: Vec<_> = dir_modes.iter().collect();
     dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, mode) in dirs {
@@ -423,11 +427,15 @@ pub fn extract_zip(
         parent.display()
     )))?;
     let root = Beneath::open(temp.path()).map_err(io_err("opening the staging directory"))?;
+    // Probed now, while staging is still empty and ours alone. If probing fails, stay
+    // private: a tree that is too closed is fixable, one exposed to other users is not.
+    let default_dir_mode = root.default_dir_mode().unwrap_or(PRIVATE_DIR_MODE);
     let mut extracted = Extracted {
         temp,
         root,
         file_modes: Vec::new(),
         dir_modes: BTreeMap::new(),
+        default_dir_mode,
     };
     let mut files = 0u64;
     let mut bytes_left = limits.max_bytes;
@@ -1119,5 +1127,44 @@ mod tests {
         assert_eq!(mode_of(&dest.join("locked/inner")), default);
         assert_eq!(mode_of(&dest.join("locked/inner/x")), 0o644);
         assert_eq!(mode_of(&dest), default);
+    }
+
+    /// Finding r2#7: an archive entry named like the umask probe must not turn the published
+    /// tree world-readable. Runs in a child process under `umask 077` (changing the umask in
+    /// this multi-threaded test process would race the other tests): the root and implicit
+    /// directories must come out 0700, not the old 0755 fallback.
+    #[cfg(unix)]
+    #[test]
+    fn probe_named_entries_cannot_defeat_the_umask() {
+        const CHILD: &str = "WORMHOLE_UMASK_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("umask 077; exec \"$0\" --exact --nocapture \"$1\"")
+                .arg(exe)
+                .arg("transfer::zipdir::tests::probe_named_entries_cannot_defeat_the_umask")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the umask 077 child failed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("probe.zip");
+        let with = |mode| SimpleFileOptions::default().unix_permissions(mode);
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        zip.start_file(".wormhole-umask-probe", with(0o644))
+            .unwrap();
+        zip.write_all(b"p").unwrap();
+        zip.start_file("implicit/f", with(0o644)).unwrap();
+        zip.write_all(b"f").unwrap();
+        zip.finish().unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
+        let dest = tmp.path().join("tree");
+        out.publish(&dest).unwrap();
+        assert_eq!(mode_of(&dest), 0o700, "root");
+        assert_eq!(mode_of(&dest.join("implicit")), 0o700, "implicit directory");
+        assert_eq!(fs::read(dest.join(".wormhole-umask-probe")).unwrap(), b"p");
     }
 }

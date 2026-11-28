@@ -254,7 +254,9 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   files and directory entries get Python's `mode & 0o755`, directories last and deepest first;
   directories the zip did not describe, and the top-level directory, get a plain `mkdir`'s
   mode (`0777 & !umask`, found with a probe directory since reading the umask means setting
-  it). Two deliberate differences from Python: a file without Unix mode bits stays 0600
+  it; the probe runs in the empty staging directory before any entry is extracted, under a
+  random exclusive name, and if it fails the mode stays 0700, never a guessed 0755: finding
+  r2#7). Two deliberate differences from Python: a file without Unix mode bits stays 0600
   (Python chmods it to 0000), and nothing ever becomes more permissive than `mode & 0o755`.
   **Limits**: on Windows the handle-relative, no-follow walk falls back to ordinary paths;
   and the staging root itself is created and opened by path, so an adversary who can write
