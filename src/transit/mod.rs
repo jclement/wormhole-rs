@@ -30,6 +30,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 pub use connect::Transit;
+pub(crate) use connect::Listeners;
 pub use hints::{
     DirectHint, Hint, HintParseError, RelayHint, TransitMessage, parse_tcp_hint_string,
 };
