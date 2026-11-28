@@ -38,6 +38,15 @@ impl Step {
     }
 }
 
+/// Something on the panel the user can copy to the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTarget {
+    /// The wormhole code alone (`c`, or a click on the code badge).
+    Code,
+    /// The whole command the peer should type (`y`, or a click on the command line).
+    Command,
+}
+
 /// How the run ended, once it has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -98,6 +107,13 @@ pub struct TuiState {
     pub outcome: Option<Outcome>,
     /// When the run ended; the summary measures durations up to here.
     pub finished: Option<Instant>,
+    /// The copy keys (`c`, `y`) work in this terminal, so the panel may advertise them. Set
+    /// by the event loop from its console; false in tests and wherever input is unavailable.
+    pub keys: bool,
+    /// Mouse capture is on (only while the code waits for the peer), so a click copies.
+    pub mouse: bool,
+    /// What was last copied and when, for the brief "copied ✓" flash.
+    pub copied: Option<(CopyTarget, Instant)>,
 }
 
 impl TuiState {
@@ -118,6 +134,9 @@ impl TuiState {
             received_text: None,
             outcome: None,
             finished: None,
+            keys: false,
+            mouse: false,
+            copied: None,
         }
     }
 
@@ -249,5 +268,26 @@ impl TuiState {
             }
             Role::Receive => None,
         }
+    }
+
+    /// Whether the code is on screen and the peer has not joined yet: the only phase in which
+    /// anyone needs to copy it, and so the only phase with mouse capture and the copy hint.
+    pub fn waiting_for_peer(&self) -> bool {
+        self.code.is_some() && !self.key_confirmed && self.outcome.is_none()
+    }
+
+    /// The text `target` copies, or `None` when there is nothing to copy: the receiver never
+    /// copies the code it typed (only `--allocate` shows one worth passing on).
+    pub fn copy_text(&self, target: CopyTarget) -> Option<String> {
+        let ours = self.opts.role == Role::Send || self.opts.allocate;
+        match target {
+            CopyTarget::Code => self.code.clone().filter(|_| ours),
+            CopyTarget::Command => self.peer_command(),
+        }
+    }
+
+    /// Whether the panel should offer copying right now: keys available, code waiting.
+    pub fn offers_copy(&self) -> bool {
+        self.keys && self.waiting_for_peer() && self.copy_text(CopyTarget::Code).is_some()
     }
 }

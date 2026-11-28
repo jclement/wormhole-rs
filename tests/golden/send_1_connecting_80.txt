@@ -1,11 +1,14 @@
 ╭ wormhole-rs · send ──────────────────────────────────────────────────── 0:00 ╮
 │                                                                              │
-│ waiting for a code…                                                          │
+│                                                                              │
+│  waiting for a code…                                                         │
 │                                                                              │
 │                                                                              │
 │                                                                              │
-│ ⠙ mailbox ─ ○ peer ─ ○ transit ─ ○ transfer ─ ○ verified                     │
-│ Connecting to relay.magic-wormhole.io:4000                                   │
+│  ⠙ mailbox ─ ○ peer ─ ○ transit ─ ○ transfer ─ ○ verified                    │
+│                                                                              │
+│  Connecting to relay.magic-wormhole.io:4000                                  │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

@@ -14,14 +14,19 @@
 //!   a transfer and borrows the terminal back for a question.
 //! - this file: the decision whether to use the TUI at all, and terminal setup and restore.
 //!
-//! Terminal hygiene: the TUI never enables raw mode or the alternate screen, so the only state
-//! to restore is the hidden cursor and the cursor's row. A drop guard does that on every return
-//! path (including errors), and a panic hook does it on panic, which matters because release
-//! builds abort on panic and run no destructors. [`restore_terminal`] does the same for a
-//! caller about to `exit()`.
+//! - `input`: the copy keys, click-to-copy, and the clipboard (OSC 52 plus a local command).
+//!
+//! Terminal hygiene: the TUI never enables raw mode or the alternate screen. On the sending
+//! side (and `receive --allocate`) it clears stdin's canonical and echo modes so it can read
+//! the copy keys, and turns on mouse reporting while the code waits for the peer; otherwise
+//! the only state to restore is the hidden cursor and the cursor's row. Drop guards undo all
+//! of it on every return path (including errors), and a panic hook does it on panic, which
+//! matters because release builds abort on panic and run no destructors. [`restore_terminal`]
+//! does the same for a caller about to `exit()`.
 
 mod control;
 mod event_loop;
+mod input;
 mod meter;
 mod state;
 mod view;
@@ -36,14 +41,19 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 pub use control::{Control, SuspendGuard, Suspender, TuiSession, spawn};
-pub use event_loop::drive;
+pub use event_loop::{Channels, drive, drive_with_console};
+pub use input::{
+    Console, MOUSE_OFF, MOUSE_ON, NoConsole, TermWriter, TtyConsole, UserInput, clipboard_command,
+    find_on_path, osc52, restore_input, user_input,
+};
 pub use meter::{
     RATE_TIME_CONSTANT, RateMeter, STALL_GRACE, eta, format_bytes, format_clock, format_duration,
     format_rate, short_digest,
 };
-pub use state::{Outcome, Progress, Step, TuiState};
+pub use state::{CopyTarget, Outcome, Progress, Step, TuiState};
 pub use view::{
-    LiveView, MIN_BOXED_WIDTH, SummaryView, live_height, offer_text, qr_lines, used_rows,
+    COPIED_FLASH, LiveLayout, LiveView, MIN_BOXED_WIDTH, SummaryView, live_height, live_layout,
+    offer_text, qr_lines, used_rows,
 };
 
 use super::Event;
@@ -164,15 +174,21 @@ pub async fn run_with(
     let theme = Theme::new(opts.color);
     let mut state = TuiState::new(opts.clone(), std::time::Instant::now());
     let mut session = Session::start(live_height(opts.shows_qr()))?;
-    let driven = drive(
+    let mut console = TtyConsole::open(opts.role == Role::Send || opts.allocate);
+    let channels = Channels {
+        events: &mut events,
+        control: &mut control,
+    };
+    let driven = drive_with_console(
         &mut session.terminal,
-        &mut events,
-        &mut control,
+        channels,
+        &mut console,
         &mut state,
         &theme,
         interrupt,
     )
     .await;
+    drop(console);
     session.clean = driven.is_ok();
     driven?;
     drop(session);
@@ -238,9 +254,11 @@ impl Drop for Session {
     }
 }
 
-/// Shows the cursor and starts a fresh line if the TUI currently owns the terminal. For a
-/// caller about to `std::process::exit` (the CLI's second Ctrl-C), which skips destructors.
+/// Turns mouse reporting off, puts stdin's modes back, and shows the cursor on a fresh line if
+/// the TUI currently owns the terminal. For a caller about to `std::process::exit` (the CLI's
+/// second Ctrl-C), which skips destructors; also run by the panic hook.
 pub fn restore_terminal() {
+    restore_input();
     if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
         let mut stdout = io::stdout();
         let _ = crossterm::execute!(stdout, crossterm::cursor::Show);

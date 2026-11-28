@@ -62,8 +62,9 @@ httparse = "1"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
-# safe statvfs for the receiver's free-space check; already in the tree via crossterm
-rustix = { version = "1", features = ["fs"] }
+# safe statvfs for the receiver's free-space check, and termios for the TUI's cbreak input;
+# already in the tree via crossterm
+rustix = { version = "1", features = ["fs", "termios"] }
 
 [target.'cfg(windows)'.dependencies]
 # `update` on Windows: a running .exe cannot be overwritten in place; self-replace does the

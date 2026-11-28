@@ -362,18 +362,38 @@ event, so pre-transfer prompts ("Text to send:") and usage errors stay plain lin
 terminal prompter asks (line editor with nameplate/word tab completion for the code; `ok?
 (Y/n)` preceded by `Receive <offer>?`; `Verifier <hex>. ok? (yes/no)`), and the panel
 re-anchors below the answer. Why: one tested line editor instead of a second one inside the
-panel, no raw mode for the whole run, and the question and answer stay in scrollback like
+panel, no raw mode for the whole run (the copy keys use cbreak mode, below, which the panel
+drops while a prompt has the terminal), and the question and answer stay in scrollback like
 Python's. Events arriving meanwhile are folded in; Ctrl-C while asking ends the panel on a
 fresh line under the half-answered prompt.
 
 - **Inline viewport, never the alternate screen**, so what it leaves stays in scrollback.
-  While running it draws a rounded panel: the code as a three-row slab (spaces as padding,
-  so a triple-click copies just the code), `On the other computer: wormhole receive [--verify]
+  While running it draws a rounded panel with two columns of padding inside the border: a
+  row of air, the code as a three-row slab (spaces as padding, so a triple-click copies just
+  the code), `On the other computer: wormhole receive [--verify]
   <code>` (sender, Python's wording), a stepper `mailbox ─ peer ─ transit ─ transfer ─ verified`
   with a spinner on the active step (text transfers skip transit and verified), a status line
   (what it is waiting for, then `⚡ direct` / `↻ relay` with Python's path description,
   `<-ip:port`, `->tcp:h:p`, `->relay:tcp:h:p`), the offer, a gauge,
-  and `done / total · speed · ETA`. The elapsed clock sits in the border.
+  and `done / total · speed · ETA`, with a blank row either side of the stepper. The elapsed
+  clock sits in the border. When the viewport is shorter than the panel wants, the air goes
+  first (under the stepper, above it, under the border), then the copy hint, and only then is
+  content clipped from the bottom.
+- **Copying** (sender, and `receive --allocate`): `c` copies the code, `y` the peer command,
+  and a dim hint row says so while the code waits for the peer. In that phase only, mouse
+  reporting is on (`?1000h` + SGR `?1006h`, clicks only: crossterm's `EnableMouseCapture`
+  also asks for every motion) and a click on the slab or the command row copies it; capture
+  goes off when the peer arrives, before a prompt, and on every exit (including errors, the
+  panic hook and `restore_terminal`). The hit regions come from the same layout function the
+  renderer uses (`view::live_layout`). The copy is OSC 52 (`ESC ] 52 ; c ; base64 BEL`) to the
+  terminal, plus, when neither `SSH_CONNECTION` nor `SSH_TTY` is set, the first available of
+  `pbcopy` / `wl-copy` (with `WAYLAND_DISPLAY`) / `xclip -selection clipboard`, `xsel -b`
+  (with `DISPLAY`) / `clip.exe` (Windows, WSL), run without a shell on a background thread
+  and killed after 1 s. "copied ✓" shows beside what was copied for 1.5 s. Reading single
+  keys needs **cbreak mode** on stdin: `ICANON` and `ECHO` off, but `ISIG` and `OPOST` kept, so
+  Ctrl-C stays SIGINT for the CLI's one cancellation handler and `\n` keeps its carriage
+  return; raw mode would break both. Unix only (rustix `termios`); on Windows the panel has no
+  keys and shows no hint. The receiving side never touches stdin's modes.
 - **Finish**: the panel is replaced by a 2–4 line summary (what, size, time, average speed,
   path, short sha256 marked ✓, saved-to path; failures in red with the human message and the
   step it stopped at), and the cursor is parked on the next row. A received text message is
@@ -384,14 +404,20 @@ fresh line under the half-answered prompt.
   (`alpha = 1 - e^(-dt/tau)`); after 1 s without progress it decays, so a stall stops claiming
   its last speed. ETA = remaining / speed, unknown below 1 B/s.
 - **`--qr`**: Python's payload (`wormhole-transfer:<code>`, ECC M, one-module quiet zone) in
-  half-block characters beside the panel when there is room (≥ ~72 columns); white-on-black
-  in colour so it scans on light terminals. Rendered with `qrcodegen` (Nayuki's encoder:
+  half-block characters beside the panel when there is room (≥ ~76 columns), with a cell of
+  margin all round and centred vertically; dropped, never clipped, when it does not fit.
+  White-on-black in colour so it scans on light terminals. The QR is 31 module rows for a
+  three-word code, so its last character row is `▀`: that row's lower half is drawn on the
+  terminal's own background (`Theme::qr_edge`), not the QR's black paper, which would show as
+  a bar under the quiet zone. With `NO_COLOR` the QR uses the terminal's colours, which is
+  inverted (and harder to scan) on a light terminal. Rendered with `qrcodegen` (Nayuki's encoder:
   one file, no dependencies) — the reason for that dependency.
 - **Narrow terminals**: below 40 columns the border goes; long hints, the stepper, the
   verifier and the summary each have a shorter fallback rather than clipping mid-word.
   Resizes are picked up on the next frame (≤ 100 ms; ratatui re-measures on every draw).
-- **Terminal hygiene**: no raw mode, so the only state to restore is the hidden cursor and its
-  row. A drop guard restores on every return path; a panic hook does it on panic (release
+- **Terminal hygiene**: no raw mode and no alternate screen; the state to restore is the hidden
+  cursor and its row, plus (sending side) stdin's cbreak mode and mouse reporting. Drop guards
+  restore on every return path; a panic hook does it on panic (release
   builds abort on panic, so destructors would not run). Ctrl-C is caught via tokio's signal
   handler and becomes `Outcome::Interrupted` after the summary is drawn.
 - **Untrusted text** (file names, relay hints, MOTD) has control characters replaced before it
@@ -400,7 +426,11 @@ fresh line under the half-answered prompt.
   columns and compares with `tests/golden/*.txt` (`UPDATE_GOLDEN=1` to regenerate, then review
   the diff), and checks the `NO_COLOR` theme yields identical text with no colour;
   `tests/tui_loop.rs` runs the event loop on an inline `TestBackend`, including a prompt
-  borrowing the terminal and Ctrl-C mid-prompt; `tests/tui_meter.rs`
+  borrowing the terminal and Ctrl-C mid-prompt; `tests/tui_input.rs` drives the loop with a
+  scripted console whose bytes go through the real `TermWriter` (OSC 52, mouse modes on only
+  while waiting and off on peer arrival, failure, Ctrl-C, a closed channel and around a
+  prompt; click hit-testing; receiver inert) and covers the clipboard-command choice and
+  which terminal events count; `tests/tui_meter.rs`
   covers the speed/ETA maths, formatting and the TUI-or-plain decision.
   `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
   transfers through the real TUI with no network.

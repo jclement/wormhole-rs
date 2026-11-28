@@ -1,11 +1,14 @@
 ╭ wormhole-rs · receive ───────── 0:01 ╮
 │                                      │
-│    7-crossover-clockwork             │
+│                                      │
+│     7-crossover-clockwork            │
 │                                      │
 │                                      │
 │                                      │
-│ ✓─⠸─○─○─○  peer                      │
-│ Waiting for the sender               │
+│  ✓─⠸─○─○─○  peer                     │
+│                                      │
+│  Waiting for the sender              │
+│                                      │
 │                                      │
 │                                      │
 │                                      │

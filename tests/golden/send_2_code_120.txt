@@ -1,12 +1,15 @@
 ╭ wormhole-rs · send ──────────────────────────────────────────────────────────────────────────────────────────── 0:02 ╮
 │                                                                                                                      │
-│    7-crossover-clockwork                                                                                             │
 │                                                                                                                      │
-│ On the other computer: wormhole receive 7-crossover-clockwork                                                        │
+│     7-crossover-clockwork                                                                                            │
 │                                                                                                                      │
-│ ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                                                             │
-│ Waiting for the receiver                                                                                             │
-│ Server says: Welcome! Be nice.                                                                                       │
+│  On the other computer: wormhole receive 7-crossover-clockwork                                                       │
+│                                                                                                                      │
+│  ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                                                            │
+│                                                                                                                      │
+│  Waiting for the receiver                                                                                            │
+│  Server says: Welcome! Be nice.                                                                                      │
+│                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

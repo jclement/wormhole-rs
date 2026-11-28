@@ -21,8 +21,13 @@ wormhole-rs ssh invite                    # / ssh accept <code>: install an SSH 
 
 On a terminal you get an inline TUI: the code (and a QR code the mobile apps can scan), a stage
 line from mailbox → peer → transit (direct ⚡ or relay ↻) → transfer → verified, a progress gauge
-with throughput and ETA, and a summary that stays in your scrollback. Pipes, CI, `--plain` and
-`--hide-progress` get plain lines in the Python client's format.
+with throughput and ETA, and a summary that stays in your scrollback. While the code waits for
+the receiver, press `c` to copy the code or `y` to copy the whole `wormhole receive …` command,
+or click either one (Shift-drag, or Option-drag in iTerm2, still selects text as usual). The
+copy goes through the terminal (OSC 52, so it works over SSH in iTerm2, kitty, WezTerm,
+Ghostty, foot, and tmux with `set-clipboard on`) and, on a local session, through `pbcopy`,
+`wl-copy`, `xclip`, `xsel` or `clip.exe` as well. Pipes, CI, `--plain` and `--hide-progress`
+get plain lines in the Python client's format.
 
 ## What it is
 
