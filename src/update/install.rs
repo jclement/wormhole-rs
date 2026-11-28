@@ -65,19 +65,54 @@ pub fn is_homebrew_path(path: &Path) -> bool {
     })
 }
 
-/// mise keeps tools in `<data dir>/installs/<tool>/<version>/`, where the data dir is
-/// `~/.local/share/mise` by default or `$MISE_DATA_DIR`. We look for a `mise` directory
-/// followed by `installs`, or for `$MISE_DATA_DIR/installs`.
+/// mise keeps tools in `<data dir>/installs/<tool>/<version>/`. The data dir is
+/// `$MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else `~/.local/share/mise` (Windows:
+/// `%LOCALAPPDATA%\mise`); see [`mise_data_dirs`].
 pub fn is_mise_path(path: &Path) -> bool {
-    let data_dir = std::env::var_os("MISE_DATA_DIR").map(PathBuf::from);
-    is_mise_path_with(path, data_dir.as_deref())
+    let var = |name| std::env::var_os(name).map(PathBuf::from);
+    let data_dirs = mise_data_dirs(
+        var("MISE_DATA_DIR"),
+        var("XDG_DATA_HOME"),
+        var("HOME"),
+        var("LOCALAPPDATA"),
+    );
+    is_mise_path_with(path, &data_dirs)
 }
 
-/// [`is_mise_path`] with the data directory passed in (for tests).
-pub fn is_mise_path_with(path: &Path, mise_data_dir: Option<&Path>) -> bool {
-    if let Some(data_dir) = mise_data_dir
-        && path.starts_with(data_dir.join("installs"))
-    {
+/// Every directory mise may be using as its data dir. All of them are candidates, not just
+/// the one mise would pick: a false "managed by mise" only costs the user a printed command,
+/// while a false "standalone" overwrites a binary mise owns.
+pub fn mise_data_dirs(
+    mise_data_dir: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    [
+        mise_data_dir,
+        xdg_data_home.map(|d| d.join("mise")),
+        home.map(|h| h.join(".local").join("share").join("mise")),
+        local_app_data.map(|d| d.join("mise")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// [`is_mise_path`] with the candidate data dirs passed in (for tests). `path` is canonical
+/// (see [`current_exe`]).
+pub fn is_mise_path_with(path: &Path, data_dirs: &[PathBuf]) -> bool {
+    // Compare canonical with canonical: `path` has its symlinks resolved, so a data dir that
+    // is (or sits under) a symlink must be resolved too (finding r3#2). The lexical form is
+    // kept as well, for a root that cannot be resolved (missing, unreadable).
+    let under = |dir: &PathBuf| {
+        let installs = dir.join("installs");
+        path.starts_with(&installs)
+            || installs
+                .canonicalize()
+                .is_ok_and(|resolved| path.starts_with(resolved))
+    };
+    if data_dirs.iter().any(under) {
         return true;
     }
     let names: Vec<_> = path.components().collect();
@@ -189,17 +224,70 @@ mod tests {
         let default = Path::new(
             "/home/me/.local/share/mise/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs",
         );
-        assert!(is_mise_path_with(default, None));
+        assert!(is_mise_path_with(default, &[]));
         assert!(matches!(classify(default, false), InstallKind::Mise(_)));
         let custom =
             Path::new("/data/tools/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs");
-        assert!(!is_mise_path_with(custom, None));
-        assert!(is_mise_path_with(custom, Some(Path::new("/data/tools"))));
+        assert!(!is_mise_path_with(custom, &[]));
+        assert!(is_mise_path_with(custom, &[PathBuf::from("/data/tools")]));
         assert!(!is_mise_path_with(
             Path::new("/home/me/bin/wormhole-rs"),
-            None
+            &[]
         ));
-        assert!(!is_mise_path_with(Path::new("/srv/mise/wormhole-rs"), None));
+        assert!(!is_mise_path_with(Path::new("/srv/mise/wormhole-rs"), &[]));
+    }
+
+    #[test]
+    fn mise_data_dirs_cover_every_default() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let dirs = mise_data_dirs(p("/m"), p("/xdg"), p("/home/me"), p("/lad"));
+        let want: Vec<PathBuf> = ["/m", "/xdg/mise", "/home/me/.local/share/mise", "/lad/mise"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(dirs, want);
+        assert!(mise_data_dirs(None, None, None, None).is_empty());
+    }
+
+    /// r3#2: the exe path is canonical, so a data dir reached through a symlink must be
+    /// resolved too, or a mise-managed binary looks standalone and gets overwritten.
+    #[cfg(unix)]
+    #[test]
+    fn mise_installs_behind_symlinked_data_dirs_are_recognised() {
+        let root = tempfile::tempdir().unwrap();
+        let store = root.path().join("tool-store");
+        let version_dir = store.join("installs/github-jclement-wormhole-rs/0.1.0");
+        fs::create_dir_all(&version_dir).unwrap();
+        fs::write(version_dir.join("wormhole-rs"), b"bin").unwrap();
+
+        // custom: $MISE_DATA_DIR=<root>/tools -> tool-store
+        let tools = root.path().join("tools");
+        std::os::unix::fs::symlink(&store, &tools).unwrap();
+        let exe = tools
+            .join("installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs")
+            .canonicalize()
+            .unwrap();
+        assert!(
+            !exe.to_string_lossy().contains("/tools/"),
+            "canonical path left the link"
+        );
+        let custom = mise_data_dirs(Some(tools), None, None, None);
+        assert!(is_mise_path_with(&exe, &custom), "symlinked $MISE_DATA_DIR");
+
+        // default: ~/.local/share/mise -> tool-store
+        let home = root.path().join("home");
+        fs::create_dir_all(home.join(".local/share")).unwrap();
+        std::os::unix::fs::symlink(&store, home.join(".local/share/mise")).unwrap();
+        let default = mise_data_dirs(None, None, Some(home), None);
+        assert!(
+            is_mise_path_with(&exe, &default),
+            "symlinked default data dir"
+        );
+
+        // an unrelated binary next to the store is still standalone
+        let other = root.path().join("wormhole-rs");
+        fs::write(&other, b"bin").unwrap();
+        assert!(!is_mise_path_with(&other.canonicalize().unwrap(), &default));
     }
 
     #[test]

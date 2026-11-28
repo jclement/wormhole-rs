@@ -447,7 +447,8 @@ fresh line under the half-answered prompt.
    "ahead", nothing to do even with `--force` (**never a downgrade**).
 4. Classify the canonical exe path: under `Cellar`/`Caskroom`/`.linuxbrew` → Homebrew (print
    `brew upgrade --cask jclement/tap/wormhole-rs`; the tap ships a cask, see
-   `.goreleaser.yaml`); under `…/mise/installs/` or `$MISE_DATA_DIR/installs` → mise (print
+   `.goreleaser.yaml`); under `…/mise/installs/` or `installs/` of any mise data dir (`$MISE_DATA_DIR`,
+   `$XDG_DATA_HOME/mise`, `~/.local/share/mise`), compared after resolving symlinks → mise (print
    `mise upgrade github:jclement/wormhole-rs`, or `mise use -g …@<new>` when pinned);
    `/.dockerenv` or `/run/.containerenv` → container (refuse: pull an image). Only a
    standalone binary is replaced. `--check` reports and stops before any download.
