@@ -706,12 +706,11 @@ mod tests {
 
     #[test]
     fn update_flags_parse() {
-        let Command::Update(args) = parse(&["wormhole-rs", "update", "--check", "--force"]).command
-        else {
+        let Command::Update(args) = parse(&["update", "--check", "--force"]).command else {
             panic!("expected update");
         };
         assert!(args.check && args.force);
-        let Command::Update(args) = parse(&["wormhole-rs", "update"]).command else {
+        let Command::Update(args) = parse(&["update"]).command else {
             panic!("expected update");
         };
         assert!(!args.check && !args.force);
