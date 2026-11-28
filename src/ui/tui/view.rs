@@ -2,21 +2,26 @@
 //! it and stays in scrollback. Both are ratatui widgets over a borrowed [`TuiState`], so the
 //! same code renders into the real terminal and into `TestBackend` for the golden tests.
 //!
-//! Layout of the live panel (≥ 40 columns; narrower terminals get the same rows unboxed):
+//! Layout of the live panel (≥ 40 columns; narrower terminals get the same rows unboxed). The
+//! blank rows are air, dropped first when the viewport is short; the QR (`--qr`) keeps a
+//! cell of margin and is dropped rather than clipped:
 //!
 //! ```text
-//! ╭ wormhole-rs · send ─────────────────────────── 0:07 ╮
-//! │                                ▄▄▄▄▄▄▄  (QR, --qr) │
-//! │   7-crossover-clockwork        █ ▄▄▄ █             │
-//! │                                                    │
-//! │ On the other computer: wormhole receive 7-cross…   │
-//! │                                                    │
-//! │ ✓ mailbox ─ ✓ peer ─ ✓ transit ─ ⠹ transfer ─ ○ …  │
-//! │ ⚡ direct 192.168.1.20:52144                        │
-//! │ ↑ report.pdf · 12.3 MiB                            │
-//! │ ████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░  45%     │
-//! │ 5.5 MiB / 12.3 MiB · 2.9 MiB/s · ETA 0:02          │
-//! ╰────────────────────────────────────────────────────╯
+//! ╭ wormhole-rs · send ─────────────────────────────────────── 0:07 ╮
+//! │                                                                  │
+//! │  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                                     │
+//! │  ▒▒▒7-crossover-clockwork▒▒▒  copied ✓                          │
+//! │  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                                     │
+//! │  On the other computer: wormhole receive 7-crossover-clockwork   │
+//! │                                                                  │
+//! │  ✓ mailbox ─ ⠹ peer ─ ○ transit ─ ○ transfer ─ ○ verified        │
+//! │                                                                  │
+//! │  Waiting for the receiver                                        │
+//! │  ↑ report.pdf · 12.3 MiB                                         │
+//! │  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0%   │
+//! │                                                                  │
+//! │  c copy code · y copy command · or click either · shift-drag …   │
+//! ╰──────────────────────────────────────────────────────────────────╯
 //! ```
 
 use std::time::{Duration, Instant};
