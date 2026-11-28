@@ -303,9 +303,12 @@ struct Candidate {
     path: ConnectionPath,
 }
 
+/// What a candidate task ends with: a negotiated connection, or its description and error.
+type AttemptResult = Result<Candidate, (String, TransitError)>;
+
 /// The candidate tasks plus what we learned from the ones that failed.
 struct Race {
-    tasks: JoinSet<Result<Candidate, (String, TransitError)>>,
+    tasks: JoinSet<AttemptResult>,
     handshakes: Arc<Handshakes>,
     handshake_timeout: Duration,
     failures: Vec<String>,
@@ -386,7 +389,7 @@ impl Race {
     /// Unpacks a finished task: the candidate if it succeeded, otherwise records why not.
     fn take_candidate(
         &mut self,
-        joined: Option<Result<Result<Candidate, (String, TransitError)>, JoinError>>,
+        joined: Option<Result<AttemptResult, JoinError>>,
     ) -> Option<Candidate> {
         match joined? {
             Ok(Ok(candidate)) => Some(candidate),
