@@ -166,7 +166,7 @@ impl<W: Write> TermWriter<W> {
         if let Some(command) = self.local.clone() {
             let text = text.to_owned();
             std::thread::spawn(move || {
-                let _ = run_clipboard_command(&command, &text);
+                let _ = run_clipboard_command(&command, &text, CLIPBOARD_TIMEOUT);
             });
         }
         Ok(())
@@ -178,31 +178,88 @@ impl<W: Write> TermWriter<W> {
     }
 }
 
-/// Feeds `text` to `command`'s stdin (no shell), waiting at most a second for it to finish;
-/// one that takes longer is killed. `xclip` and `wl-copy` fork a server and the parent exits
-/// at once, so a second is plenty.
-fn run_clipboard_command(command: &[String], text: &str) -> io::Result<()> {
-    const TIMEOUT: Duration = Duration::from_secs(1);
+/// How a clipboard command run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardOutcome {
+    Finished,
+    Killed,
+}
+
+/// A finished clipboard run: the helper's pid (for tests to check it was reaped) and how it ended.
+#[derive(Debug)]
+struct ClipboardRun {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pid: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    outcome: ClipboardOutcome,
+}
+
+/// How long a clipboard helper gets to take its input and exit.
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Feeds `text` to `command`'s stdin (no shell), waiting at most `timeout` for it to take
+/// the input and exit; one that takes longer is killed. Either way the helper is reaped before
+/// this returns, so no zombie is left behind (finding r3#1). `xclip` and `wl-copy` fork a
+/// server and the parent exits at once, so a second is plenty.
+///
+/// The input is written from its own thread: a helper that never reads would otherwise block
+/// a pipe write bigger than the pipe's capacity forever, before the deadline even started.
+/// That thread is not joined: once the helper is killed its pipe closes and the write fails
+/// with EPIPE, and if a grandchild inherited the pipe and keeps it open, waiting on it must not
+/// hold the panel's copy thread.
+fn run_clipboard_command(
+    command: &[String],
+    text: &str,
+    timeout: Duration,
+) -> io::Result<ClipboardRun> {
     let (program, args) = command
         .split_first()
         .ok_or_else(|| io::Error::other("empty clipboard command"))?;
-    let mut child = Command::new(program)
+    let child = Command::new(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(text.as_bytes())?;
+    let mut helper = ReapOnDrop(child);
+    let pid = helper.0.id();
+    if let Some(mut stdin) = helper.0.stdin.take() {
+        let text = text.to_owned();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(text.as_bytes());
+        });
     }
-    let deadline = Instant::now() + TIMEOUT;
-    while Instant::now() < deadline {
-        if child.try_wait()?.is_some() {
-            return Ok(());
+    let deadline = Instant::now() + timeout;
+    loop {
+        // an error here drops `helper`, which kills and reaps it
+        if helper.0.try_wait()?.is_some() {
+            return Ok(ClipboardRun {
+                pid,
+                outcome: ClipboardOutcome::Finished,
+            });
+        }
+        if Instant::now() >= deadline {
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    child.kill()
+    drop(helper);
+    Ok(ClipboardRun {
+        pid,
+        outcome: ClipboardOutcome::Killed,
+    })
+}
+
+/// Owns a child process and, when dropped, kills it and waits for it. Waiting matters: on
+/// Unix a killed child that is never waited for stays a zombie until we exit. For a child
+/// that already exited, `kill` fails harmlessly and `wait` returns its status at once.
+struct ReapOnDrop(std::process::Child);
+
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 /// The local clipboard command to run beside OSC 52, or `None`. Over SSH there is none: the
@@ -448,6 +505,73 @@ mod cbreak {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- r3#1: the local clipboard helper is always reaped, within the deadline ----
+
+    /// `ps`'s state letter for `pid`, or `None` once the process is gone (reaped). A zombie
+    /// (exited but never waited for) shows as `Z`.
+    #[cfg(unix)]
+    fn process_state(pid: u32) -> Option<String> {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let state = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!state.is_empty()).then_some(state)
+    }
+
+    /// Runs the helper on a thread so a regression that blocks forever fails instead of hanging
+    /// the suite.
+    #[cfg(unix)]
+    fn run_bounded(script: &str, payload: usize) -> (ClipboardRun, Duration) {
+        let command = vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
+        let text = "x".repeat(payload);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let run = run_clipboard_command(&command, &text, Duration::from_millis(200));
+            let _ = tx.send((run, started.elapsed()));
+        });
+        let (run, elapsed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run_clipboard_command did not return within 5 s");
+        (run.expect("the helper should start"), elapsed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_clipboard_helper_is_killed_and_reaped() {
+        let (run, elapsed) = run_bounded("sleep 30", 4);
+        assert_eq!(run.outcome, ClipboardOutcome::Killed);
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(process_state(run.pid), None, "helper left behind (zombie?)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_closes_stdin_early_is_still_cleaned_up() {
+        let (run, _) = run_bounded("exec 0<&-; sleep 30", 1 << 20);
+        assert_eq!(run.outcome, ClipboardOutcome::Killed);
+        assert_eq!(process_state(run.pid), None, "helper left running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_covers_feeding_stdin() {
+        // 1 MiB is far more than a pipe holds; a helper that never reads must not block us
+        let (run, elapsed) = run_bounded("sleep 30", 1 << 20);
+        assert_eq!(run.outcome, ClipboardOutcome::Killed);
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
+        assert_eq!(process_state(run.pid), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_working_helper_finishes() {
+        let (run, _) = run_bounded("cat >/dev/null", 1 << 20);
+        assert_eq!(run.outcome, ClipboardOutcome::Finished);
+        assert_eq!(process_state(run.pid), None);
+    }
 
     #[test]
     fn base64_matches_rfc_4648_vectors() {
