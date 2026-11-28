@@ -1,0 +1,625 @@
+//! [`Transit`]: listen, advertise hints, then race every way of reaching the peer and keep
+//! the first connection that completes the handshake.
+//!
+//! The race mirrors upstream `transit.Common._connect`:
+//!
+//! - inbound connections to our listener and outbound connections to every peer direct hint
+//!   start immediately;
+//! - relay connections start after a head start (2 s by default) if there was at least one
+//!   direct hint to try, otherwise at once; each lower relay priority tier waits a further
+//!   head start;
+//! - the **sender** writes `go\n` on the first connection to finish the handshake; the
+//!   **receiver** takes the first connection on which `go\n` arrives;
+//! - everything else is dropped (closed), and the whole race gives up after a timeout.
+//!
+//! Every candidate runs in a task owned by a `JoinSet` that lives only as long as
+//! [`Transit::connect`], so returning (success, failure or the caller dropping the future)
+//! aborts all of them: nothing outlives the race.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::{JoinError, JoinSet};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
+
+use super::handshake::{GO, Handshakes, negotiate};
+use super::hints::{DirectHint, Hint, RelayHint, TransitMessage, local_addresses};
+use super::{
+    ConnectionPath, PathKind, RecordPipe, TransitConfig, TransitError, TransitKey, TransitRole,
+};
+
+/// At most this many peer direct hints are dialled: a peer must not be able to make us open
+/// thousands of sockets. Real clients send one per interface.
+const MAX_DIRECT_ATTEMPTS: usize = 32;
+/// At most this many distinct relay addresses are dialled.
+const MAX_RELAY_ATTEMPTS: usize = 8;
+/// At most this many failure reasons are kept for the final error message.
+const MAX_REPORTED_FAILURES: usize = 8;
+/// Pause after a failed `accept` (e.g. out of file descriptors) so the loop cannot spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+/// Listen backlog: enough for every peer hint plus the relay connecting at once.
+const LISTEN_BACKLOG: i32 = 64;
+
+/// One transit attempt for one role: create it (which starts listening), send
+/// [`message`](Transit::message) to the peer, then [`connect`](Transit::connect) with the
+/// peer's message to get a [`RecordPipe`].
+#[derive(Debug)]
+pub struct Transit {
+    role: TransitRole,
+    /// 8 random bytes as hex; tells the relay our two connections apart from the peer's.
+    side: String,
+    config: TransitConfig,
+    listener: Option<TcpListener>,
+    our_direct_hints: Vec<DirectHint>,
+}
+
+impl Transit {
+    /// Prepares a transit for `role`. Unless direct connections are disabled this binds an
+    /// ephemeral listening port (dual-stack IPv6+IPv4 where the OS allows, else IPv4), so the
+    /// hints in [`message`](Self::message) are valid from now on. Connections that arrive
+    /// before [`connect`](Self::connect) wait in the kernel's backlog.
+    pub async fn new(role: TransitRole, config: TransitConfig) -> Result<Transit, TransitError> {
+        let side = hex::encode(rand::random::<[u8; 8]>());
+        let (listener, our_direct_hints) = if config.allow_direct {
+            let (listener, dual_stack) =
+                bind_listener().map_err(|e| TransitError::io("opening a listening socket", e))?;
+            let port = listener
+                .local_addr()
+                .map_err(|e| TransitError::io("reading the listening port", e))?
+                .port();
+            let addresses = config
+                .advertise_addresses
+                .clone()
+                .unwrap_or_else(|| local_addresses(dual_stack));
+            let hints = addresses
+                .into_iter()
+                .filter(|ip| dual_stack || ip.is_ipv4())
+                .map(|ip| DirectHint::new(ip.to_string(), port))
+                .collect();
+            (Some(listener), hints)
+        } else {
+            (None, Vec::new())
+        };
+        Ok(Transit {
+            role,
+            side,
+            config,
+            listener,
+            our_direct_hints,
+        })
+    }
+
+    /// Our `"transit"` message for the peer: our direct hints (if direct is allowed) and our
+    /// relays (if relaying is allowed).
+    pub fn message(&self) -> TransitMessage {
+        let mut hints: Vec<Hint> = self
+            .our_direct_hints
+            .iter()
+            .cloned()
+            .map(Hint::Direct)
+            .collect();
+        if self.config.allow_relay {
+            hints.extend(self.config.relays.iter().cloned().map(Hint::Relay));
+        }
+        TransitMessage {
+            abilities: TransitMessage::our_abilities(),
+            hints,
+        }
+    }
+
+    /// The port we listen on, if we listen. Mostly for tests and diagnostics.
+    pub fn listening_port(&self) -> Option<u16> {
+        self.listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+    }
+
+    /// Races every way of reaching the peer and returns the winning connection as a
+    /// [`RecordPipe`] (see the module docs for the rules). Fails with
+    /// [`TransitError::NoConnection`] once every attempt has failed and there is no listener
+    /// left to wait on, or [`TransitError::Timeout`] after `config.connect_timeout`.
+    pub async fn connect(
+        self,
+        key: &TransitKey,
+        peer: &TransitMessage,
+    ) -> Result<RecordPipe, TransitError> {
+        let attempts = plan_attempts(&self.config, peer);
+        if attempts.is_empty() && self.listener.is_none() {
+            return Err(TransitError::NoConnection(
+                "no usable hints and not listening (direct and relay both unavailable)".into(),
+            ));
+        }
+        let mut race = Race::new(
+            Handshakes::new(key, self.role, &self.side),
+            self.config.handshake_timeout,
+        );
+        for attempt in attempts {
+            race.spawn_outbound(attempt);
+        }
+        let deadline = Instant::now() + self.config.connect_timeout;
+        loop {
+            tokio::select! {
+                joined = race.tasks.join_next(), if !race.tasks.is_empty() => {
+                    if let Some(candidate) = race.take_candidate(joined) {
+                        match self.finish(candidate, key).await {
+                            Ok(pipe) => return Ok(pipe),
+                            Err(error) => race.record_failure(error.to_string()),
+                        }
+                    }
+                    if race.tasks.is_empty() && self.listener.is_none() {
+                        return Err(TransitError::NoConnection(race.summary()));
+                    }
+                }
+                accepted = accept(self.listener.as_ref()), if self.listener.is_some() => match accepted {
+                    Ok((stream, remote)) => race.spawn_inbound(stream, remote),
+                    Err(error) => {
+                        race.record_failure(format!("accepting a connection: {error}"));
+                        sleep(ACCEPT_ERROR_BACKOFF).await;
+                    }
+                },
+                () = sleep_until(deadline) => {
+                    return Err(TransitError::Timeout { seconds: self.config.connect_timeout.as_secs(), detail: race.summary() });
+                }
+            }
+        }
+    }
+
+    /// Turns a negotiated candidate into the pipe. The sender commits to it with `go\n`; the
+    /// receiver has already seen `go\n` on it.
+    async fn finish(
+        &self,
+        candidate: Candidate,
+        key: &TransitKey,
+    ) -> Result<RecordPipe, TransitError> {
+        let Candidate { mut stream, path } = candidate;
+        if self.role == TransitRole::Sender {
+            stream
+                .write_all(GO)
+                .await
+                .map_err(|e| TransitError::io(format!("sending go on {path}"), e))?;
+        }
+        // Small records (the final ack) should not wait for Nagle; big ones fill segments anyway.
+        let _ = stream.set_nodelay(true);
+        let (read, write) = stream.into_split();
+        Ok(RecordPipe::new(read, write, self.role, key, path))
+    }
+}
+
+// ---- Listening ----
+
+/// Binds an ephemeral port: dual-stack `[::]:0` with `IPV6_V6ONLY` off if the OS allows,
+/// otherwise `0.0.0.0:0`. Returns the listener and whether it accepts IPv6.
+fn bind_listener() -> std::io::Result<(TcpListener, bool)> {
+    match bind_socket(Domain::IPV6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))) {
+        Ok(listener) => Ok((listener, true)),
+        Err(_) => Ok((
+            bind_socket(Domain::IPV4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?,
+            false,
+        )),
+    }
+}
+
+fn bind_socket(domain: Domain, address: SocketAddr) -> std::io::Result<TcpListener> {
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    if domain == Domain::IPV6 {
+        socket.set_only_v6(false)?;
+    }
+    socket.bind(&address.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+/// Accepts from `listener`; never resolves without one (its select branch is disabled then).
+async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+// ---- Planning ----
+
+/// One outbound connection to try.
+#[derive(Debug, Clone, PartialEq)]
+struct Attempt {
+    target: DirectHint,
+    via_relay: bool,
+    delay: Duration,
+}
+
+/// Decides which outbound connections to make and when (upstream `_connect`): all peer
+/// direct hints at once; relays (ours plus the peer's, de-duplicated) in priority tiers,
+/// highest first, each tier one `relay_delay` after the previous, the first tier delayed only
+/// if there was a direct hint to give a head start to. Tor hints are skipped.
+fn plan_attempts(config: &TransitConfig, peer: &TransitMessage) -> Vec<Attempt> {
+    let mut attempts = Vec::new();
+    if config.allow_direct {
+        for hint in dedup(peer.direct_hints().cloned(), MAX_DIRECT_ATTEMPTS) {
+            attempts.push(Attempt {
+                target: hint,
+                via_relay: false,
+                delay: Duration::ZERO,
+            });
+        }
+    }
+    if !config.allow_relay {
+        return attempts;
+    }
+    let relay_routes = config
+        .relays
+        .iter()
+        .chain(peer.relay_hints())
+        .flat_map(|relay: &RelayHint| relay.hints.iter().cloned());
+    let mut relays = dedup(relay_routes, MAX_RELAY_ATTEMPTS);
+    relays.sort_by(|a, b| b.priority.total_cmp(&a.priority));
+    let mut delay = if attempts.is_empty() {
+        Duration::ZERO
+    } else {
+        config.relay_delay
+    };
+    let mut tier_priority = relays.first().map(|r| r.priority);
+    for hint in relays {
+        if Some(hint.priority) != tier_priority {
+            tier_priority = Some(hint.priority);
+            delay += config.relay_delay;
+        }
+        attempts.push(Attempt {
+            target: hint,
+            via_relay: true,
+            delay,
+        });
+    }
+    attempts
+}
+
+/// Keeps the first occurrence of each host:port, up to `limit` entries.
+fn dedup(hints: impl Iterator<Item = DirectHint>, limit: usize) -> Vec<DirectHint> {
+    let mut kept: Vec<DirectHint> = Vec::new();
+    for hint in hints {
+        if kept.len() == limit {
+            break;
+        }
+        if !kept
+            .iter()
+            .any(|k| k.hostname == hint.hostname && k.port == hint.port)
+        {
+            kept.push(hint);
+        }
+    }
+    kept
+}
+
+// ---- The race ----
+
+/// A connection that has completed negotiation (and, for the receiver, seen `go`).
+struct Candidate {
+    stream: TcpStream,
+    path: ConnectionPath,
+}
+
+/// The candidate tasks plus what we learned from the ones that failed.
+struct Race {
+    tasks: JoinSet<Result<Candidate, (String, TransitError)>>,
+    handshakes: Arc<Handshakes>,
+    handshake_timeout: Duration,
+    failures: Vec<String>,
+    failure_count: usize,
+}
+
+impl Race {
+    fn new(handshakes: Handshakes, handshake_timeout: Duration) -> Self {
+        Race {
+            tasks: JoinSet::new(),
+            handshakes: Arc::new(handshakes),
+            handshake_timeout,
+            failures: Vec::new(),
+            failure_count: 0,
+        }
+    }
+
+    /// Starts an outbound attempt: wait out its delay, connect, negotiate.
+    fn spawn_outbound(&mut self, attempt: Attempt) {
+        let handshakes = Arc::clone(&self.handshakes);
+        let limit = self.handshake_timeout;
+        let description = if attempt.via_relay {
+            format!("->relay:{}", attempt.target)
+        } else {
+            format!("->{}", attempt.target)
+        };
+        self.tasks.spawn(async move {
+            sleep(attempt.delay).await;
+            let fail = |e| (description.clone(), e);
+            let target = (attempt.target.hostname.as_str(), attempt.target.port);
+            let mut stream = match timeout(limit, TcpStream::connect(target)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => return Err(fail(TransitError::io("connecting", e))),
+                Err(_) => return Err(fail(TransitError::Handshake("timed out connecting".into()))),
+            };
+            negotiate_within(limit, &mut stream, &handshakes, attempt.via_relay)
+                .await
+                .map_err(fail)?;
+            let kind = if attempt.via_relay {
+                PathKind::Relay
+            } else {
+                PathKind::Direct
+            };
+            let path = ConnectionPath {
+                kind,
+                remote: stream.peer_addr().ok(),
+                inbound: false,
+                description: description.clone(),
+            };
+            Ok(Candidate { stream, path })
+        });
+    }
+
+    /// Negotiates on a connection our listener accepted.
+    fn spawn_inbound(&mut self, mut stream: TcpStream, remote: SocketAddr) {
+        let handshakes = Arc::clone(&self.handshakes);
+        let limit = self.handshake_timeout;
+        // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d; show them as a.b.c.d.
+        let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
+        let description = match remote.ip() {
+            IpAddr::V6(ip) => format!("<-[{ip}]:{}", remote.port()),
+            IpAddr::V4(ip) => format!("<-{ip}:{}", remote.port()),
+        };
+        self.tasks.spawn(async move {
+            negotiate_within(limit, &mut stream, &handshakes, false)
+                .await
+                .map_err(|e| (description.clone(), e))?;
+            let path = ConnectionPath {
+                kind: PathKind::Direct,
+                remote: Some(remote),
+                inbound: true,
+                description,
+            };
+            Ok(Candidate { stream, path })
+        });
+    }
+
+    /// Unpacks a finished task: the candidate if it succeeded, otherwise records why not.
+    fn take_candidate(
+        &mut self,
+        joined: Option<Result<Result<Candidate, (String, TransitError)>, JoinError>>,
+    ) -> Option<Candidate> {
+        match joined? {
+            Ok(Ok(candidate)) => Some(candidate),
+            Ok(Err((description, error))) => {
+                self.record_failure(format!("{description}: {error}"));
+                None
+            }
+            Err(join_error) => {
+                self.record_failure(format!("connection task failed: {join_error}"));
+                None
+            }
+        }
+    }
+
+    fn record_failure(&mut self, reason: String) {
+        self.failure_count += 1;
+        if self.failures.len() < MAX_REPORTED_FAILURES {
+            self.failures.push(reason);
+        }
+    }
+
+    /// One line describing what was tried, for the final error.
+    fn summary(&self) -> String {
+        if self.failures.is_empty() {
+            return "no connection attempt completed".into();
+        }
+        let more = self.failure_count - self.failures.len();
+        let tail = if more > 0 {
+            format!("; and {more} more")
+        } else {
+            String::new()
+        };
+        format!(
+            "{} failed: {}{tail}",
+            self.failure_count,
+            self.failures.join("; ")
+        )
+    }
+}
+
+/// [`negotiate`] bounded by `limit`, so a peer that connects and then says nothing (or
+/// trickles bytes) is dropped.
+async fn negotiate_within(
+    limit: Duration,
+    stream: &mut TcpStream,
+    handshakes: &Handshakes,
+    via_relay: bool,
+) -> Result<(), TransitError> {
+    match timeout(limit, negotiate(stream, handshakes, via_relay)).await {
+        Ok(result) => result,
+        Err(_) => Err(TransitError::Handshake(format!(
+            "no handshake within {}s",
+            limit.as_secs_f32()
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relay(host: &str, port: u16, priority: f64) -> RelayHint {
+        RelayHint {
+            hints: vec![DirectHint {
+                hostname: host.into(),
+                port,
+                priority,
+            }],
+        }
+    }
+
+    fn config(relays: Vec<RelayHint>) -> TransitConfig {
+        TransitConfig {
+            relays,
+            ..TransitConfig::default()
+        }
+    }
+
+    #[test]
+    fn relays_start_at_once_without_direct_hints() {
+        let peer = TransitMessage {
+            abilities: vec![],
+            hints: vec![],
+        };
+        let plan = plan_attempts(&config(vec![relay("r", 1, 0.0)]), &peer);
+        assert_eq!(
+            plan,
+            vec![Attempt {
+                target: DirectHint::new("r", 1),
+                via_relay: true,
+                delay: Duration::ZERO
+            }]
+        );
+    }
+
+    #[test]
+    fn relays_get_a_head_start_and_tiers() {
+        let peer = TransitMessage {
+            abilities: vec![],
+            hints: vec![
+                Hint::Direct(DirectHint::new("10.0.0.1", 5)),
+                Hint::Direct(DirectHint::new("10.0.0.1", 5)), // duplicate: dialled once
+                Hint::Relay(relay("low", 2, -1.0)),
+                Hint::Relay(relay("ours", 1, 0.0)), // same as ours: dialled once
+                Hint::Tor(DirectHint::new("x.onion", 80)),
+            ],
+        };
+        let plan = plan_attempts(
+            &config(vec![relay("ours", 1, 0.0), relay("high", 3, 5.0)]),
+            &peer,
+        );
+        let summary: Vec<(&str, bool, u64)> = plan
+            .iter()
+            .map(|a| (a.target.hostname.as_str(), a.via_relay, a.delay.as_secs()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("10.0.0.1", false, 0),
+                ("high", true, 2),
+                ("ours", true, 4),
+                ("low", true, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn switches_disable_their_paths() {
+        let peer = TransitMessage {
+            abilities: vec![],
+            hints: vec![
+                Hint::Direct(DirectHint::new("10.0.0.1", 5)),
+                Hint::Relay(relay("r", 1, 0.0)),
+            ],
+        };
+        let relay_only = TransitConfig {
+            allow_direct: false,
+            ..config(vec![])
+        };
+        assert!(
+            plan_attempts(&relay_only, &peer)
+                .iter()
+                .all(|a| a.via_relay && a.delay == Duration::ZERO)
+        );
+        let direct_only = TransitConfig {
+            allow_relay: false,
+            ..config(vec![relay("ours", 1, 0.0)])
+        };
+        assert!(
+            plan_attempts(&direct_only, &peer)
+                .iter()
+                .all(|a| !a.via_relay)
+        );
+    }
+
+    #[test]
+    fn peer_cannot_make_us_dial_unboundedly() {
+        let hints = (0..1000)
+            .map(|i| Hint::Direct(DirectHint::new(format!("10.0.{}.{}", i / 250, i % 250), 1)))
+            .collect();
+        let peer = TransitMessage {
+            abilities: vec![],
+            hints,
+        };
+        assert_eq!(
+            plan_attempts(&config(vec![]), &peer).len(),
+            MAX_DIRECT_ATTEMPTS
+        );
+    }
+
+    #[tokio::test]
+    async fn message_reflects_config() {
+        let loopback = Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let both = Transit::new(
+            TransitRole::Sender,
+            TransitConfig {
+                advertise_addresses: loopback.clone(),
+                ..config(vec![relay("r", 1, 0.0)])
+            },
+        )
+        .await
+        .expect("transit");
+        let port = both.listening_port().expect("listening");
+        assert_eq!(
+            both.message().hints,
+            vec![
+                Hint::Direct(DirectHint::new("127.0.0.1", port)),
+                Hint::Relay(relay("r", 1, 0.0))
+            ]
+        );
+
+        let relay_only = Transit::new(
+            TransitRole::Sender,
+            TransitConfig {
+                allow_direct: false,
+                ..config(vec![relay("r", 1, 0.0)])
+            },
+        )
+        .await
+        .expect("transit");
+        assert_eq!(relay_only.listening_port(), None);
+        assert_eq!(
+            relay_only.message().hints,
+            vec![Hint::Relay(relay("r", 1, 0.0))]
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_to_try_fails_at_once() {
+        let transit = Transit::new(
+            TransitRole::Receiver,
+            TransitConfig {
+                allow_direct: false,
+                ..config(vec![])
+            },
+        )
+        .await
+        .expect("transit");
+        let err = transit
+            .connect(&TransitKey::new([0; 32]), &TransitMessage::default())
+            .await
+            .expect_err("nothing to try");
+        assert!(matches!(err, TransitError::NoConnection(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn listener_accepts_ipv4_on_dual_stack() {
+        let transit = Transit::new(TransitRole::Receiver, TransitConfig::default())
+            .await
+            .expect("transit");
+        let port = transit.listening_port().expect("port");
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("IPv4 loopback reaches our listener");
+    }
+}
