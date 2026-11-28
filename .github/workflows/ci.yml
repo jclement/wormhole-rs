@@ -29,8 +29,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: mise run test:interop
 
+  install-sh:
+    # Offline tests of install.sh under dash (ubuntu), bash-as-sh (macOS) and busybox ash
+    # (alpine), then a real install of the latest release with the branch's script.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest }
+          - { os: macos-latest }
+          - { os: ubuntu-latest, container: "alpine:3" }
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    steps:
+      - if: matrix.container
+        run: apk add --no-cache python3 curl
+      - uses: actions/checkout@v6
+      - run: sh tests/install/run.sh
+      - name: Live install (latest release)
+        run: |
+          sh install.sh --dir "$RUNNER_TEMP/wh"
+          "$RUNNER_TEMP/wh/wormhole-rs" --version
+
   release:
-    needs: [check, interop]
+    needs: [check, interop, install-sh]
     if: startsWith(github.ref, 'refs/tags/v')
     # macOS runner: darwin targets link with Apple's toolchain; Linux/Windows cross via zig.
     runs-on: macos-latest

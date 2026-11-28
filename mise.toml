@@ -4,6 +4,7 @@ rust = { version = "1.100.0", components = "rustfmt,clippy" }
 goreleaser = "latest"
 "cargo:cargo-zigbuild" = "latest"
 zig = "0.14"
+shellcheck = "0.11"
 
 [env]
 # Interop tests use the local docker harness, never the public servers.
@@ -29,11 +30,16 @@ run = "cargo test --all-targets --locked"
 description = "Cross-implementation tests against Python magic-wormhole and wormhole-william in docker"
 run = "interop/run.sh"
 
+[tasks."test:install"]
+description = "install.sh against a fake local release (needs python3; no network)"
+run = "sh tests/install/run.sh"
+
 [tasks.lint]
 description = "Format check + clippy (read-only)"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --all-targets --locked -- -D warnings",
+  "shellcheck -s sh install.sh tests/install/run.sh",
 ]
 
 [tasks.fmt]
