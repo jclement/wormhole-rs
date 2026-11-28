@@ -412,6 +412,27 @@ async fn cancelling_establish_closes_the_connection() {
     .await;
 }
 
+/// Review finding 8: a peer that completes PAKE but never sends its version must not make
+/// `establish_until` deaf to its stop signal.
+#[tokio::test]
+async fn stop_is_honoured_after_pake_before_version() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let raw = RawPeer::join(&server, &code).await; // sends pake, never version
+    let stop = tokio::time::sleep(Duration::from_millis(300));
+    let result = tokio::time::timeout(PROMPT, pending.establish_until(stop))
+        .await
+        .expect("establish_until ignored stop after pake");
+    assert!(matches!(result, Ok(None)), "{:?}", result.err());
+    eventually("mailbox closed", || {
+        server.mailbox_count(wormhole::APPID) <= 1
+    })
+    .await;
+    drop(raw);
+    eventually("connections closed", || server.live_connections() == 0).await;
+}
+
 #[tokio::test]
 async fn rendezvous_lists_nameplates_for_completion() {
     let server = MockMailbox::start().await;

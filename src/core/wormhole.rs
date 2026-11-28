@@ -224,9 +224,12 @@ impl PendingWormhole {
             code,
             spake,
         } = self;
+        // Pinned so the same stop future guards both waits: PAKE and key confirmation. A peer
+        // that sends a valid pake and then nothing must not leave us deaf to Ctrl-C.
+        let mut stop = std::pin::pin!(stop);
         let waited = tokio::select! {
             result = await_pake(&mut mailbox, spake) => Some(result),
-            () = stop => None,
+            () = &mut stop => None,
         };
         let (key, early) = match waited {
             Some(Ok(found)) => found,
@@ -251,12 +254,25 @@ impl PendingWormhole {
             inbox: Inbox::default(),
             failed: None,
         };
-        match wormhole
-            .confirm(&nameplate, &config.app_versions, early)
-            .await
-        {
-            Ok(()) => Ok(Some(wormhole)),
-            Err(err) => Err(wormhole.fail(err).await),
+        let confirmed = tokio::select! {
+            result = wormhole.confirm(&nameplate, &config.app_versions, early) => Some(result),
+            () = &mut stop => None,
+        };
+        match confirmed {
+            Some(Ok(())) => Ok(Some(wormhole)),
+            Some(Err(err)) => Err(wormhole.fail(err).await),
+            None => {
+                // The key is not confirmed yet, so as far as anyone knows we never met the
+                // peer: "lonely", as upstream's boss reports before a verified message. The
+                // nameplate may already be released; releasing again is harmless.
+                let Wormhole {
+                    mut mailbox,
+                    mailbox_id,
+                    ..
+                } = wormhole;
+                abandon(&mut mailbox, Some(&nameplate), &mailbox_id, Mood::Lonely).await;
+                Ok(None)
+            }
         }
     }
 }
