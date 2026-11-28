@@ -263,7 +263,13 @@ impl MailboxClient {
     pub async fn connect(url: &str, appid: &str, side: &str) -> Result<Self, WormholeError> {
         // Boxed: the websocket handshake future is large, and nesting it inline in one more
         // async layer overflowed the 2 MiB stack of a debug test thread.
-        Box::pin(Self::connect_with_budget(url, appid, side, INBOUND_BUDGET_BYTES)).await
+        Box::pin(Self::connect_with_budget(
+            url,
+            appid,
+            side,
+            INBOUND_BUDGET_BYTES,
+        ))
+        .await
     }
 
     /// [`Self::connect`] with an explicit inbound byte budget (tests use a tiny one).

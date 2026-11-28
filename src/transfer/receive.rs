@@ -468,7 +468,7 @@ async fn receive_bulk(
             .map_err(|err| TransferError::Protocol(format!("unzip task failed: {err}")))??;
             drop(temp);
             unpacked
-                .persist(&plan.destination, false)
+                .publish(&plan.destination)
                 .map_err(TransferError::io(format!(
                     "saving {}",
                     plan.destination.display()

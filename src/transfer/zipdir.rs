@@ -11,12 +11,17 @@
 //! `..`); symlinks, devices, FIFOs and sockets are refused; the number of files and the
 //! number of bytes actually decompressed are capped at what the offer promised (`numfiles`,
 //! `numbytes`), which is also what the user agreed to and what free space was checked
-//! against, so a zip bomb stops at the promise. Extraction goes into a fresh temporary
-//! directory that the caller renames into place, so nothing is ever written outside it and
-//! a failure leaves nothing behind. Entries are opened with `create_new`, so duplicate
-//! names inside one zip are refused rather than silently overwritten.
+//! against, so a zip bomb stops at the promise. Extraction goes into a fresh, private (0700)
+//! temporary directory that the caller publishes, so nothing is ever written outside it and
+//! a failure leaves nothing behind. Every directory and file is created through
+//! [`Beneath`]: relative to a directory handle, never following a symlink, private from its
+//! first instant (finding 4). Files are created exclusively, so duplicate names inside one
+//! zip are refused rather than silently overwritten. Permission bits are restored only after
+//! publication (finding 16): files and directory entries get Python's `mode & 0o755`,
+//! directories last and deepest first; directories the zip did not describe get what a
+//! plain `mkdir` would.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
@@ -24,6 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use super::beneath::Beneath;
 use super::temp::TempPath;
 
 /// Unix file-type bits of a zip entry's external attributes (`st_mode & S_IFMT`).
@@ -144,10 +150,11 @@ fn collect_entries(
         .map_err(io_err(format!("listing {}", here.display())))?;
     names.sort();
     if names.is_empty() && !relative.as_os_str().is_empty() {
+        let meta = fs::metadata(&here).map_err(io_err(format!("reading {}", here.display())))?;
         out.push(WalkEntry {
             relative: relative.to_owned(),
             is_dir: true,
-            mode: 0o755,
+            mode: file_mode(&meta), // the directory's own mode, as Python sends it
             size: 0,
         });
     }
@@ -245,22 +252,89 @@ fn is_windows_prefix(part: &str) -> bool {
     drive || (cfg!(windows) && part.contains(':'))
 }
 
-/// Unpacks the zip at `zip_path` into a new temporary directory in `parent`, enforcing
-/// `limits`. Returns the temporary directory for the caller to rename into place.
+/// A received directory, unpacked into private staging and waiting to be published.
+#[derive(Debug)]
+pub struct Extracted {
+    temp: TempPath,
+    root: Beneath,
+    /// Final modes for files, from the zip's Unix attributes (absent: stay 0600).
+    file_modes: Vec<(PathBuf, u32)>,
+    /// Every directory under the root, with the zip's mode if it had an entry for it.
+    dir_modes: BTreeMap<PathBuf, Option<u32>>,
+}
+
+impl Extracted {
+    /// Where the staging directory is (for inspection before publishing).
+    pub fn path(&self) -> &Path {
+        self.temp.path()
+    }
+
+    /// Renames the tree to `target` (never replacing anything, see [`TempPath::persist`]),
+    /// then restores permissions through the directory handle, which still points at the
+    /// tree after the rename. Restoring is best effort, like Python's: a chmod that fails
+    /// leaves the more private staging mode.
+    pub fn publish(self, target: &Path) -> io::Result<()> {
+        let Extracted {
+            temp,
+            root,
+            file_modes,
+            dir_modes,
+        } = self;
+        temp.persist(target, false)?;
+        restore_modes(&root, &file_modes, &dir_modes);
+        Ok(())
+    }
+}
+
+/// Applies final permissions: files first, then directories deepest first (so a directory
+/// losing owner access cannot block the ones below it), then the root.
+fn restore_modes(
+    root: &Beneath,
+    file_modes: &[(PathBuf, u32)],
+    dir_modes: &BTreeMap<PathBuf, Option<u32>>,
+) {
+    for (path, mode) in file_modes {
+        let _ = root.set_mode(path, sanitize_mode(*mode));
+    }
+    let default = root.default_dir_mode().unwrap_or(0o755);
+    let mut dirs: Vec<_> = dir_modes.iter().collect();
+    dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, mode) in dirs {
+        let _ = root.set_mode(path, mode.map_or(default, sanitize_mode));
+    }
+    let _ = root.set_mode(Path::new(""), default);
+}
+
+/// Python's rule, `mode & 0o755` (`cmd_receive.py`): no setuid, setgid, sticky, or group or
+/// world write bits ever come from a peer, and nothing is made more permissive than the
+/// sender had it (a read-only file stays read-only).
+fn sanitize_mode(mode: u32) -> u32 {
+    mode & 0o755
+}
+
+/// Unpacks the zip at `zip_path` into a new private temporary directory in `parent`,
+/// enforcing `limits`. Returns it for the caller to [`Extracted::publish`].
 /// Blocking; run it off the async runtime.
 pub fn extract_zip(
     zip_path: &Path,
     parent: &Path,
     stem: &str,
     limits: ExtractLimits,
-) -> Result<TempPath, ZipDirError> {
+) -> Result<Extracted, ZipDirError> {
     let file = File::open(zip_path).map_err(io_err("opening the received zip"))?;
     let mut archive = ZipArchive::new(io::BufReader::new(file))
         .map_err(|err| ZipDirError::Zip(err.to_string()))?;
-    let target = TempPath::create_dir(parent, stem).map_err(io_err(format!(
+    let temp = TempPath::create_dir(parent, stem).map_err(io_err(format!(
         "creating a directory in {}",
         parent.display()
     )))?;
+    let root = Beneath::open(temp.path()).map_err(io_err("opening the staging directory"))?;
+    let mut extracted = Extracted {
+        temp,
+        root,
+        file_modes: Vec::new(),
+        dir_modes: BTreeMap::new(),
+    };
     let mut files = 0u64;
     let mut bytes_left = limits.max_bytes;
     for index in 0..archive.len() {
@@ -273,13 +347,18 @@ pub fn extract_zip(
             reason,
         };
         let relative = sanitize_entry_name(&raw_name).map_err(unsafe_entry)?;
-        let kind = entry.unix_mode().map(|mode| mode & S_IFMT).unwrap_or(0);
+        let mode = entry.unix_mode();
+        let kind = mode.map(|mode| mode & S_IFMT).unwrap_or(0);
         if entry.is_symlink() || !(kind == 0 || kind == S_IFREG || kind == S_IFDIR) {
             return Err(unsafe_entry("symlink, device, FIFO or socket"));
         }
-        let out_path = target.path().join(&relative);
+        extracted.note_parents(&relative);
         if entry.is_dir() || kind == S_IFDIR {
-            fs::create_dir_all(&out_path).map_err(io_err(format!("creating {raw_name:?}")))?;
+            extracted
+                .root
+                .create_dir_all(&relative)
+                .map_err(io_err(format!("creating {raw_name:?}")))?;
+            extracted.dir_modes.insert(relative, mode);
             continue;
         }
         files += 1;
@@ -289,13 +368,9 @@ pub fn extract_zip(
                 limit: limits.max_files,
             });
         }
-        if let Some(dir) = out_path.parent() {
-            fs::create_dir_all(dir).map_err(io_err(format!("creating {raw_name:?}")))?;
-        }
-        let mut out = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
+        let (mut out, _) = extracted
+            .root
+            .create_file(&relative)
             .map_err(io_err(format!("writing {raw_name:?}")))?;
         bytes_left = copy_limited(&mut entry, &mut out, bytes_left).map_err(|err| match err {
             CopyError::Io(source) => ZipDirError::Io {
@@ -307,9 +382,23 @@ pub fn extract_zip(
                 limit: limits.max_bytes,
             },
         })?;
-        set_permissions(&out_path, entry.unix_mode());
+        if let Some(mode) = mode {
+            extracted.file_modes.push((relative, mode));
+        }
     }
-    Ok(target)
+    Ok(extracted)
+}
+
+impl Extracted {
+    /// Records every ancestor of `relative` as a directory (with no mode of its own unless
+    /// the zip later describes it).
+    fn note_parents(&mut self, relative: &Path) {
+        let mut ancestor = relative.parent();
+        while let Some(dir) = ancestor.filter(|dir| !dir.as_os_str().is_empty()) {
+            self.dir_modes.entry(dir.to_owned()).or_insert(None);
+            ancestor = dir.parent();
+        }
+    }
 }
 
 enum CopyError {
@@ -338,21 +427,6 @@ fn copy_limited(
         writer.write_all(&buf[..n]).map_err(CopyError::Io)?;
     }
 }
-
-/// Restores permission bits like Python's receiver: `mode & 0o755`, so no setuid, setgid,
-/// sticky or group/world-write bits ever come from a peer.
-#[cfg(unix)]
-fn set_permissions(path: &Path, mode: Option<u32>) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Some(mode) = mode {
-        // Owner must keep read/write or we could not clean up or overwrite later.
-        let bits = (mode & 0o755) | 0o600;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(bits));
-    }
-}
-
-#[cfg(not(unix))]
-fn set_permissions(_path: &Path, _mode: Option<u32>) {}
 
 #[cfg(test)]
 mod tests {
@@ -474,7 +548,7 @@ mod tests {
         };
         let extracted = extract_zip(built.temp.path(), out.path(), "tree", limits).unwrap();
         let dest = out.path().join("tree");
-        extracted.persist(&dest, false).unwrap();
+        extracted.publish(&dest).unwrap();
         assert_eq!(fs::read(dest.join("sub/deeper/c.txt")).unwrap(), b"deep\n");
         assert_eq!(
             fs::read(dest.join("with space/d.txt")).unwrap(),
@@ -482,6 +556,22 @@ mod tests {
         );
         assert_eq!(fs::read(dest.join("ünïcode.txt")).unwrap(), b"u\n");
         assert!(dest.join("empty").is_dir());
+    }
+
+    /// Finding 16, sending half: an empty directory travels with its own mode.
+    #[cfg(unix)]
+    #[test]
+    fn empty_directories_carry_their_source_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("tree");
+        fs::create_dir_all(root.join("secret")).unwrap();
+        fs::set_permissions(root.join("secret"), fs::Permissions::from_mode(0o700)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let built = build_zip(&root, tmp.path()).unwrap();
+        let mut archive = ZipArchive::new(File::open(built.temp.path()).unwrap()).unwrap();
+        let entry = archive.by_name("secret/").unwrap();
+        assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o700);
     }
 
     #[cfg(unix)]
@@ -602,10 +692,78 @@ mod tests {
         zip.write_all(b"x").unwrap();
         zip.finish().unwrap();
         let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
-        let mode = fs::metadata(out.path().join("suid"))
+        let dest = tmp.path().join("published");
+        out.publish(&dest).unwrap();
+        let mode = fs::metadata(dest.join("suid"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o7777, 0o755);
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Finding 4: until extraction is complete, nothing in the staging tree is readable by
+    /// anyone else, whatever the archive asks for and whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn staging_is_private_until_published() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("perm.zip");
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        let open = SimpleFileOptions::default().unix_permissions(0o755);
+        zip.add_directory("pub/", open).unwrap();
+        zip.start_file("pub/world.txt", open).unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.start_file(
+            "implicit/deep/key",
+            SimpleFileOptions::default().unix_permissions(0o600),
+        )
+        .unwrap();
+        zip.write_all(b"secret").unwrap();
+        zip.finish().unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let staging = out.path().to_owned();
+        assert_eq!(mode_of(&staging), 0o700);
+        for dir in ["pub", "implicit", "implicit/deep"] {
+            assert_eq!(mode_of(&staging.join(dir)), 0o700, "{dir}");
+        }
+        for file in ["pub/world.txt", "implicit/deep/key"] {
+            assert_eq!(mode_of(&staging.join(file)), 0o600, "{file}");
+        }
+    }
+
+    /// Finding 16: after publishing, modes follow Python's `mode & 0o755` exactly for files
+    /// and directory entries (a read-only file stays read-only, an explicit 0700 directory
+    /// stays 0700); directories the zip never described get a plain mkdir's mode.
+    #[cfg(unix)]
+    #[test]
+    fn published_modes_follow_the_python_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("perm.zip");
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        let with = |mode| SimpleFileOptions::default().unix_permissions(mode);
+        zip.add_directory("private/", with(0o700)).unwrap();
+        zip.start_file("private/ro.txt", with(0o444)).unwrap();
+        zip.write_all(b"r").unwrap();
+        zip.add_directory("locked/", with(0o555)).unwrap();
+        zip.start_file("locked/inner/x", with(0o664)).unwrap();
+        zip.write_all(b"x").unwrap();
+        zip.finish().unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let dest = tmp.path().join("tree");
+        out.publish(&dest).unwrap();
+        let plain = tmp.path().join("plain-mkdir");
+        fs::create_dir(&plain).unwrap();
+        let default = mode_of(&plain);
+        assert_eq!(mode_of(&dest.join("private")), 0o700);
+        assert_eq!(mode_of(&dest.join("private/ro.txt")), 0o444);
+        assert_eq!(mode_of(&dest.join("locked")), 0o555);
+        assert_eq!(mode_of(&dest.join("locked/inner")), default);
+        assert_eq!(mode_of(&dest.join("locked/inner/x")), 0o644);
+        assert_eq!(mode_of(&dest), default);
     }
 }

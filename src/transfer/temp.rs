@@ -45,11 +45,16 @@ impl TempPath {
         ))
     }
 
-    /// Creates a new, empty directory `dir/.{stem}.{random}.part`.
+    /// Creates a new, empty directory `dir/.{stem}.{random}.part`, accessible only by us
+    /// from the moment it exists (mode 0700 on Unix): received files are staged in it before
+    /// their final permissions are known (finding 4).
     pub fn create_dir(dir: &Path, stem: &str) -> io::Result<TempPath> {
         for _ in 0..16 {
             let path = dir.join(random_name(stem));
-            match fs::create_dir(&path) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self::armed(path, true)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),

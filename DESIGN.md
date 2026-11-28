@@ -236,8 +236,20 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   replace anything for a directory).
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
-  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear;
-  permission bits are restored as `mode & 0o755` (Python's rule).
+  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear.
+  **Staging is private from the first instant** (findings 4, 16): the staging directory is
+  0700 and every directory/file in it is created 0700/0600 through `transfer/beneath.rs`,
+  relative to an open directory handle with `O_NOFOLLOW`, so a symlink swapped into the
+  staging tree mid-extraction fails the entry instead of redirecting it. Permission bits are
+  restored only after publication, through that same handle (it follows the renamed tree):
+  files and directory entries get Python's `mode & 0o755`, directories last and deepest first;
+  directories the zip did not describe, and the top-level directory, get a plain `mkdir`'s
+  mode (`0777 & !umask`, found with a probe directory since reading the umask means setting
+  it). Two deliberate differences from Python: a file without Unix mode bits stays 0600
+  (Python chmods it to 0000), and nothing ever becomes more permissive than `mode & 0o755`.
+  **Limits**: on Windows the handle-relative, no-follow walk falls back to ordinary paths;
+  and the staging root itself is created and opened by path, so an adversary who can write
+  to the destination's *parent* directory (without the sticky bit) can still swap it.
 - `--only-text`: upstream parses it but ignores it; we refuse file/directory offers with
   `transfer rejected`, as its help text promises.
 - `wormhole ssh invite|accept` (appid `lothar.com/wormhole/ssh-add`): the inviter allocates

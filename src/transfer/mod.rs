@@ -11,6 +11,7 @@
 //!
 //! Entry points: [`send::send`], [`receive::receive`], [`ssh::invite`], [`ssh::accept`].
 
+pub mod beneath;
 pub mod messages;
 pub mod receive;
 pub mod send;
