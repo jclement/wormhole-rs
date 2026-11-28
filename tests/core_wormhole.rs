@@ -230,6 +230,110 @@ async fn out_of_order_and_duplicate_messages_are_delivered_once_in_order() {
     wormhole.close(Mood::Happy).await.unwrap();
 }
 
+/// Review finding 7: a mailbox may replay in any order, so the peer's `version` and phase 0
+/// can both precede its `pake`. Everything after `version` in that early batch must survive.
+#[tokio::test]
+async fn version_and_app_messages_before_pake_are_all_kept() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let raw = async {
+        // Learn the key from the creator's pake first, then post version, 0 and 1 before our
+        // own pake, so the creator sees them in exactly that order.
+        let side = random_side();
+        let mut mailbox = MailboxClient::connect(&server.url(), wormhole::APPID, &side)
+            .await
+            .unwrap();
+        let nameplate = wordlist::parse_nameplate(&code).unwrap();
+        let mailbox_id = mailbox.claim(nameplate).await.unwrap();
+        mailbox.open(&mailbox_id).await.unwrap();
+        let theirs = mailbox.next_message().await.unwrap();
+        assert_eq!(theirs.phase, "pake");
+        let (spake, outbound) = Spake2::<Ed25519Group>::start_symmetric(
+            &Password::new(code.as_bytes()),
+            &Identity::new(wormhole::APPID.as_bytes()),
+        );
+        let body: Value = serde_json::from_slice(&theirs.body).unwrap();
+        let msg = hex::decode(body["pake_v1"].as_str().unwrap()).unwrap();
+        let key: [u8; 32] = spake.finish(&msg).unwrap().try_into().unwrap();
+        let mut raw = RawPeer { mailbox, key };
+        raw.send("version", br#"{"app_versions": {}}"#).await;
+        raw.send("0", br#"{"n":0}"#).await;
+        raw.send("1", br#"{"n":1}"#).await;
+        let pake = json!({"pake_v1": hex::encode(outbound)}).to_string();
+        raw.mailbox.add("pake", pake.as_bytes()).await.unwrap();
+        raw
+    };
+    let (wormhole, _raw) = tokio::join!(pending.establish(), raw);
+    let mut wormhole = wormhole.unwrap();
+    for n in 0..2 {
+        let got = tokio::time::timeout(PROMPT, wormhole.receive_json())
+            .await
+            .expect("phase replayed before pake was lost")
+            .unwrap();
+        assert_eq!(got, json!({"n": n}));
+    }
+}
+
+/// Review finding 2: someone who never sends a pake (an attacker without the code, or a
+/// hostile mailbox) must not be able to make us hold unbounded pre-authentication data.
+/// 2 MiB of distinct junk phases has to end the wait instead of being retained forever.
+#[tokio::test]
+async fn pre_pake_flood_is_refused_not_buffered() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let flood = async {
+        // A raw websocket client whose reads run in their own task: the mock server stops
+        // reading while it writes echoes, so a client that only writes would deadlock with it.
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        let (socket, _) = tokio_tungstenite::connect_async(server.url())
+            .await
+            .unwrap();
+        let (mut write, mut read) = socket.split();
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut claimed_tx = Some(claimed_tx);
+            while let Some(Ok(frame)) = read.next().await {
+                let Ok(text) = frame.to_text() else { continue };
+                let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+                if value["type"] == "claimed"
+                    && let Some(tx) = claimed_tx.take()
+                {
+                    let _ = tx.send(value["mailbox"].as_str().unwrap_or("").to_owned());
+                }
+            }
+        });
+        let nameplate = wordlist::parse_nameplate(&code).unwrap();
+        let commands = [
+            json!({"type": "bind", "appid": wormhole::APPID, "side": random_side()}),
+            json!({"type": "claim", "nameplate": nameplate}),
+        ];
+        for command in commands {
+            write.send(Frame::text(command.to_string())).await.unwrap();
+        }
+        let mailbox_id = claimed_rx.await.unwrap();
+        let open = json!({"type": "open", "mailbox": mailbox_id});
+        write.send(Frame::text(open.to_string())).await.unwrap();
+        let body = "5a".repeat(64 * 1024);
+        for n in 0..32 {
+            let add = json!({"type": "add", "phase": format!("junk-{n}"), "body": body});
+            if write.send(Frame::text(add.to_string())).await.is_err() {
+                break;
+            }
+        }
+        (write, reader)
+    };
+    let (result, _flooder) = tokio::join!(tokio::time::timeout(PROMPT, pending.establish()), flood);
+    let result = result.expect("a pre-pake flood was buffered instead of refused");
+    assert!(
+        matches!(result, Err(WormholeError::Protocol(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 #[tokio::test]
 async fn tampered_app_message_is_wrong_code_and_tears_down() {
     let server = MockMailbox::start().await;
@@ -367,6 +471,27 @@ async fn cancelling_establish_closes_the_connection() {
     .await;
 }
 
+/// Review finding 8: a peer that completes PAKE but never sends its version must not make
+/// `establish_until` deaf to its stop signal.
+#[tokio::test]
+async fn stop_is_honoured_after_pake_before_version() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let raw = RawPeer::join(&server, &code).await; // sends pake, never version
+    let stop = tokio::time::sleep(Duration::from_millis(300));
+    let result = tokio::time::timeout(PROMPT, pending.establish_until(stop))
+        .await
+        .expect("establish_until ignored stop after pake");
+    assert!(matches!(result, Ok(None)), "{:?}", result.err());
+    eventually("mailbox closed", || {
+        server.mailbox_count(wormhole::APPID) <= 1
+    })
+    .await;
+    drop(raw);
+    eventually("connections closed", || server.live_connections() == 0).await;
+}
+
 #[tokio::test]
 async fn rendezvous_lists_nameplates_for_completion() {
     let server = MockMailbox::start().await;
@@ -381,6 +506,37 @@ async fn rendezvous_lists_nameplates_for_completion() {
     });
     sender.unwrap().close(Mood::Happy).await.unwrap();
     receiver.unwrap().close(Mood::Happy).await.unwrap();
+}
+
+/// Review finding 1: nameplates come from the server and end up printed as completion
+/// candidates; anything but a plain decimal nameplate is dropped before it gets that far.
+/// A hostile server is played by hand: it answers `list` with poisoned entries.
+#[tokio::test]
+async fn listed_nameplates_are_decimal_only() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let welcome = json!({"type": "welcome", "welcome": {}});
+        socket.send(Frame::text(welcome.to_string())).await.unwrap();
+        while let Some(Ok(frame)) = socket.next().await {
+            let Ok(text) = frame.to_text() else { continue };
+            let command: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            if command["type"] == "list" {
+                let reply = json!({"type": "nameplates", "nameplates": [
+                    {"id": "1"}, {"id": "\u{1b}]52;c;cHduZWQ=\u{7}"}, {"id": "12abc"},
+                    {"id": ""}, {"id": "4\u{1b}[2J"}, {"id": "17"},
+                ]});
+                socket.send(Frame::text(reply.to_string())).await.unwrap();
+            }
+        }
+    });
+    let mut rendezvous = Wormhole::connect(WormholeConfig::new(url)).await.unwrap();
+    assert_eq!(rendezvous.list_nameplates().await.unwrap(), vec!["1", "17"]);
+    server.abort();
 }
 
 #[tokio::test]

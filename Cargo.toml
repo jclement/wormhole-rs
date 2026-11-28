@@ -29,6 +29,10 @@ hex = "0.4"
 spake2 = "0.4"
 crypto_secretbox = "0.1"
 hkdf = "0.12"
+# NFC for the SPAKE2 password/identity and derive_key purposes, as upstream's util.to_bytes
+# does; without it a decomposed hand-typed code never matches Python's (pure Rust, no deps
+# beyond tinyvec)
+unicode-normalization = "0.1"
 sha2 = "0.10"
 rand = "0.8"
 # directories travel as zip/deflate, like the Python client
@@ -42,7 +46,6 @@ thiserror = "2"
 # addresses for our direct hints (if-addrs: libc getifaddrs / Windows API, no unsafe in our code)
 socket2 = "0.6"
 if-addrs = "0.15"
-anyhow = "1"
 # `--qr`: Project Nayuki's QR encoder, one file, no dependencies (DESIGN.md decision 7)
 qrcodegen = "1.8"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
@@ -52,6 +55,8 @@ snow = { version = "0.10", default-features = false, features = ["default-resolv
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+# paused-clock tests for timeouts (start_paused)
+tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
 tempfile = "3"
 

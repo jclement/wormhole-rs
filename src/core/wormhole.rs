@@ -31,6 +31,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
+use unicode_normalization::UnicodeNormalization;
 
 use super::crypto::{self, KEY_LENGTH};
 use super::mailbox::{MailboxClient, PeerMessage, Welcome, random_side};
@@ -40,6 +41,16 @@ use super::wordlist;
 /// Bounds memory a hostile peer could make us hold; real peers are never more than a few
 /// messages ahead.
 const MAX_PHASE_LOOKAHEAD: u64 = 1024;
+
+/// Total bytes of peer messages we hold before the peer's pake (finding 2). Until SPAKE2
+/// finishes, anyone who reached the mailbox can send them, code or no code; a real peer
+/// sends at most a version and a few small phases this early.
+const MAX_EARLY_BYTES: usize = 1024 * 1024;
+
+/// Total ciphertext bytes the reorder buffers (application and `dilate-N` together) may hold
+/// waiting for an earlier phase. Authenticated peers only, but a count alone would still
+/// allow gigabytes; real peers are a message or two ahead.
+const MAX_REORDER_BYTES: usize = 64 * 1024 * 1024;
 
 /// How a wormhole ended; sent to the mailbox server on close (it only logs it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,9 +148,13 @@ impl Rendezvous {
         self.mailbox.welcome()
     }
 
-    /// Nameplates currently in use on the server, for [`wordlist::complete_code`].
+    /// Nameplates currently in use on the server, for [`wordlist::complete_code`]. Only
+    /// plain decimal nameplates (at most [`MAX_NAMEPLATE_LEN`] digits) are kept: these come
+    /// from the server and are printed as completion candidates, so anything else (escape
+    /// sequences included) is dropped here (finding 1).
     pub async fn list_nameplates(&mut self) -> Result<Vec<String>, WormholeError> {
-        self.mailbox.list().await
+        let listed = self.mailbox.list().await?;
+        Ok(listed.into_iter().filter(|n| is_listable(n)).collect())
     }
 
     /// Allocates a nameplate and generates a code with `code_length` words after it.
@@ -166,6 +181,15 @@ impl Rendezvous {
     }
 }
 
+/// Longest nameplate kept from a server listing; real ones are a few digits.
+pub const MAX_NAMEPLATE_LEN: usize = 32;
+
+/// A nameplate worth offering for completion: 1 to [`MAX_NAMEPLATE_LEN`] ASCII digits.
+fn is_listable(nameplate: &str) -> bool {
+    (1..=MAX_NAMEPLATE_LEN).contains(&nameplate.len())
+        && nameplate.bytes().all(|b| b.is_ascii_digit())
+}
+
 // ---- Stage 2: code known, waiting for the peer ----
 
 /// A wormhole whose code is known and whose PAKE message is already in the mailbox, waiting
@@ -190,8 +214,8 @@ impl PendingWormhole {
         let mailbox_id = mailbox.claim(&nameplate).await?;
         mailbox.open(&mailbox_id).await?;
         let (spake, outbound) = Spake2::<Ed25519Group>::start_symmetric(
-            &Password::new(code.as_bytes()),
-            &Identity::new(config.appid.as_bytes()),
+            &Password::new(to_bytes(&code)),
+            &Identity::new(&to_bytes(&config.appid)),
         );
         let body = json!({ "pake_v1": hex::encode(outbound) }).to_string();
         mailbox.add("pake", body.as_bytes()).await?;
@@ -244,9 +268,14 @@ impl PendingWormhole {
             code,
             spake,
         } = self;
+        // Pinned so the same stop future guards both waits: PAKE and key confirmation. A peer
+        // that sends a valid pake and then nothing must not leave us deaf to Ctrl-C.
+        let mut stop = std::pin::pin!(stop);
         let waited = tokio::select! {
-            result = await_pake(&mut mailbox, spake) => Some(result),
-            () = stop => None,
+            // Boxed: both waits are large futures; keeping them off this one keeps every
+            // transfer future (which embeds it) small.
+            result = Box::pin(await_pake(&mut mailbox, spake)) => Some(result),
+            () = &mut stop => None,
         };
         let (key, early) = match waited {
             Some(Ok(found)) => found,
@@ -273,12 +302,26 @@ impl PendingWormhole {
             inbox: Inbox::default(),
             failed: None,
         };
-        match wormhole
-            .confirm(&nameplate, &version_body(&config), early)
-            .await
-        {
-            Ok(()) => Ok(Some(wormhole)),
-            Err(err) => Err(wormhole.fail(err).await),
+        let body = version_body(&config);
+        let confirmed = tokio::select! {
+            result = Box::pin(wormhole.confirm(&nameplate, &body, early)) => Some(result),
+            () = &mut stop => None,
+        };
+        match confirmed {
+            Some(Ok(())) => Ok(Some(wormhole)),
+            Some(Err(err)) => Err(wormhole.fail(err).await),
+            None => {
+                // The key is not confirmed yet, so as far as anyone knows we never met the
+                // peer: "lonely", as upstream's boss reports before a verified message. The
+                // nameplate may already be released; releasing again is harmless.
+                let Wormhole {
+                    mut mailbox,
+                    mailbox_id,
+                    ..
+                } = wormhole;
+                abandon(&mut mailbox, Some(&nameplate), &mailbox_id, Mood::Lonely).await;
+                Ok(None)
+            }
         }
     }
 }
@@ -291,13 +334,33 @@ async fn await_pake(
     spake: Spake2<Ed25519Group>,
 ) -> Result<([u8; KEY_LENGTH], Vec<PeerMessage>), WormholeError> {
     let mut early = Vec::new();
+    let mut early_bytes = 0usize;
     loop {
         let message = mailbox.next_message().await?;
         if message.phase == "pake" {
             return Ok((finish_pake(spake, &message.body)?, early));
         }
+        early_bytes += message_bytes(&message);
+        if early_bytes > MAX_EARLY_BYTES {
+            return Err(WormholeError::Protocol(format!(
+                "peer sent more than {MAX_EARLY_BYTES} bytes before its key exchange"
+            )));
+        }
         early.push(message);
     }
+}
+
+/// Upstream's `util.to_bytes`: the NFC-normalised UTF-8 of `text`. Python applies it to the
+/// code and appid before SPAKE2 and to every `derive_key` purpose, so a code typed with a
+/// decomposed accent ("cafe\u{301}") is the same password as the composed one ("caf\u{e9}").
+/// ASCII (every generated code) is unchanged.
+fn to_bytes(text: &str) -> Vec<u8> {
+    text.nfc().collect::<String>().into_bytes()
+}
+
+/// What a held peer message costs us, for the byte budgets.
+fn message_bytes(message: &PeerMessage) -> usize {
+    message.body.len() + message.phase.len() + message.side.len()
 }
 
 /// The close mood for a failure: "scary" when a message failed to decrypt, else "errory".
@@ -473,7 +536,7 @@ impl Wormhole {
     /// # Panics
     /// If `length` exceeds [`crypto::MAX_DERIVED_LENGTH`] (8160 bytes).
     pub fn derive_key(&self, purpose: &str, length: usize) -> Vec<u8> {
-        crypto::derive_key(&self.key, purpose.as_bytes(), length)
+        crypto::derive_key(&self.key, &to_bytes(purpose), length)
     }
 
     /// The peer's decrypted `app_versions` from the version phase (`{}` if it sent none).
@@ -544,7 +607,13 @@ impl Wormhole {
             };
             if message.phase == "version" {
                 let plaintext = decrypt(&self.key, &message)?;
-                return self.record_versions(&plaintext);
+                self.record_versions(&plaintext)?;
+                // The mailbox already marked the rest of the early batch as processed, so
+                // it will never be delivered again: file it now or lose it (finding 7).
+                for message in early {
+                    self.inbox.absorb(&self.key, message)?;
+                }
+                return Ok(());
             }
             self.inbox.absorb(&self.key, message)?;
         }
@@ -595,7 +664,6 @@ fn version_body(config: &WormholeConfig) -> Value {
 /// The receive-side reorder buffer: decrypted application messages waiting for their turn,
 /// so the application sees phases 0, 1, 2, ... exactly once each, whatever order and however
 /// many times the mailbox delivers them.
-#[derive(Default)]
 struct Inbox {
     /// The phase `receive_json` returns next.
     next_phase: u64,
@@ -604,9 +672,30 @@ struct Inbox {
     /// The same pair for the separately numbered `dilate-N` phases.
     next_dilate: u64,
     waiting_dilate: BTreeMap<u64, Vec<u8>>,
+    /// Ciphertext bytes behind everything in both `waiting` maps, against `budget`.
+    buffered: usize,
+    /// [`MAX_REORDER_BYTES`] outside tests.
+    budget: usize,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Inbox::with_budget(MAX_REORDER_BYTES)
+    }
 }
 
 impl Inbox {
+    fn with_budget(budget: usize) -> Self {
+        Inbox {
+            next_phase: 0,
+            waiting: BTreeMap::new(),
+            next_dilate: 0,
+            waiting_dilate: BTreeMap::new(),
+            buffered: 0,
+            budget,
+        }
+    }
+
     /// Files one peer message. Numeric phases and `dilate-N` phases are decrypted with `key`
     /// and buffered in their own queues; other phases (a late "version", anything unknown)
     /// are ignored, as upstream ignores unrecognised phases. Fails with `WrongCode` if the
@@ -632,21 +721,48 @@ impl Inbox {
                 message.phase
             )));
         }
+        // Checked on the ciphertext, before decrypting, so an over-budget message never costs
+        // a second copy.
+        let cost = message.body.len();
+        if self.buffered + cost > self.budget {
+            return Err(WormholeError::Protocol(format!(
+                "peer is more than {} bytes ahead of what we have read",
+                self.budget
+            )));
+        }
         let plaintext = decrypt(key, &message)?;
         waiting.insert(number, plaintext);
+        self.buffered += cost;
         Ok(())
+    }
+
+    /// Takes phase `next` out of `waiting`, returning its budget. The ciphertext cost is the
+    /// plaintext plus the nonce and tag `crypto::seal` added.
+    fn take(
+        waiting: &mut BTreeMap<u64, Vec<u8>>,
+        next: u64,
+        buffered: &mut usize,
+    ) -> Option<Vec<u8>> {
+        let plaintext = waiting.remove(&next)?;
+        *buffered =
+            buffered.saturating_sub(plaintext.len() + crypto::NONCE_LENGTH + crypto::TAG_LENGTH);
+        Some(plaintext)
     }
 
     /// The next in-order application plaintext, if it has arrived.
     fn pop_next(&mut self) -> Option<Vec<u8>> {
-        let plaintext = self.waiting.remove(&self.next_phase)?;
+        let plaintext = Self::take(&mut self.waiting, self.next_phase, &mut self.buffered)?;
         self.next_phase += 1;
         Some(plaintext)
     }
 
     /// The next in-order `dilate-N` plaintext, if it has arrived.
     fn pop_next_dilate(&mut self) -> Option<Vec<u8>> {
-        let plaintext = self.waiting_dilate.remove(&self.next_dilate)?;
+        let plaintext = Self::take(
+            &mut self.waiting_dilate,
+            self.next_dilate,
+            &mut self.buffered,
+        )?;
         self.next_dilate += 1;
         Some(plaintext)
     }
@@ -709,14 +825,28 @@ mod tests {
         for case in all["spake2"].as_array().unwrap() {
             let entropy = hex::decode(case["rust_entropy"].as_str().unwrap()).unwrap();
             let (spake, ours) = Spake2::<Ed25519Group>::start_symmetric_with_rng(
-                &Password::new(case["code"].as_str().unwrap().as_bytes()),
-                &Identity::new(case["appid"].as_str().unwrap().as_bytes()),
+                &Password::new(to_bytes(case["code"].as_str().unwrap())),
+                &Identity::new(&to_bytes(case["appid"].as_str().unwrap())),
                 FixedRng(entropy),
             );
             assert_eq!(hex::encode(&ours), case["rust_msg"].as_str().unwrap());
             let body = json!({ "pake_v1": case["python_msg"] }).to_string();
             let key = finish_pake(spake, body.as_bytes()).unwrap();
             assert_eq!(hex::encode(key), case["key"].as_str().unwrap());
+        }
+    }
+
+    #[test]
+    fn to_bytes_matches_python_nfc() {
+        let all: Value =
+            serde_json::from_str(include_str!("../../tests/vectors/core_vectors.json")).unwrap();
+        for case in all["nfc"].as_array().unwrap() {
+            let input = hex::decode(case["input"].as_str().unwrap()).unwrap();
+            let text = String::from_utf8(input).unwrap();
+            assert_eq!(
+                hex::encode(to_bytes(&text)),
+                case["output"].as_str().unwrap()
+            );
         }
     }
 
@@ -850,6 +980,44 @@ mod tests {
             version_body(&config),
             json!({"can-dilate": ["ged"], "app_versions": {"x": 1}})
         );
+    }
+
+    /// Finding 2: many individually small, valid messages must still hit one aggregate
+    /// budget, shared by the application and dilation queues, and the budget comes back as
+    /// messages are read.
+    #[test]
+    fn inbox_enforces_one_aggregate_byte_budget() {
+        let key = [3u8; 32];
+        let cost = 100 + crypto::NONCE_LENGTH + crypto::TAG_LENGTH;
+        let mut inbox = Inbox::with_budget(cost * 4);
+        // Phase 0 never arrives, so everything waits.
+        for phase in ["1", "2", "dilate-1", "dilate-2"] {
+            inbox
+                .absorb(&key, sealed(&key, "aa", phase, &[0; 100]))
+                .unwrap();
+        }
+        let over = inbox.absorb(&key, sealed(&key, "aa", "3", &[0; 100]));
+        assert!(matches!(over, Err(WormholeError::Protocol(_))), "{over:?}");
+        let over = inbox.absorb(&key, sealed(&key, "aa", "dilate-3", &[0; 100]));
+        assert!(matches!(over, Err(WormholeError::Protocol(_))), "{over:?}");
+        // Reading frees budget.
+        let mut inbox = Inbox::with_budget(cost * 2);
+        inbox
+            .absorb(&key, sealed(&key, "aa", "0", &[0; 100]))
+            .unwrap();
+        inbox
+            .absorb(&key, sealed(&key, "aa", "1", &[0; 100]))
+            .unwrap();
+        assert!(
+            inbox
+                .absorb(&key, sealed(&key, "aa", "2", &[0; 100]))
+                .is_err()
+        );
+        assert!(inbox.pop_next().is_some());
+        assert_eq!(inbox.buffered, cost);
+        inbox
+            .absorb(&key, sealed(&key, "aa", "2", &[0; 100]))
+            .unwrap();
     }
 
     #[test]

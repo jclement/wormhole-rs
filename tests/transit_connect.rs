@@ -369,3 +369,79 @@ async fn large_transfer_relay() {
     .await;
     println!("relay: 64 MiB in 256 KiB records at {rate:.1} MiB/s");
 }
+
+/// Review finding 3: anyone who can reach our listener can open silent connections. Beyond a
+/// small number of concurrent inbound handshakes they must be closed at once, and the real
+/// peer must still get through (here via our outbound dial to its hint).
+#[tokio::test]
+async fn inbound_flood_is_capped_and_the_peer_still_connects() {
+    use tokio::io::AsyncReadExt;
+    const SILENT: usize = 40;
+    let receiver = Transit::new(TransitRole::Receiver, config(None))
+        .await
+        .expect("receiver transit");
+    let sender = Transit::new(TransitRole::Sender, config(None))
+        .await
+        .expect("sender transit");
+    let receiver_message: wormhole::transit::TransitMessage =
+        serde_json::from_value(serde_json::to_value(receiver.message()).unwrap()).unwrap();
+    let sender_message: wormhole::transit::TransitMessage =
+        serde_json::from_value(serde_json::to_value(sender.message()).unwrap()).unwrap();
+    let port = receiver_message
+        .direct_hints()
+        .next()
+        .expect("receiver advertises a direct hint")
+        .port;
+    let key = TransitKey::new([7; 32]);
+
+    // The receiver's race is running (it accepts only while connecting).
+    let receiver_key = key.clone();
+    let race = tokio::spawn(async move { receiver.connect(&receiver_key, &sender_message).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut silent = Vec::new();
+    for _ in 0..SILENT {
+        silent.push(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect to the receiver's listener"),
+        );
+    }
+    // Excess connections are closed by the receiver right away: reading sees EOF (or a
+    // reset), long before the 5 s handshake timeout.
+    let mut closed = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    for stream in &mut silent {
+        let mut byte = [0u8; 1];
+        // The receiver writes its handshake line first on accepted connections; drain it.
+        loop {
+            match tokio::time::timeout_at(deadline, stream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => {
+                    closed += 1;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(
+        closed >= SILENT - 16,
+        "only {closed} of {SILENT} silent inbound connections were refused"
+    );
+
+    // The legitimate sender still connects while the flood holds the inbound slots.
+    let sender_pipe = tokio::time::timeout(
+        Duration::from_secs(10),
+        sender.connect(&key, &receiver_message),
+    )
+    .await
+    .expect("sender connect timed out")
+    .expect("sender connects despite the flood");
+    let receiver_pipe = race
+        .await
+        .unwrap()
+        .expect("receiver connects despite the flood");
+    let (mut sender_pipe, mut receiver_pipe) = (sender_pipe, receiver_pipe);
+    exchange(&mut sender_pipe, &mut receiver_pipe).await;
+    drop(silent);
+}

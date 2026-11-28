@@ -137,18 +137,71 @@
    "appid": "lothar.com/wormhole/text-or-file-xfer",
    "rust_entropy": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
    "rust_msg": "53360713b6a235af5b7f00b44842a5d57021872c5f4c6a5163a6a460d84c8db347",
-   "python_msg": "5306d056add62f8ea957d8fccc986464031b60c9737ec2cf39d507eff69b7d36cd",
-   "key": "464df9fe108c791ba8298babce39300bf539a89c5dee72ebc8e93551334b5542",
-   "verifier": "bda2822dfec266916b322fa259027e5cdff83fb99acbe5eb94a198e56e7e0c4f"
+   "python_msg": "53caf41e2df0a429f6b9ec853988d69afd7b47aeb86561c6d53cf601d98a1befbe",
+   "key": "e69aa3c246f6f423f1be7a5965b110975eec95fb6cbca4d22ccab37f153dd0ec",
+   "verifier": "16c333ea157b66ee68b20732928150f77934bb9e83d6fc4f5cb6b29c7f89e404"
   },
   {
    "code": "7-crossover-clockwork",
    "appid": "lothar.com/wormhole/text-or-file-xfer",
    "rust_entropy": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
    "rust_msg": "534da7e0cb012188d6a9f6d20c25488e35810e367fd4d51f4c9fba3932340c7fca",
-   "python_msg": "530f78d82264a377d82bbf0dc519cba1e65953b1ce70fb1244ff09ddf59ae4b116",
-   "key": "1e8f59bf8023faacd0f667e579d69f1b91c48f1851b012c540a39d389b477c37",
-   "verifier": "b2f2072dd85c167eb3e06dd413d4c0c7d7e724af135db011aa7fe2a37f33c473"
+   "python_msg": "539f800edb6218b1e17b5d5dc6a2c23833cbcfdf72321f66ece051130733e92b9c",
+   "key": "22bd4d6681cd5d53b457d845a58c20594c28dc4cc49f103c815e67b4eac907a7",
+   "verifier": "f24c08c6ab63207962194d54b26601eaffb3fc89c15cb29474e0099dfad6bbc8"
+  },
+  {
+   "code": "4-caf\u00e9-test",
+   "appid": "lothar.com/wormhole/text-or-file-xfer",
+   "rust_entropy": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+   "rust_msg": "5330d1061dda9e8dc0b0d246aedcbceefa476a90c0c239322a1b1b7c403aa65550",
+   "python_msg": "53d6859b962b556b44a6f5b8bed1369bd6e0e35cbe9b0b41a50b7e46df5174b955",
+   "key": "f80a565b7daeb9b3b397134f6a6cb2fcdde4f2b183a26f483304c5b26c2c7f37",
+   "verifier": "a3d78ce1717592ca6a33b6629154db72c0435f3364276368d0b4674e448189f3"
+  },
+  {
+   "code": "4-cafe\u0301-test",
+   "appid": "lothar.com/wormhole/text-or-file-xfer",
+   "rust_entropy": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+   "rust_msg": "5330d1061dda9e8dc0b0d246aedcbceefa476a90c0c239322a1b1b7c403aa65550",
+   "python_msg": "5399eff71444b831dd3471302d79dd5ab1872629135f066e19abb007cda38a22aa",
+   "key": "224432eb78ebe659de9bd3c73f19a1570836c672769e8b291d599d87874edf79",
+   "verifier": "169a954111da92ee20ec12b2c1af95bf4761e80305a235df5981c7cdfbdb2013"
+  },
+  {
+   "code": "4-purple-sausages",
+   "appid": "example.com/cafe\u0301",
+   "rust_entropy": "030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dce3eaf1f8ff060d141b222930373e454c535a61686f767d848b9299a0a7aeb5bc",
+   "rust_msg": "53360713b6a235af5b7f00b44842a5d57021872c5f4c6a5163a6a460d84c8db347",
+   "python_msg": "53e7ae04c4511330de98f53c658aab4469e813bd870e3bfad5313493008f03c8c4",
+   "key": "2164f849269da45e4fbcbee385a9faa5a1b1eb099f41e60f81b4b06c9c86c8c4",
+   "verifier": "8e9139e113ce309dda3d11992e71543dcf3a51304daeb9b1eb2b0aded24580a9"
+  }
+ ],
+ "nfc": [
+  {
+   "input": "342d707572706c652d7361757361676573",
+   "output": "342d707572706c652d7361757361676573"
+  },
+  {
+   "input": "342d636166c3a92d74657374",
+   "output": "342d636166c3a92d74657374"
+  },
+  {
+   "input": "342d63616665cc812d74657374",
+   "output": "342d636166c3a92d74657374"
+  },
+  {
+   "input": "312de284ab2d78",
+   "output": "312dc3852d78"
+  },
+  {
+   "input": "312d61cca8cc812d62",
+   "output": "312dc485cc812d62"
+  },
+  {
+   "input": "6578616d706c652e636f6d2f63616665cc81",
+   "output": "6578616d706c652e636f6d2f636166c3a9"
   }
  ],
  "encoding": {

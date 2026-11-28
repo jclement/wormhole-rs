@@ -28,10 +28,11 @@ use super::messages::{
     Answer, Offer, PeerMessage, TransitAck, answer_message, error_message, transit_message,
 };
 use super::temp::TempPath;
-use super::zipdir::{ExtractLimits, extract_zip};
+use super::zipdir::{ExtractLimits, extract_zip, is_windows_prefix};
 use super::{
     CancelToken, EventSink, NameplateLister, ProgressThrottle, Prompter, TransferConfig,
-    TransferError, ask, close_with, establish, hex_lower, report_welcome, transit_event,
+    TransferError, ask, cancelled_or, close_with, establish, hex_lower, report_welcome,
+    transit_event,
 };
 use crate::core::{Rendezvous, Wormhole};
 use crate::transit::{RecordPipe, Transit, TransitError, TransitKey, TransitRole};
@@ -92,15 +93,16 @@ pub async fn receive<P: Prompter>(
     let pending = match &options.code {
         CodeSource::Given(code) => cancel.guard(rendezvous.use_code(code)).await?,
         CodeSource::Allocate { code_length } => {
-            let pending = cancel.guard(rendezvous.allocate_code(*code_length)).await?;
-            events.emit(Event::Code(pending.code().to_owned()));
-            pending
+            cancel.guard(rendezvous.allocate_code(*code_length)).await?
         }
         CodeSource::Prompt { code_length } => {
             let code = prompt_for_code(&mut rendezvous, *code_length, prompter, cancel).await?;
             cancel.guard(rendezvous.use_code(&code)).await?
         }
     };
+    // Reported however the code was obtained, so the TUI shows it rather than "waiting for
+    // a code…"; the plain renderer prints it only for --allocate, as Python does.
+    events.emit(Event::Code(pending.code().to_owned()));
     let mut wormhole = establish(pending, events, cancel).await?;
     let result =
         receive_established(&mut wormhole, config, options, events, prompter, cancel).await;
@@ -120,6 +122,11 @@ async fn prompt_for_code<P: Prompter>(
     loop {
         tokio::select! {
             code = &mut input => {
+                // A prompter that saw Ctrl-C (a key press in raw mode) fires the token and
+                // returns no code: that is a cancellation, not a missing code (finding 17).
+                if cancel.is_cancelled() {
+                    return Err(TransferError::Cancelled);
+                }
                 return code
                     .map(|code| code.trim().to_owned())
                     .filter(|code| !code.is_empty())
@@ -305,10 +312,7 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
                 total_bytes: *numbytes,
                 file_count: *numfiles,
             };
-            let limits = ExtractLimits {
-                max_files: *numfiles,
-                max_bytes: *numbytes,
-            };
+            let limits = ExtractLimits::for_offer(*numfiles, *numbytes);
             (
                 dirname,
                 kind,
@@ -363,8 +367,35 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
 /// `\`. Empty, `.`, `..` and names with NUL are refused outright.
 pub fn last_component(name: &str) -> Option<String> {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let bad = last.is_empty() || last == "." || last == ".." || last.contains('\0');
-    (!bad).then(|| last.to_owned())
+    let bad = last.is_empty()
+        || last == "."
+        || last == ".."
+        || last.contains('\0')
+        // `C:payload` is drive-relative on Windows (finding 5); refused everywhere, as zip
+        // entries are, plus Windows' reserved device names and stream syntax there.
+        || is_windows_prefix(last)
+        || (cfg!(windows) && is_reserved_windows_name(last));
+    // Belt and braces: whatever this platform's parser makes of it, exactly one plain name.
+    let mut components = Path::new(last).components();
+    let single = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    (!bad && single).then(|| last.to_owned())
+}
+
+/// `CON`, `NUL`, `COM1`, ... (with any extension), and names ending in a dot or space, which
+/// Windows silently rewrites: a file created as `NUL.txt` goes nowhere.
+fn is_reserved_windows_name(name: &str) -> bool {
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit();
+    RESERVED.contains(&stem.as_str()) || numbered || name.ends_with(['.', ' '])
 }
 
 /// Python's `_decide_destname`; returns the path and whether replacing an existing file
@@ -461,14 +492,24 @@ async fn receive_bulk(
         Some(limits) => {
             let zip_path = temp.path().to_owned();
             let (unzip_parent, unzip_stem) = (parent.clone(), stem.clone());
+            // The unpack checks the token itself (a blocking task cannot be dropped); we wait
+            // for it so its staging is removed, and check again before publishing, so Ctrl-C
+            // during or after unpacking never leaves a new directory behind (finding 9).
+            let token = cancel.clone();
             let unpacked = tokio::task::spawn_blocking(move || {
-                extract_zip(&zip_path, &unzip_parent, &unzip_stem, limits)
+                extract_zip(&zip_path, &unzip_parent, &unzip_stem, limits, &|| {
+                    token.is_cancelled()
+                })
             })
             .await
-            .map_err(|err| TransferError::Protocol(format!("unzip task failed: {err}")))??;
+            .map_err(|err| TransferError::Protocol(format!("unzip task failed: {err}")))?
+            .map_err(cancelled_or)?;
             drop(temp);
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
             unpacked
-                .persist(&plan.destination, false)
+                .publish(&plan.destination)
                 .map_err(TransferError::io(format!(
                     "saving {}",
                     plan.destination.display()
@@ -546,6 +587,41 @@ mod tests {
             output: output.map(PathBuf::from),
             only_text: false,
             cwd: cwd.to_owned(),
+        }
+    }
+
+    /// Finding 5: `C:payload` is a drive-relative path on Windows, not a file name; joining it
+    /// to the receive directory would escape to drive C's current directory. Refused on every
+    /// platform (as zip entries already are), so behaviour does not depend on the receiver.
+    #[test]
+    fn drive_prefixed_names_are_refused() {
+        for bad in ["C:payload", "c:", "Z:x.txt", "dir/C:payload", "..\\C:x"] {
+            assert_eq!(last_component(bad), None, "{bad:?}");
+        }
+        // A colon later in the name is an ordinary character off Windows.
+        if !cfg!(windows) {
+            assert_eq!(
+                last_component("notes: today").as_deref(),
+                Some("notes: today")
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_windows_names_are_recognised() {
+        for name in [
+            "CON",
+            "nul.txt",
+            "Com1",
+            "LPT9.log",
+            "aux ",
+            "trailing.",
+            "x ",
+        ] {
+            assert!(is_reserved_windows_name(name), "{name:?}");
+        }
+        for name in ["CONSOLE", "COM", "COMX", "nul_", "a.txt", "LPT10"] {
+            assert!(!is_reserved_windows_name(name), "{name:?}");
         }
     }
 

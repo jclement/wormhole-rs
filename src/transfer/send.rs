@@ -24,11 +24,16 @@ use super::messages::{
 use super::zipdir::{BuiltZip, build_zip};
 use super::{
     CancelToken, EventSink, ProgressThrottle, Prompter, RECORD_SIZE, TransferConfig, TransferError,
-    ask, close_with, establish, hex_lower, report_welcome, transit_event,
+    ask, cancelled_or, close_with, establish, hex_lower, report_welcome, transit_event,
 };
 use crate::core::Wormhole;
 use crate::transit::{RecordPipe, Transit, TransitKey, TransitMessage, TransitRole};
 use crate::ui::{Direction, Event, OfferKind};
+
+/// Most transit hints kept across all of the receiver's `transit` messages (finding 2). One
+/// message is bounded by the wormhole's budgets, but a peer may send many; the connect race
+/// dials at most 32 direct and 8 relay hints anyway, so the rest would only cost memory.
+const MAX_PEER_HINTS: usize = 256;
 
 /// What to send.
 #[derive(Debug, Clone)]
@@ -63,7 +68,7 @@ pub async fn send<P: Prompter>(
     prompter: &P,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
-    let payload = prepare(what, &options.cwd, events).await?;
+    let payload = prepare(what, &options.cwd, events, cancel).await?;
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });
@@ -122,6 +127,7 @@ async fn prepare(
     what: SendWhat,
     cwd: &Path,
     events: &dyn EventSink,
+    cancel: &CancelToken,
 ) -> Result<Payload, TransferError> {
     let (payload, kind) = match what {
         SendWhat::Text(text) => {
@@ -131,7 +137,7 @@ async fn prepare(
             };
             (Payload::Text(text), kind)
         }
-        SendWhat::Path(path) => prepare_path(&path, cwd).await?,
+        SendWhat::Path(path) => prepare_path(&path, cwd, cancel).await?,
     };
     events.emit(Event::Offer {
         direction: Direction::Sending,
@@ -140,7 +146,11 @@ async fn prepare(
     Ok(payload)
 }
 
-async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), TransferError> {
+async fn prepare_path(
+    path: &Path,
+    cwd: &Path,
+    cancel: &CancelToken,
+) -> Result<(Payload, OfferKind), TransferError> {
     let joined = cwd.join(path);
     let name = offered_name(&joined).ok_or_else(|| {
         TransferError::Usage(format!(
@@ -175,9 +185,15 @@ async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), T
     if meta.is_dir() {
         let temp_dir = std::env::temp_dir();
         let source = joined.clone();
-        let zip = tokio::task::spawn_blocking(move || build_zip(&source, &temp_dir))
-            .await
-            .map_err(|err| TransferError::Protocol(format!("zip task failed: {err}")))??;
+        // The zip work checks the token itself (a blocking task cannot be dropped), and we
+        // wait for it so its temp file is cleaned up before we return (finding 9).
+        let token = cancel.clone();
+        let zip = tokio::task::spawn_blocking(move || {
+            build_zip(&source, &temp_dir, &|| token.is_cancelled())
+        })
+        .await
+        .map_err(|err| TransferError::Protocol(format!("zip task failed: {err}")))?
+        .map_err(cancelled_or)?;
         let offer = Offer::Directory {
             mode: DIRECTORY_MODE.into(),
             dirname: name.clone(),
@@ -306,10 +322,7 @@ async fn await_answer(
             return Err(TransferError::PeerError(error));
         }
         match message.transit {
-            Some(Ok(hints)) => {
-                peer_hints.abilities = hints.abilities;
-                peer_hints.hints.extend(hints.hints);
-            }
+            Some(Ok(hints)) => merge_hints(&mut peer_hints, hints),
             Some(Err(err)) => {
                 return Err(TransferError::Protocol(format!(
                     "the receiver sent unusable transit hints: {err}"
@@ -321,6 +334,14 @@ async fn await_answer(
             return Ok((answer, peer_hints));
         }
     }
+}
+
+/// Folds another `transit` message into what we have: its abilities replace ours (Python keeps
+/// the latest), its hints are appended up to [`MAX_PEER_HINTS`] and the excess dropped.
+fn merge_hints(into: &mut TransitMessage, more: TransitMessage) {
+    into.abilities = more.abilities;
+    let room = MAX_PEER_HINTS.saturating_sub(into.hints.len());
+    into.hints.extend(more.hints.into_iter().take(room));
 }
 
 /// Streams the file or zip, then checks the receiver's ack. Returns our sha256 hex.
@@ -424,5 +445,27 @@ mod tests {
             Some("dir")
         );
         assert_eq!(offered_name(Path::new("/")), None);
+    }
+
+    /// Finding 2: a receiver sending transit message after transit message must not grow
+    /// our hint list without bound.
+    #[test]
+    fn accumulated_peer_hints_are_capped() {
+        use crate::transit::{DirectHint, Hint};
+        let batch = |n: usize| TransitMessage {
+            abilities: vec![format!("batch-{n}")],
+            hints: (0..100)
+                .map(|port| Hint::Direct(DirectHint::new("10.0.0.1", port)))
+                .collect(),
+        };
+        let mut all = TransitMessage {
+            abilities: Vec::new(),
+            hints: Vec::new(),
+        };
+        for n in 0..10 {
+            merge_hints(&mut all, batch(n));
+        }
+        assert_eq!(all.hints.len(), MAX_PEER_HINTS);
+        assert_eq!(all.abilities, vec!["batch-9".to_owned()]);
     }
 }

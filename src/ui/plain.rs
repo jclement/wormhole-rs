@@ -91,9 +91,29 @@ impl PlainRenderer {
 
     /// Writes one line to stderr (the CLI uses this for its own messages, so they never
     /// interleave with a half-drawn progress line).
+    ///
+    /// This is the terminal boundary for text we did not write ourselves: the MOTD, server
+    /// and peer error messages, a peer-chosen file name in "written to". On a terminal every
+    /// control character except newline and tab is made visible, so none of it can move the
+    /// cursor, retitle the window or write the clipboard (finding 1). Piped output stays
+    /// byte-exact for scripts. Our own control sequences (progress line, QR colours) do not
+    /// come through here.
     pub fn status(&self, line: &str) {
         self.end_progress_line();
-        self.write_err(&format!("{line}\n"));
+        let shown = if self.err_is_tty {
+            escape_controls(line)
+        } else {
+            line.to_owned()
+        };
+        self.write_err(&format!("{shown}\n"));
+    }
+
+    /// Treat stdout/stderr as terminals (or not), whatever the writers are; for tests of
+    /// what reaches a terminal.
+    pub fn assume_terminals(mut self, out: bool, err: bool) -> Self {
+        self.out_is_tty = out;
+        self.err_is_tty = err;
+        self
     }
 
     fn write_err(&self, text: &str) {
@@ -454,6 +474,42 @@ mod tests {
         };
         let r = PlainRenderer::with_writers(options, Box::new(out.clone()), Box::new(err.clone()));
         (r, out, err)
+    }
+
+    /// Finding 1, at the renderer: on a terminal, server/peer text through every status
+    /// path (MOTD, failure, saved-to path) arrives with no raw ESC or BEL; piped, it is
+    /// passed through byte-exact.
+    #[test]
+    fn untrusted_status_text_is_escaped_only_on_terminals() {
+        let feed = |renderer: &PlainRenderer| {
+            renderer.emit(Event::Motd("hi\x1b]52;c;eA==\x07\nline two".into()));
+            renderer.emit(Event::Offer {
+                direction: Direction::Receiving,
+                kind: OfferKind::File {
+                    name: "f\x1b[31m".into(),
+                    size: 1,
+                },
+            });
+            renderer.emit(Event::Done {
+                saved_to: Some("/tmp/f\x1b[31m".into()),
+                sha256: None,
+            });
+            renderer.emit(Event::Failed("peer said \x1b[2J".into()));
+        };
+        let (plain, _out, err) = renderer(PlainRole::Receive);
+        let tty = plain.assume_terminals(true, true);
+        feed(&tty);
+        let text = err.text();
+        assert!(!text.contains('\x1b') && !text.contains('\x07'), "{text:?}");
+        assert!(text.contains(" line two\n"), "newlines survive: {text:?}");
+        assert!(
+            text.contains("Received file written to: /tmp/f\\x1b[31m"),
+            "{text:?}"
+        );
+
+        let (piped, _out, err) = renderer(PlainRole::Receive);
+        feed(&piped);
+        assert!(err.text().contains("peer said \x1b[2J"), "piped stays raw");
     }
 
     #[test]

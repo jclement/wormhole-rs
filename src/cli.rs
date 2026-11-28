@@ -19,7 +19,8 @@ use wormhole::core::WormholeError;
 use wormhole::transfer::receive::{CodeSource, ReceiveOptions, receive};
 use wormhole::transfer::send::{SendOptions, SendWhat, send};
 use wormhole::transfer::{
-    CancelToken, EventSink, NameplateLister, Prompter, TransferConfig, TransferError, ssh,
+    CancelHandle, CancelToken, EventSink, NameplateLister, Prompter, TransferConfig, TransferError,
+    ssh,
 };
 use wormhole::transit::TransitConfig;
 use wormhole::ui::plain::{PlainOptions, PlainRenderer, PlainRole};
@@ -183,6 +184,7 @@ pub fn main() -> i32 {
 
 async fn run(cli: Cli) -> i32 {
     let (handle, cancel) = CancelToken::new();
+    let prompt_cancel = handle.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             handle.cancel();
@@ -195,7 +197,7 @@ async fn run(cli: Cli) -> i32 {
         }
     });
     let renderer = make_renderer(&cli, &cancel);
-    let result = dispatch(cli, &renderer, &cancel).await;
+    let result = dispatch(cli, &renderer, &cancel, prompt_cancel).await;
     if let Err(err) = &result {
         renderer.emit(Event::Failed(describe_error(err)));
     }
@@ -279,6 +281,7 @@ async fn dispatch(
     cli: Cli,
     renderer: &Renderer,
     cancel: &CancelToken,
+    prompt_cancel: CancelHandle,
 ) -> Result<(), TransferError> {
     let listen = match &cli.command {
         Command::Send(SendArgs { common, .. }) | Command::Receive(ReceiveArgs { common, .. }) => {
@@ -297,7 +300,9 @@ async fn dispatch(
     let cwd =
         std::env::current_dir().map_err(TransferError::io("finding the current directory"))?;
     let prompter = CliPrompter {
-        inner: TerminalPrompter,
+        inner: TerminalPrompter {
+            cancel: prompt_cancel,
+        },
         tui: renderer.tui(),
     };
     match cli.command {
@@ -513,7 +518,11 @@ fn describe_error(err: &TransferError) -> String {
 
 /// Asks on the terminal. Every read runs on a blocking thread so the transfer's other
 /// tasks (and Ctrl-C) keep running.
-struct TerminalPrompter;
+struct TerminalPrompter {
+    /// Fired when Ctrl-C is pressed in the raw-mode code editor, where it arrives as a key
+    /// rather than SIGINT, so it cancels like any other Ctrl-C (exit 130, finding 17).
+    cancel: CancelHandle,
+}
 
 impl Prompter for TerminalPrompter {
     async fn confirm_verifier(&self, verifier: &str) -> bool {
@@ -540,6 +549,7 @@ impl Prompter for TerminalPrompter {
     }
 
     async fn input_code(&self, lister: NameplateLister, code_length: usize) -> Option<String> {
+        let cancel = self.cancel.clone();
         blocking(move || {
             let prompt = "Enter receive wormhole code: ";
             if !io::stdin().is_terminal() {
@@ -553,7 +563,14 @@ impl Prompter for TerminalPrompter {
                 };
                 wormhole::core::wordlist::complete_code(line, &nameplates, code_length)
             };
-            let (code, used_tab) = lineedit::read_line(prompt, complete).ok()??;
+            let (code, used_tab) = match lineedit::read_line(prompt, complete).ok()? {
+                lineedit::LineOutcome::Line(code, used_tab) => (code, used_tab),
+                lineedit::LineOutcome::Interrupted => {
+                    cancel.cancel();
+                    return None;
+                }
+                lineedit::LineOutcome::Eof => return None,
+            };
             if !used_tab {
                 eprintln!(" (note: you can use <Tab> to complete words)");
             }

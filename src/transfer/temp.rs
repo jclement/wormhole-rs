@@ -45,11 +45,16 @@ impl TempPath {
         ))
     }
 
-    /// Creates a new, empty directory `dir/.{stem}.{random}.part`.
+    /// Creates a new, empty directory `dir/.{stem}.{random}.part`, accessible only by us
+    /// from the moment it exists (mode 0700 on Unix): received files are staged in it before
+    /// their final permissions are known (finding 4).
     pub fn create_dir(dir: &Path, stem: &str) -> io::Result<TempPath> {
         for _ in 0..16 {
             let path = dir.join(random_name(stem));
-            match fs::create_dir(&path) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&path) {
                 Ok(()) => return Ok(Self::armed(path, true)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
@@ -67,16 +72,14 @@ impl TempPath {
     }
 
     /// Renames the temporary path to `target` and disarms the guard. Unless `overwrite` is
-    /// set, an existing `target` is an error (checked just before the rename; the caller
-    /// has already refused existing destinations, this closes most of the race).
+    /// set, an existing `target` (file, directory or symlink) is an `AlreadyExists` error,
+    /// decided atomically by the kernel where it can be (see [`rename_no_replace`]).
     pub fn persist(mut self, target: &Path, overwrite: bool) -> io::Result<()> {
-        if !overwrite && fs::symlink_metadata(target).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("refusing to overwrite {}", target.display()),
-            ));
+        if overwrite {
+            fs::rename(&self.path, target)?;
+        } else {
+            rename_no_replace(&self.path, target, self.is_dir)?;
         }
-        fs::rename(&self.path, target)?;
         self.armed = false;
         Ok(())
     }
@@ -102,6 +105,45 @@ impl Drop for TempPath {
             fs::remove_file(&self.path)
         };
     }
+}
+
+/// Moves `from` to `to`, failing with `AlreadyExists` if `to` exists, without the
+/// check-then-rename race (finding 6):
+///
+/// - Linux (`renameat2(RENAME_NOREPLACE)`) and macOS (`renamex_np(RENAME_EXCL)`), via rustix:
+///   atomic for files and directories. A filesystem without support (`EINVAL`/`ENOTSUP`, e.g.
+///   some network mounts) falls through to the next rule.
+/// - Elsewhere, and on that fallback, a regular file is hard-linked to `to` (`link` never
+///   replaces, so it is atomic too) and then unlinked from `from`.
+/// - A directory with no atomic rename (other Unixes, or the fallback) is checked, then
+///   renamed: a racer creating `to` in between can still lose to us. On Windows that case is
+///   safe anyway, since `MoveFileExW` never replaces an existing directory or makes a
+///   directory replace a file; elsewhere it is the one remaining window, documented in
+///   DESIGN.md.
+fn rename_no_replace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(err) if err == rustix::io::Errno::INVAL || err == rustix::io::Errno::NOTSUP => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    if !is_dir {
+        fs::hard_link(from, to)?;
+        // The data is published; a leftover temp name is only clutter, and Drop is disarmed
+        // by our caller only on success, so remove it here and ignore failure.
+        let _ = fs::remove_file(from);
+        return Ok(());
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to overwrite {}", to.display()),
+        ));
+    }
+    fs::rename(from, to)
 }
 
 /// `.{stem}.{8 random hex}.part`; the stem is cut to keep the name well under NAME_MAX.
@@ -151,5 +193,48 @@ mod tests {
         file.write_all(b"new").unwrap();
         temp.persist(&target, true).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new");
+    }
+
+    /// Finding 6: publishers racing for one name must not clobber each other. Exactly one
+    /// may win, and the target must hold the winner's bytes.
+    #[test]
+    fn racing_publishers_never_clobber() {
+        use std::sync::{Arc, Barrier};
+        const RACERS: usize = 8;
+        for round in 0..100 {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("final");
+            let barrier = Arc::new(Barrier::new(RACERS));
+            let handles: Vec<_> = (0..RACERS)
+                .map(|n| {
+                    let (temp, mut file) = TempPath::create_file(dir.path(), "final").unwrap();
+                    file.write_all(format!("racer {n}").as_bytes()).unwrap();
+                    let (barrier, target) = (Arc::clone(&barrier), target.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        temp.persist(&target, false).is_ok().then_some(n)
+                    })
+                })
+                .collect();
+            let winners: Vec<usize> = handles
+                .into_iter()
+                .filter_map(|h| h.join().unwrap())
+                .collect();
+            assert_eq!(winners.len(), 1, "round {round}: winners {winners:?}");
+            let content = fs::read_to_string(&target).unwrap();
+            assert_eq!(content, format!("racer {}", winners[0]), "round {round}");
+        }
+    }
+
+    /// A completed directory must not replace an empty directory created meanwhile.
+    #[test]
+    fn directories_do_not_replace_an_existing_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("tree");
+        let temp = TempPath::create_dir(dir.path(), "tree").unwrap();
+        fs::write(temp.path().join("inner"), b"x").unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(temp.persist(&target, false).is_err());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
     }
 }

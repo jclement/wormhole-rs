@@ -11,6 +11,7 @@
 //!
 //! Entry points: [`send::send`], [`receive::receive`], [`ssh::invite`], [`ssh::accept`].
 
+pub mod beneath;
 pub mod messages;
 pub mod receive;
 pub mod send;
@@ -78,6 +79,15 @@ pub enum TransferError {
     /// Bad local input (a missing file, an unusable code).
     #[error("{0}")]
     Usage(String),
+}
+
+/// Maps a zip error to a transfer error, turning a stop-check cancellation into
+/// [`TransferError::Cancelled`] (exit 130) rather than a zip failure.
+pub(crate) fn cancelled_or(err: zipdir::ZipDirError) -> TransferError {
+    match err {
+        zipdir::ZipDirError::Cancelled => TransferError::Cancelled,
+        other => TransferError::Zip(other),
+    }
 }
 
 impl TransferError {

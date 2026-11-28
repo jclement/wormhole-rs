@@ -71,8 +71,8 @@ A code is `<nameplate>-<word>-<word>[-...]`, e.g. `7-crossover-clockwork`. The n
 decimal string allocated by the server. Words come from the PGP wordlist: alternating between
 the **odd** (three-syllable) and **even** (two-syllable) lists. Copy the list and the
 alternation order from upstream `src/wormhole/_wordlist.py` exactly (tab completion and
-`--code-length` must behave like Python's). The **whole code string, as UTF-8**, is the SPAKE2
-password.
+`--code-length` must behave like Python's). The **whole code string, NFC-normalised, as UTF-8**,
+is the SPAKE2 password.
 
 ### Mailbox server protocol (websocket, JSON frames)
 Every client→server message carries `"type"` and a random `"id"` (2 random bytes in hex, as
@@ -95,6 +95,14 @@ are fatal too.
 magic-wormhole nor magic-wormhole-mailbox-server mentions it); the welcome key is parsed and
 recorded only, so a future server can be supported without breaking older ones.
 
+**Memory budgets** (review finding 2): counts alone let a hostile server or a code-less
+claimant make us hold gigabytes, so every buffer also has a byte budget, checked before the
+data is retained or decrypted: the socket→client queue holds at most 64 MiB of frames (the
+socket task stops reading beyond that; frames are ≤ 32 MiB), messages parked during a command
+≤ 64 MiB, the peer's side and phase strings ≤ 64 bytes, everything received **before the
+peer's pake ≤ 1 MiB**, the reorder buffers (application and `dilate-N` together) ≤ 64 MiB of
+ciphertext, and accumulated peer transit hints ≤ 256. Exceeding one is a protocol error.
+
 Websocket keepalive matters: the Python server pings every 60 s and drops a client that has not
 answered for 600 s, and a file transfer can leave the wormhole idle far longer. So the client
 runs one background task per connection that owns the socket (answers pings, sends its own every
@@ -102,9 +110,10 @@ runs one background task per connection that owns the socket (answers pings, sen
 
 ### Key exchange and phase encryption
 - SPAKE2 **symmetric** mode over Ed25519, identity = APPID bytes, password = code bytes
-  (`spake2::Spake2::<Ed25519Group>::start_symmetric`). Python NFC-normalises the code first;
-  generated codes are ASCII, so this only matters for hand-typed non-ASCII codes, which we pass
-  through unnormalised.
+  (`spake2::Spake2::<Ed25519Group>::start_symmetric`). Like Python's `util.to_bytes`, the code
+  and appid are NFC-normalised before they reach SPAKE2 (and so is every `derive_key` purpose),
+  so a hand-typed decomposed accent matches a composed one; generated codes are ASCII and
+  unaffected. Vectors with both spellings come from Python (`tests/vectors/core_gen_vectors.py`).
 - Phase `"pake"`: body = UTF-8 JSON `{"pake_v1": "<hex spake2 message>"}` (then hex for `add`).
 - Shared key `K` = SPAKE2 output (32 bytes).
 - `derive_key(K, purpose, len)` = HKDF-SHA256(ikm=K, salt=None, info=purpose).
@@ -162,7 +171,9 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
   peer direct hint start at once; relays (ours plus the peer's, de-duplicated) start
   `RELAY_DELAY` = 2 s later if there was any direct hint, else immediately, with a further 2 s
   per lower relay priority tier. Per-connection negotiation timeout 60 s; the whole race gives
-  up after 120 s. We cap peer-driven dials (32 direct, 8 relay).
+  up after 120 s. We cap peer-driven dials (32 direct, 8 relay) and concurrent inbound
+  handshakes (16; excess connections are closed on accept, so a flood of silent connections
+  cannot exhaust sockets or crowd out our outbound attempts).
 - **Relay**: first send `please relay <hex(HKDF(key, "transit_relay_token"))> for side <side>\n`,
   where `side` is **8 random bytes as 16 hex chars** (the relay requires `\w{16}`); expect
   `ok\n` (the relay may instead send `bad handshake\n` or `impatient\n`). The relay pairs
@@ -210,22 +221,51 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
 - A peer message may carry several keys; each is decoded independently (`error` first,
   then `transit`, then `offer`/`answer`), and unknown keys are ignored.
 - **Receiver safety**: the sender's name is cut to its last component (`/` and `\`), and
-  `""`, `.`, `..` are refused. Destination rules are Python's `_decide_destname`: an
+  `""`, `.`, `..` are refused, as is a drive prefix (`C:payload`, drive-relative on Windows;
+  refused on every platform, unlike Python on Unix) and, on Windows, any `:`, the reserved
+  device names (`CON`, `NUL.txt`, `COM1`, ...) and names ending in a dot or space. Files and
+  directory offers both go through this check (finding 5). Destination rules are Python's `_decide_destname`: an
   existing path is refused unless `-o` named an existing file (replaced only after the new
   data is complete and verified) or an existing directory (the transfer goes inside it);
   an existing directory is never replaced. Free space (`statvfs` via rustix) is checked
   against `filesize` (or `numbytes + zipsize`). Exactly `filesize` bytes are accepted; more
   is an error. Everything is written under a temporary name in the destination directory
   and renamed into place only after verification, so errors and Ctrl-C leave nothing.
+  Publication never clobbers unless overwriting was chosen: the kernel's no-replace rename
+  (`renameat2(RENAME_NOREPLACE)` / macOS `renamex_np(RENAME_EXCL)`, via rustix) decides
+  atomically; elsewhere files are hard-linked into place (atomic too) and unlinked from the
+  temp name. **Still racy**: a directory on a Unix other than Linux/macOS, or on a filesystem
+  without no-replace rename, is checked then renamed (on Windows the rename itself refuses to
+  replace anything for a directory).
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
-  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear;
-  permission bits are restored as `mode & 0o755` (Python's rule).
+  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear.
+  Directories are bounded separately, since `numfiles` legitimately excludes them (finding
+  10): at most 100 000 directories (explicit or implied by entry paths) and 128 path
+  components per entry, and a central directory with more entries than files + directories
+  allow is refused before anything is created.
+  **Staging is private from the first instant** (findings 4, 16): the staging directory is
+  0700 and every directory/file in it is created 0700/0600 through `transfer/beneath.rs`,
+  relative to an open directory handle with `O_NOFOLLOW`, so a symlink swapped into the
+  staging tree mid-extraction fails the entry instead of redirecting it. Permission bits are
+  restored only after publication, through that same handle (it follows the renamed tree):
+  files and directory entries get Python's `mode & 0o755`, directories last and deepest first;
+  directories the zip did not describe, and the top-level directory, get a plain `mkdir`'s
+  mode (`0777 & !umask`, found with a probe directory since reading the umask means setting
+  it). Two deliberate differences from Python: a file without Unix mode bits stays 0600
+  (Python chmods it to 0000), and nothing ever becomes more permissive than `mode & 0o755`.
+  **Limits**: on Windows the handle-relative, no-follow walk falls back to ordinary paths;
+  and the staging root itself is created and opened by path, so an adversary who can write
+  to the destination's *parent* directory (without the sticky bit) can still swap it.
 - `--only-text`: upstream parses it but ignores it; we refuse file/directory offers with
   `transfer rejected`, as its help text promises.
 - `wormhole ssh invite|accept` (appid `lothar.com/wormhole/ssh-add`): the inviter allocates
-  and receives a text offer holding the key line, answers `message_ack`, and appends it to
-  `~/.ssh/authorized_keys` (dir 0700, file 0600, `O_APPEND`). Unlike upstream we refuse a
+  and receives a text offer holding the key line, appends it to `~/.ssh/authorized_keys`
+  (dir 0700, file 0600, `O_APPEND`), and only then answers `message_ack`. **Deviations from
+  Python** (findings 13, 14): Python acks first and installs after closing, so an install
+  failure still tells the accepter "Key sent."; we install first and send an `error` if it
+  fails. And if the file's last line lacks a newline we add one before the key (Python glues
+  the key onto that line); the check and the append share one handle under an advisory lock. Unlike upstream we refuse a
   key that is not one printable line starting with an SSH key type and a base64 blob (no
   smuggled second line or `command=` option), telling the accepter with an `error`.
   `-u USER` resolves the home from `/etc/passwd` (only the current user on systems whose
@@ -233,7 +273,11 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   as upstream's directory.
 - Cancellation: transfers race every wait against a `CancelToken`. Before the key is
   established, cancelling closes the mailbox with mood `lonely` (via
-  `PendingWormhole::establish_until`); after it, `errory`. A second Ctrl-C exits at once.
+  `PendingWormhole::establish_until`, which watches the token through PAKE *and* key
+  confirmation); after it, `errory`. A second Ctrl-C exits at once. Zipping and unzipping
+  run on blocking threads that cannot be dropped, so they poll the token between entries and
+  64 KiB chunks, clean up their temp files, and are awaited; the receiver checks the token
+  again before publishing, so Ctrl-C during unpacking never leaves a directory behind.
 
 ## CLI contract
 
@@ -250,12 +294,22 @@ reads `WORMHOLE_ACCEPT_FILE`. Differences: `--no-listen` means relay-only (our t
 no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
 (Python prints `repr()`), with control characters escaped only when stdout is a terminal.
 
+In plain mode, when stderr is a terminal, every status line has its control characters
+(except newline and tab) made visible before it is written: the MOTD, server and peer error
+text and a peer-chosen "written to" path cannot drive the terminal (finding 1); piped output
+is byte-exact. Nameplates listed by the server are kept only if they are 1–32 ASCII digits,
+since they are printed as completion candidates. `tests/cli_transfer.rs` checks the bytes
+that actually reach a pty.
+
 In plain (non-TUI) mode every status line matches Python's wording (`ui/plain.rs`), and the
 transit path line exactly: `Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and
 `Receiving (...)..`, because the harness asserts on it. Exit codes: 0 success, 1 failure,
 2 usage error (clap), 130 cancelled. The receive-code prompt has tab completion (nameplates
 fetched from the server on each Tab before the first `-`, then wordlist words) from a
-small crossterm line editor in `src/cli/lineedit.rs`.
+small crossterm line editor in `src/cli/lineedit.rs`. That editor runs in raw mode, where
+Ctrl-C is a key, not SIGINT, so it reports Ctrl-C separately from Ctrl-D and the terminal
+prompter fires the CLI's cancel handle: exit 130, like Ctrl-C anywhere else (finding 17;
+`tests/cli_transfer.rs` checks it on a real pty via `script(1)`).
 
 ## ui
 

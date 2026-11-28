@@ -5,7 +5,9 @@
 //! `lothar.com/wormhole/ssh-add`: the *inviter* allocates the code and receives; the
 //! *accepter* sends `{"offer": {"message": "<public key line>"}}` and waits for any
 //! `{"answer": ...}`. The inviter appends the key to `~/.ssh/authorized_keys` (or `~USER`'s
-//! with `-u`), creating `~/.ssh` with mode 0700 and the file with mode 0600 if missing.
+//! with `-u`), creating `~/.ssh` with mode 0700 and the file with mode 0600 if missing, and
+//! acknowledges only once the key is written (an install failure becomes an `error` to the
+//! accepter, unlike upstream, which acks first).
 //!
 //! Where upstream appends whatever arrives, we refuse oddities first: the key must be one
 //! line of printable text that starts with a known key type and has a base64 blob, so a
@@ -277,29 +279,35 @@ pub async fn invite(
     let mut wormhole = establish(pending, events, cancel).await?;
     let result = async {
         let message = cancel.guard(wormhole.receive_json()).await?;
-        let key = match received_key(&message) {
-            Ok(key) => key,
+        // The key is installed *before* the accepter is acknowledged (finding 14; upstream
+        // acks first): if installing fails, the accepter hears an error instead of
+        // printing "Key sent." for a key that is not there.
+        let installed = received_key(&message).and_then(|key| {
+            events.emit(Event::Offer {
+                direction: Direction::Receiving,
+                kind: OfferKind::SshKey {
+                    key_type: key.kind.clone(),
+                },
+            });
+            append_authorized_key(plan, &key).map(|()| key)
+        });
+        match installed {
+            Ok(key) => {
+                let ack = answer_message(&Answer::MessageAck("ok".into()));
+                cancel.guard(wormhole.send_json(&ack)).await?;
+                Ok(key)
+            }
             Err(err) => {
                 // Tell the accepter, or it would wait for an answer forever.
                 let _ = cancel
                     .guard(wormhole.send_json(&error_message(&err.to_string())))
                     .await;
-                return Err(err);
+                Err(err)
             }
-        };
-        let ack = answer_message(&Answer::MessageAck("ok".into()));
-        cancel.guard(wormhole.send_json(&ack)).await?;
-        Ok(key)
+        }
     }
     .await;
     let key = close_with(wormhole, result).await?;
-    events.emit(Event::Offer {
-        direction: Direction::Receiving,
-        kind: OfferKind::SshKey {
-            key_type: key.kind.clone(),
-        },
-    });
-    append_authorized_key(plan, &key)?;
     events.emit(Event::Done {
         saved_to: Some(plan.authorized_keys.clone()),
         sha256: None,
@@ -325,7 +333,11 @@ fn received_key(message: &Value) -> Result<PublicKey, TransferError> {
     }
 }
 
-/// Appends `key` as one line, creating `.ssh` (0700) and `authorized_keys` (0600).
+/// Appends `key` as one line, creating `.ssh` (0700) and `authorized_keys` (0600). If the
+/// file's last line lacks its newline, one is added first, or the key would become part of
+/// that line (finding 13; upstream has the same bug). The check and the append use one
+/// handle under an exclusive advisory lock, so two of us appending at once cannot both
+/// decide no separator is needed.
 fn append_authorized_key(plan: &InvitePlan, key: &PublicKey) -> Result<(), TransferError> {
     if !plan.ssh_dir.exists() {
         let mut builder = fs::DirBuilder::new();
@@ -339,20 +351,40 @@ fn append_authorized_key(plan: &InvitePlan, key: &PublicKey) -> Result<(), Trans
             )))?;
     }
     let mut options = fs::OpenOptions::new();
-    options.append(true).create(true);
+    options.read(true).append(true).create(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let shown = plan.authorized_keys.display();
     let mut file = options
         .open(&plan.authorized_keys)
-        .map_err(TransferError::io(format!(
-            "opening {}",
-            plan.authorized_keys.display()
-        )))?;
-    file.write_all(format!("{}\n", key.line).as_bytes())
-        .map_err(TransferError::io(format!(
-            "writing {}",
-            plan.authorized_keys.display()
-        )))
+        .map_err(TransferError::io(format!("opening {shown}")))?;
+    file.lock()
+        .map_err(TransferError::io(format!("locking {shown}")))?;
+    let separator = if ends_without_newline(&mut file)
+        .map_err(TransferError::io(format!("reading {shown}")))?
+    {
+        "\n"
+    } else {
+        ""
+    };
+    // One write: O_APPEND keeps it in one piece even against writers that ignore the lock.
+    let written = file
+        .write_all(format!("{separator}{}\n", key.line).as_bytes())
+        .map_err(TransferError::io(format!("writing {shown}")));
+    let _ = file.unlock();
+    written
+}
+
+/// True when `file` is non-empty and its last byte is not `\n`.
+fn ends_without_newline(file: &mut fs::File) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    if file.metadata()?.len() == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 #[cfg(test)]

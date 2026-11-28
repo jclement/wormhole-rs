@@ -68,3 +68,62 @@ async fn hostile_key_is_refused_and_the_accepter_told() {
     assert!(reply.get("error").is_some(), "{reply}");
     assert!(!plan.authorized_keys.exists());
 }
+
+/// Review finding 13: an existing authorized_keys whose last line has no newline must not
+/// have the new key glued onto it (where it would become part of the old key's comment).
+#[tokio::test]
+async fn key_is_appended_on_its_own_line_after_a_missing_newline() {
+    let servers = Servers::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let ssh_dir = home.path().join(".ssh");
+    fs::create_dir(&ssh_dir).unwrap();
+    let old = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB old@host";
+    fs::write(ssh_dir.join("authorized_keys"), old).unwrap(); // no trailing newline
+    let plan = ssh::plan_invite(&ssh_dir).unwrap();
+    let config = servers.config();
+    let (itx, mut irx) = events();
+    let (atx, _arx) = events();
+    let cancel = CancelToken::never();
+    let key = PublicKey::parse(KEY).unwrap();
+    let inviter = ssh::invite(&config, &plan, 2, &itx, &cancel);
+    let accepter = async {
+        let code = next_code(&mut irx).await;
+        ssh::accept(&config, &code, &key, &atx, &cancel).await
+    };
+    let (invited, accepted) = within(async { tokio::join!(inviter, accepter) }).await;
+    accepted.unwrap();
+    invited.unwrap();
+    assert_eq!(
+        fs::read_to_string(&plan.authorized_keys).unwrap(),
+        format!("{old}\n{KEY}\n")
+    );
+}
+
+/// Review finding 14: if installing the key fails after the pre-flight check, the accepter
+/// must hear about it, not be told "Key sent." while nothing was installed.
+#[tokio::test]
+async fn install_failure_is_reported_to_the_accepter() {
+    let servers = Servers::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let ssh_dir = home.path().join(".ssh");
+    fs::create_dir(&ssh_dir).unwrap();
+    let plan = ssh::plan_invite(&ssh_dir).unwrap();
+    // After the pre-flight: authorized_keys becomes something we cannot append to.
+    fs::create_dir(&plan.authorized_keys).unwrap();
+    let config = servers.config();
+    let (itx, mut irx) = events();
+    let (atx, _arx) = events();
+    let cancel = CancelToken::never();
+    let key = PublicKey::parse(KEY).unwrap();
+    let inviter = ssh::invite(&config, &plan, 2, &itx, &cancel);
+    let accepter = async {
+        let code = next_code(&mut irx).await;
+        ssh::accept(&config, &code, &key, &atx, &cancel).await
+    };
+    let (invited, accepted) = within(async { tokio::join!(inviter, accepter) }).await;
+    assert!(invited.is_err(), "{invited:?}");
+    assert!(
+        matches!(accepted, Err(TransferError::PeerError(_))),
+        "the accepter was told it worked: {accepted:?}"
+    );
+}
