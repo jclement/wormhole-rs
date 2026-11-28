@@ -1,0 +1,2 @@
+✗ The receiver rejected the file.
+  stopped at transit after 0:09
