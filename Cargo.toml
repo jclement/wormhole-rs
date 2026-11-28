@@ -1,0 +1,53 @@
+[package]
+name = "wormhole-rs"
+version = "0.0.0-dev"
+edition = "2024"
+rust-version = "1.100"
+description = "A small, safe, fast magic-wormhole client, wire-compatible with the Python reference"
+license = "MIT"
+repository = "https://github.com/jclement/wormhole-rs"
+default-run = "wormhole-rs"
+
+[lib]
+name = "wormhole"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wormhole-rs"
+path = "src/main.rs"
+
+[dependencies]
+# async runtime + websocket mailbox client (rustls for wss:// custom servers; no OpenSSL)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# wire formats
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+# crypto — RustCrypto only, all pure Rust
+spake2 = "0.4"
+crypto_secretbox = "0.1"
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+# directories travel as zip/deflate, like the Python client
+zip = { version = "9", default-features = false, features = ["deflate"] }
+# CLI + TUI
+clap = { version = "4", features = ["derive", "env"] }
+ratatui = "0.30"
+crossterm = "0.29"
+thiserror = "2"
+anyhow = "1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+
+[profile.release]
+# "small, fast": LTO + single codegen unit + strip. panic=abort is safe: no unwinding is relied on.
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = 3

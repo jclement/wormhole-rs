@@ -1,0 +1,29 @@
+//! wormhole-rs: a from-scratch, wire-compatible implementation of magic-wormhole.
+//!
+//! Layering (each layer only knows the one below it; see DESIGN.md):
+//!
+//! - [`core`]     — codes, wordlist, SPAKE2, phase encryption, and the mailbox (rendezvous)
+//!                  client. Produces a [`core::Wormhole`]: an encrypted, ordered JSON message
+//!                  channel to exactly one peer, plus a shared key to derive sub-keys from.
+//! - [`transit`]  — the bulk-data pipe: direct TCP + relay hints, the transit handshake, and
+//!                  encrypted length-prefixed records. Knows nothing about files.
+//! - [`transfer`] — the file-transfer application protocol (text / file / directory offers,
+//!                  answers, the final sha256 ack) and `wormhole ssh`. Uses core + transit.
+//! - [`ui`]       — progress reporting: the ratatui TUI and a plain fallback for pipes/CI.
+//!
+//! `main.rs`/`cli.rs` wire these together and own nothing but argument parsing.
+
+pub mod core;
+pub mod transfer;
+pub mod transit;
+pub mod ui;
+
+/// The application id every compatible client uses; it scopes nameplates on the mailbox
+/// server and is the SPAKE2 identity. Changing it breaks interop with every other client.
+pub const APPID: &str = "lothar.com/wormhole/text-or-file-xfer";
+
+/// Default public rendezvous (mailbox) server, as used by the Python client.
+pub const DEFAULT_MAILBOX_URL: &str = "ws://relay.magic-wormhole.io:4000/v1";
+
+/// Default public transit relay, in the Python client's hint syntax.
+pub const DEFAULT_TRANSIT_RELAY: &str = "tcp:transit.magic-wormhole.io:4001";

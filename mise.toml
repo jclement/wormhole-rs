@@ -1,0 +1,91 @@
+# Tools and tasks. `mise tasks` lists what this repo can do; `mise run check` is the gate.
+[tools]
+rust = { version = "1.100.0", components = "rustfmt,clippy" }
+goreleaser = "latest"
+"cargo:cargo-zigbuild" = "latest"
+zig = "0.14"
+
+[env]
+# Interop tests use the local docker harness, never the public servers.
+WORMHOLE_INTEROP_COMPOSE = "{{config_root}}/interop/compose.yaml"
+
+[tasks.setup]
+description = "Install toolchain and fetch dependencies (idempotent)"
+run = ["mise install", "cargo fetch"]
+
+[tasks.dev]
+description = "Run wormhole-rs from source; pass args after --, e.g. mise run dev -- send README.md"
+run = "cargo run --"
+
+[tasks.build]
+description = "Release build of the local binary"
+run = "cargo build --release --locked"
+
+[tasks.test]
+description = "Unit + in-process integration tests (no docker, no network)"
+run = "cargo test --all-targets --locked"
+
+[tasks."test:interop"]
+description = "Cross-implementation tests against Python magic-wormhole and wormhole-william in docker"
+run = "interop/run.sh"
+
+[tasks.lint]
+description = "Format check + clippy (read-only)"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --all-targets --locked -- -D warnings",
+]
+
+[tasks.fmt]
+description = "Format the code"
+run = "cargo fmt --all"
+
+[tasks.check]
+description = "The done-gate: lint + test"
+depends = ["lint", "test"]
+
+[tasks.snapshot]
+description = "Local GoReleaser dry run of every platform binary (no publish)"
+run = "goreleaser release --snapshot --clean"
+
+[tasks."dev:reset"]
+description = "Remove build output and interop containers"
+run = [
+  "cargo clean",
+  "docker compose -f interop/compose.yaml down -v --remove-orphans || true",
+]
+
+[tasks.release]
+description = "Interactive release: bump version, tag, and push (CI builds and publishes)"
+run = """
+#!/bin/bash
+set -e
+CURRENT_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+echo "Current version: $CURRENT_TAG"
+VERSION_NUM=${CURRENT_TAG#v}
+IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION_NUM"
+NEXT_PATCH="v$MAJOR.$MINOR.$((PATCH + 1))"
+NEXT_MINOR="v$MAJOR.$((MINOR + 1)).0"
+NEXT_MAJOR="v$((MAJOR + 1)).0.0"
+echo ""
+echo "Select release type:"
+echo "  1) patch  → $NEXT_PATCH"
+echo "  2) minor  → $NEXT_MINOR"
+echo "  3) major  → $NEXT_MAJOR"
+echo "  q) quit"
+read -p "Choice [1]: " CHOICE
+CHOICE=${CHOICE:-1}
+case $CHOICE in
+  1) NEW_VERSION=$NEXT_PATCH ;;
+  2) NEW_VERSION=$NEXT_MINOR ;;
+  3) NEW_VERSION=$NEXT_MAJOR ;;
+  q|Q) echo "Cancelled."; exit 0 ;;
+  *) echo "Invalid choice"; exit 1 ;;
+esac
+git tag -a "$NEW_VERSION" -m "Release $NEW_VERSION"
+read -p "Push tag $NEW_VERSION to origin? [Y/n]: " CONFIRM
+CONFIRM=${CONFIRM:-Y}
+if [[ ! $CONFIRM =~ ^[Yy]$ ]]; then git tag -d "$NEW_VERSION" >/dev/null; echo "Cancelled."; exit 0; fi
+git push origin "$NEW_VERSION"
+echo "Tag pushed. GitHub Actions will build and release."
+"""

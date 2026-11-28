@@ -1,0 +1,173 @@
+# wormhole-rs — design
+
+A from-scratch Rust implementation of [magic-wormhole](https://github.com/magic-wormhole/magic-wormhole),
+**byte-for-byte compatible** with the Python reference client, wormhole-william (Go), and
+everything else that speaks the same protocol, using the same public servers by default.
+
+Goals, in order: **compatible**, **safe** (no `unsafe`, RustCrypto primitives only, every
+peer-controlled length and path validated), **small** (one static binary, LTO + strip),
+**fast** (async I/O, no extra copies in the record path), **pleasant** (a ratatui TUI when
+stdout is a terminal, plain lines when it is not).
+
+> **The wire protocol below is a summary.** The authority is upstream:
+> `docs/client-protocol.md`, `docs/server-protocol.md`, `docs/file-transfer-protocol.md`,
+> `docs/transit.md`, `docs/dilation-protocol.md` in magic-wormhole/magic-wormhole, and its
+> `src/wormhole/` source. Where this file and upstream disagree, upstream wins: fix this file
+> in the same commit. Known-answer test vectors must be generated from the Python code, not
+> from this file.
+
+## Architecture
+
+```
+            cli.rs ── parses args, picks ui, calls transfer::{send,receive,ssh}
+               │
+   ui/ ◄── Event ─── transfer/      text | file | directory offers, answers, sha256 ack, ssh
+                       │      │
+                       │      └──► transit/   hints, direct+relay connect, handshake, records
+                       ▼                 ▲
+                    core/  ── derive_key("{appid}/transit-key") ──┘
+       wordlist · code · SPAKE2 · phase crypto · mailbox (websocket) · Wormhole
+```
+
+```
+src/
+  lib.rs            constants (APPID, default servers), module map
+  main.rs, cli.rs   entry point and clap definitions
+  core/
+    wordlist.rs     PGP wordlist (even/odd), code generation, tab completion
+    crypto.rs       HKDF helpers, phase-key derivation, secretbox seal/open
+    mailbox.rs      server-protocol JSON messages + websocket client (bind/allocate/claim/open/add/close)
+    wormhole.rs     Wormhole: nameplate → PAKE → version check → numbered app phases
+  transit/
+    hints.rs        hint JSON (direct-tcp-v1, relay-v1, tor), parsing, local-address discovery
+    handshake.rs    relay "please relay" line, sender/receiver handshake, go/nevermind
+    records.rs      length-prefixed secretbox records with sequential nonces
+    mod.rs          Transit: race connections, pick the winner, yield a RecordPipe
+  transfer/
+    messages.rs     offer/answer/error JSON
+    send.rs, receive.rs, zipdir.rs (directory zip/unzip with path-safety), ssh.rs
+  ui/
+    events.rs       Event enum (Connecting, CodeAllocated, KeyEstablished, Offer, Progress, Done, Error)
+    tui.rs          ratatui renderer
+    plain.rs        line renderer for non-TTY
+tests/              in-process integration tests (local mock mailbox + relay; no network)
+interop/            docker harness against the Python and Go implementations
+```
+
+## core — rendezvous
+
+### Codes and wordlist
+A code is `<nameplate>-<word>-<word>[-...]`, e.g. `7-crossover-clockwork`. The nameplate is a
+decimal string allocated by the server. Words come from the PGP wordlist: alternating between
+the **odd** (three-syllable) and **even** (two-syllable) lists. Copy the list and the
+alternation order from upstream `src/wormhole/_wordlist.py` exactly (tab completion and
+`--code-length` must behave like Python's). The **whole code string, as UTF-8**, is the SPAKE2
+password.
+
+### Mailbox server protocol (websocket, JSON text frames)
+Every client→server message carries `"type"` and a random `"id"` (the server replies `ack`).
+Client→server: `bind {appid, side, client_version: ["rust", "<ver>"]}`, `list`, `allocate`,
+`claim {nameplate}`, `release {nameplate}`, `open {mailbox}`, `add {phase, body}` (body is hex),
+`close {mailbox, mood}`, `ping {ping}`.
+Server→client: `welcome {welcome: {motd?, error?, permission-required?}}`, `ack`, `nameplates`,
+`allocated {nameplate}`, `claimed {mailbox}`, `released`, `message {side, phase, body, id}`,
+`closed`, `pong`, `error {error, orig}`.
+`side` is a random 5-byte hex string per wormhole. **Every message we `add` is echoed back to
+us**: ignore messages whose `side` is our own. A `welcome.error` is fatal; show `motd`.
+`permission-required` (hashcash) should be supported if upstream's server can demand it.
+
+### Key exchange and phase encryption
+- SPAKE2 **symmetric** mode over Ed25519, identity = APPID bytes, password = code bytes
+  (`spake2::Spake2::<Ed25519Group>::start_symmetric`).
+- Phase `"pake"`: body = UTF-8 JSON `{"pake_v1": "<hex spake2 message>"}` (then hex for `add`).
+- Shared key `K` = SPAKE2 output (32 bytes).
+- `derive_key(K, purpose, len)` = HKDF-SHA256(ikm=K, salt=None, info=purpose).
+- `derive_phase_key(side, phase)` = `derive_key(K, b"wormhole:phase:" + sha256(side) + sha256(phase), 32)`
+  where `side` is the **sender's** side of that message.
+- Encrypted body = `nonce(24 random bytes) || XSalsa20-Poly1305(phase_key, nonce, plaintext)`.
+- Phase `"version"`: encrypted `{"app_versions": {...}}`. Successful decryption of the peer's
+  version message is key confirmation; failure ⇒ `WrongCode` ("scary" mood), never a retry.
+- App messages use phases `"0"`, `"1"`, … per side; deliver strictly in order, de-duplicate.
+
+### Lifecycle
+Sender: bind → allocate → claim → open → add pake → (show code) … Receiver: bind → (list for
+completion) → claim → open → add pake. After the key is confirmed, **release the nameplate**
+(so it can be reused) but keep the mailbox open until close.
+
+## transit — bulk data
+
+- `transit_key = wormhole.derive_key("{APPID}/transit-key", 32)`.
+- Both sides send a `"transit"` message: `abilities-v1` (`direct-tcp-v1`, `relay-v1`) and
+  `hints-v1` (direct hints = our listening addresses with priority; a `relay-v1` hint holding
+  the relay's `direct-tcp-v1` hints). The relay hint string format is `tcp:host:port`.
+- Each side listens on an ephemeral port and connects to every peer hint and to the relay,
+  in parallel; direct connections get a head start over the relay (upstream uses ~2s).
+- **Relay**: first send `please relay <hex(HKDF(transit_key, "transit_relay_token"))> for side <hex side>\n`,
+  expect `ok\n`. Then continue as a direct connection.
+- **Handshake** (sender ↔ receiver on each candidate connection):
+  sender writes `transit sender <hex(HKDF(transit_key, "transit_sender"))> ready\n\n`,
+  receiver writes `transit receiver <hex(HKDF(transit_key, "transit_receiver"))> ready\n\n`.
+  The **sender** picks the first fully-handshaken connection and writes `go\n` on it and
+  `nevermind\n` on the others; the receiver waits for `go\n`.
+- **Records**: `u32 big-endian length || nonce(24) || secretbox(...)`. Keys:
+  sender→receiver `HKDF(transit_key, "transit_record_sender_key")`, receiver→sender
+  `HKDF(transit_key, "transit_record_receiver_key")`. Nonces are a 24-byte big-endian counter
+  from 0, per direction; the receiver **rejects** any out-of-sequence nonce.
+- Cap record size (upstream sends 16 KiB–256 KiB records); reject absurd lengths before allocating.
+
+## transfer — application protocol
+
+- Text: sender sends `{"offer": {"message": "..."}}`; receiver replies
+  `{"answer": {"message_ack": "ok"}}`. No transit.
+- File: sender sends its `transit` message, then `{"offer": {"file": {"filename", "filesize"}}}`.
+  Receiver sends its `transit`, then `{"answer": {"file_ack": "ok"}}` (or `{"error": "transfer rejected"}`).
+  Data flows as records; receiver finally sends one record with `{"ack": "ok", "sha256": "<hex>"}`
+  of the bytes received, and the sender verifies it.
+- Directory: `{"offer": {"directory": {"mode": "zipfile/deflated", "dirname", "zipsize", "numbytes", "numfiles"}}}`;
+  answer `file_ack`; the payload is a zip.
+- **Receiver safety**: never write outside the target directory (reject absolute paths, `..`,
+  symlinks in zips), refuse to overwrite without `--force`/confirmation, check free space
+  against `filesize`, stop at exactly `filesize` bytes.
+- `wormhole ssh invite|accept`: follow upstream `cli/cmd_ssh.py` (the message shape and
+  authorized_keys handling), including its prompts and its refusal to proceed on oddities.
+
+## ui
+
+`transfer` reports progress through `ui::Event` on a channel; it never prints. The CLI picks
+`tui` when stdout is a TTY and `--plain`/`NO_COLOR`/`CI` is not set, otherwise `plain`.
+The TUI shows the code (large, copyable), connection state (mailbox → key → direct/relay
+transit), a progress gauge with throughput and ETA, and the verified sha256 at the end.
+
+## dilation (phase 2)
+
+After the v1 suite is green: implement `docs/dilation-protocol.md` (Noise_NNpsk0, L2/L3
+framing, generations, reconnection, subchannels) and test it against the Python library.
+wormhole-william does not support it.
+
+## Testing
+
+1. **Unit + property tests** per module (`mise run test`): wordlist round-trips, KATs for
+   HKDF/phase keys/record crypto/handshake lines generated from the Python implementation,
+   proptest for framing and zip path sanitisation, a malformed-input corpus for every parser.
+2. **In-process integration** (`tests/`): a tiny mock mailbox server and transit relay inside
+   the test process; full send/receive of text, file, and directory, wrong code, cancellation,
+   direct-only and relay-only.
+3. **Interop** (`mise run test:interop`, docker): the Python mailbox server and transit relay,
+   and the Python and wormhole-william clients, sending each way across rs↔py and rs↔go, for
+   text, file, directory, relay-only, and wrong code. CI runs it on every push.
+
+## Key decisions
+
+1. **From scratch, not on the `magic-wormhole` crate** (Jeff, 2026-11-27): own every byte on
+   the wire, keep the dependency tree small and auditable; interop tests prove compatibility.
+2. **Single crate, library + binary**: the library is the test surface; there is no second
+   consumer yet to justify a workspace.
+3. **tokio + tokio-tungstenite with rustls**: no OpenSSL, static musl builds just work.
+4. **GoReleaser with the Rust builder (cargo-zigbuild)**, not cargo-dist: the same release,
+   cosign-signing, and Homebrew-tap pipeline as Jeff's Go tools.
+5. **Binary named `wormhole-rs`** so it can sit beside an installed Python `wormhole`.
+
+## Known limitations
+
+- No Tor hints yet (`tor-tcp-v1` hints are parsed and ignored).
+- Dilation is phase 2.

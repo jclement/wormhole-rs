@@ -1,0 +1,66 @@
+# Release pipeline: every platform binary via cargo-zigbuild, cosign-signed checksums,
+# Homebrew cask in jclement/homebrew-tap. Test locally with `mise run snapshot`.
+version: 2
+project_name: wormhole-rs
+
+before:
+  hooks:
+    - rustup default stable
+    - cargo fetch --locked
+
+builds:
+  - id: wormhole-rs
+    builder: rust
+    binary: wormhole-rs
+    flags: ["--release", "--locked"]
+    targets:
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+      - armv7-unknown-linux-musleabihf
+      - x86_64-apple-darwin
+      - aarch64-apple-darwin
+      - x86_64-pc-windows-gnu
+      - aarch64-pc-windows-gnullvm
+
+archives:
+  - formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}{{ with .Arm }}v{{ . }}{{ end }}"
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--bundle=${signature}", "${artifact}", "--yes"]
+    artifacts: checksum
+    output: true
+
+homebrew_casks:
+  - name: wormhole-rs
+    repository:
+      owner: jclement
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
+    homepage: https://github.com/jclement/wormhole-rs
+    description: "Small, safe, fast magic-wormhole client"
+    license: MIT
+    hooks:
+      post:
+        install: |
+          if system_command("/usr/bin/xattr", args: ["-h"]).exit_status == 0
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/wormhole-rs"]
+          end
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^ci:"]
+
+release:
+  github: { owner: jclement, name: wormhole-rs }
+  prerelease: auto
