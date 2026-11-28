@@ -144,10 +144,14 @@ async fn run(role: TransitRole, relay: Option<&str>) {
     .expect("write to python");
     python.stdin.flush().expect("flush");
 
-    let mut pipe = transit
-        .connect(&TransitKey::new(KEY), &theirs)
-        .await
-        .expect("connected to python");
+    let ours = transit.message();
+    let mut pipe = match transit.connect(&TransitKey::new(KEY), &theirs).await {
+        Ok(pipe) => pipe,
+        // Say which hints each side offered: a hang here has to be diagnosable from CI logs.
+        Err(e) => {
+            panic!("connecting to python failed: {e}\n  ours:   {ours:?}\n  theirs: {theirs:?}")
+        }
+    };
     let connected = tokio::task::spawn_blocking(move || (python.read_json(), python))
         .await
         .expect("join");

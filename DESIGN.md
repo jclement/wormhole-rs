@@ -140,9 +140,14 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
 - **Our direct hints**: upstream scrapes `ip addr`/`ifconfig` output for IPv4 only, drops
   127.0.0.1, falls back to 127.0.0.1 if nothing is left, and listens IPv4-only. In a slim
   container without those tools it silently offers only 127.0.0.1. We read the OS interface
-  list (`if-addrs`), never an external command; same IPv4 policy, and we listen dual-stack
-  (`socket2`, `IPV6_V6ONLY` off) so we also advertise routable IPv6 (not loopback, not
-  link-local: a hint cannot carry a scope id).
+  list (`if-addrs`), never an external command; same IPv4 policy. We listen on **two
+  sockets**: an IPv4 `0.0.0.0:0` one for IPv4 hints and, when the host has IPv6, an
+  IPv6-only `[::]:0` one for routable IPv6 hints (not loopback, not link-local: a hint
+  cannot carry a scope id). **Never one dual-stack socket**: the kernel's ephemeral port
+  choice for a dual-stack socket ignores IPv4 bindings, so on macOS it hands out ports that
+  another process holds on e.g. `127.0.0.1`, and peers dialling our IPv4 hint reach that
+  process (found as an intermittent 30 s interop hang: Python got `HTTP/1.1 400` from a
+  local web server). Regression test: `ephemeral_ipv4_ports_avoid_ports_held_on_loopback`.
 - **The race** (upstream `_connect`): inbound connections and outbound connections to every
   peer direct hint start at once; relays (ours plus the peer's, de-duplicated) start
   `RELAY_DELAY` = 2 s later if there was any direct hint, else immediately, with a further 2 s
@@ -244,7 +249,8 @@ wormhole-william does not support it.
 5. **Binary named `wormhole-rs`** so it can sit beside an installed Python `wormhole`.
 6. **`if-addrs` + `socket2` for transit** (2026-11-27): interface enumeration without shelling
    out (upstream's `ifconfig` scraping fails in slim containers) and without `unsafe` in our
-   code; `socket2` was already in the tree via tokio and is needed for a dual-stack listener.
+   code; `socket2` was already in the tree via tokio and is needed for an IPv6-only listener
+   (`IPV6_V6ONLY`).
 
 ## Known limitations
 
