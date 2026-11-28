@@ -24,8 +24,11 @@ use crate::transit::hints::{DirectHint, Hint, RelayHint, local_addresses};
 const MAX_DIRECT_ATTEMPTS: usize = 32;
 /// At most this many relay routes are dialled per generation.
 const MAX_RELAY_ATTEMPTS: usize = 8;
-/// At most this many connections may be handshaking at once (inbound and outbound).
-const MAX_IN_FLIGHT: usize = 64;
+/// At most this many inbound connections may be handshaking at once; more are closed on
+/// accept. Outbound attempts have their own capacity (finding r2#4): they are already
+/// bounded by the per-generation dial caps above, so a flood of silent inbound connections
+/// from a stranger can never crowd out, or make us forget, a route to the real peer.
+const MAX_INBOUND_IN_FLIGHT: usize = 32;
 /// At most this many failure reasons are kept for diagnostics.
 const MAX_FAILURES: usize = 8;
 /// Pause after a failed `accept` so a persistent error cannot spin the loop.
@@ -47,7 +50,10 @@ pub struct Connector {
     params: Arc<Params>,
     settings: Settings,
     listeners: Option<Listeners>,
-    tasks: JoinSet<AttemptResult>,
+    /// Our dials; at most `MAX_DIRECT_ATTEMPTS + MAX_RELAY_ATTEMPTS` per generation.
+    outbound: JoinSet<AttemptResult>,
+    /// Handshakes on accepted connections, at most [`MAX_INBOUND_IN_FLIGHT`].
+    inbound: JoinSet<AttemptResult>,
     /// Every host:port already dialled this generation, so repeated hints are ignored.
     dialled: Vec<(String, u16, bool)>,
     made_direct: bool,
@@ -82,7 +88,8 @@ impl Connector {
             params: Arc::new(params),
             settings,
             listeners,
-            tasks: JoinSet::new(),
+            outbound: JoinSet::new(),
+            inbound: JoinSet::new(),
             dialled: Vec::new(),
             made_direct: false,
             failures: Vec::new(),
@@ -134,12 +141,32 @@ impl Connector {
                     Ok((stream, remote)) => self.spawn_inbound(stream, remote),
                     Err(_) => sleep(ACCEPT_ERROR_BACKOFF).await,
                 },
-                Some(done) = self.tasks.join_next(), if !self.tasks.is_empty() => match done {
-                    Ok(Ok(connection)) => return connection,
-                    Ok(Err((description, err))) => self.record_failure(description, err),
-                    Err(_) => {} // aborted or panicked; nothing to keep
-                },
+                Some(done) = self.outbound.join_next(), if !self.outbound.is_empty() => {
+                    if let Some(connection) = self.finished(done) {
+                        return connection;
+                    }
+                }
+                Some(done) = self.inbound.join_next(), if !self.inbound.is_empty() => {
+                    if let Some(connection) = self.finished(done) {
+                        return connection;
+                    }
+                }
             }
+        }
+    }
+
+    /// The connection from a finished attempt, or `None` after recording why it failed.
+    fn finished(
+        &mut self,
+        done: Result<AttemptResult, tokio::task::JoinError>,
+    ) -> Option<L2Connection> {
+        match done {
+            Ok(Ok(connection)) => Some(connection),
+            Ok(Err((description, err))) => {
+                self.record_failure(description, err);
+                None
+            }
+            Err(_) => None, // aborted or panicked; nothing to keep
         }
     }
 
@@ -159,7 +186,7 @@ impl Connector {
         } else {
             MAX_DIRECT_ATTEMPTS
         };
-        if self.dialled.contains(&key) || kind_count >= limit || self.tasks.len() >= MAX_IN_FLIGHT {
+        if self.dialled.contains(&key) || kind_count >= limit {
             return false;
         }
         self.dialled.push(key);
@@ -169,7 +196,7 @@ impl Connector {
         } else {
             format!("->{target}")
         };
-        self.tasks.spawn(async move {
+        self.outbound.spawn(async move {
             sleep(delay).await;
             let address = (target.hostname.as_str(), target.port);
             let stream = tokio::time::timeout(params.timeout, TcpStream::connect(address))
@@ -189,7 +216,7 @@ impl Connector {
     }
 
     fn spawn_inbound(&mut self, stream: TcpStream, remote: SocketAddr) {
-        if self.tasks.len() >= MAX_IN_FLIGHT {
+        if self.inbound.len() >= MAX_INBOUND_IN_FLIGHT {
             return; // dropping the stream refuses it
         }
         let _ = stream.set_nodelay(true);
@@ -199,7 +226,7 @@ impl Connector {
             IpAddr::V4(ip) => format!("<-tcp:{ip}:{}", remote.port()),
         };
         let params = Arc::clone(&self.params);
-        self.tasks.spawn(async move {
+        self.inbound.spawn(async move {
             connection::establish(stream, &params, false, description.clone())
                 .await
                 .map_err(|err| (description, err))
@@ -289,5 +316,49 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(500), connector.next_candidate()).await;
         assert!(waited.is_err());
         assert_eq!(connector.failures().len(), 1);
+    }
+
+    /// Finding r2#4: hints that arrive while silent inbound connections occupy every
+    /// handshake slot must still be dialled; they used to be dropped for good.
+    #[tokio::test]
+    async fn hints_arriving_under_an_inbound_flood_are_dialled() {
+        let (mut leader, leader_hints) =
+            Connector::start(params(Role::Leader), settings(true)).unwrap();
+        let Hint::Direct(ours) = &leader_hints[0] else {
+            panic!("expected a direct hint");
+        };
+        // Connect while the leader accepts (the listen backlog is small); each silent
+        // connection then holds a handshake slot until the 5 s handshake timeout.
+        let port = ours.port;
+        let flooding = tokio::spawn(async move {
+            let mut flood = Vec::new();
+            for _ in 0..80 {
+                if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                    flood.push(stream);
+                }
+            }
+            flood
+        });
+        let _ = tokio::time::timeout(Duration::from_millis(800), leader.next_candidate()).await;
+        let flood = flooding.await.unwrap();
+        assert!(flood.len() >= 70, "only {} flood connections", flood.len());
+
+        let (mut follower, follower_hints) =
+            Connector::start(params(Role::Follower), settings(true)).unwrap();
+        leader.got_hints(&follower_hints);
+        let leader_side = async {
+            let mut chosen = leader.next_candidate().await;
+            chosen.writer.send(&Record::Kcm).await.unwrap();
+            chosen
+        };
+        let raced = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(leader_side, follower.next_candidate())
+        })
+        .await;
+        assert!(
+            raced.is_ok(),
+            "the peer's hint was dropped during the flood"
+        );
+        drop(flood);
     }
 }

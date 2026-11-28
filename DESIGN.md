@@ -423,7 +423,10 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   the wrong state are ignored, as upstream ignores them.
 - **L2, connections**: per generation a `Connector` binds fresh listeners (transit's
   `Listeners`: IPv4 + IPv6-only sockets) and dials the peer's hints: direct at once, relays
-  2 s later if a direct hint was dialled (ours also wait when we listen). On each TCP
+  2 s later if a direct hint was dialled (ours also wait when we listen). Dials are capped
+  per generation (32 direct, 8 relay routes) and have their own capacity: inbound handshakes
+  are capped separately (32 at once, the excess closed on accept), so a flood of silent
+  inbound connections can neither block nor discard the peer's hints (finding r2#4). On each TCP
   stream: relay only — `please relay <hex HKDF(dilation_key, "transit_relay_token")> for
   side <dilation side>\n`, expect `ok\n`; then send `Magic-Wormhole Dilation Handshake v1
   Leader\n\n` (or `Follower`), expect the other; then Noise
