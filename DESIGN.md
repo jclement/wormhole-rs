@@ -95,6 +95,14 @@ are fatal too.
 magic-wormhole nor magic-wormhole-mailbox-server mentions it); the welcome key is parsed and
 recorded only, so a future server can be supported without breaking older ones.
 
+**Memory budgets** (review finding 2): counts alone let a hostile server or a code-less
+claimant make us hold gigabytes, so every buffer also has a byte budget, checked before the
+data is retained or decrypted: the socket→client queue holds at most 64 MiB of frames (the
+socket task stops reading beyond that; frames are ≤ 32 MiB), messages parked during a command
+≤ 64 MiB, the peer's side and phase strings ≤ 64 bytes, everything received **before the
+peer's pake ≤ 1 MiB**, the reorder buffers (application and `dilate-N` together) ≤ 64 MiB of
+ciphertext, and accumulated peer transit hints ≤ 256. Exceeding one is a protocol error.
+
 Websocket keepalive matters: the Python server pings every 60 s and drops a client that has not
 answered for 600 s, and a file transfer can leave the wormhole idle far longer. So the client
 runs one background task per connection that owns the socket (answers pings, sends its own every

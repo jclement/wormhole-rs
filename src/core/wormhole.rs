@@ -42,6 +42,16 @@ use super::wordlist;
 /// messages ahead.
 const MAX_PHASE_LOOKAHEAD: u64 = 1024;
 
+/// Total bytes of peer messages we hold before the peer's pake (finding 2). Until SPAKE2
+/// finishes, anyone who reached the mailbox can send them, code or no code; a real peer
+/// sends at most a version and a few small phases this early.
+const MAX_EARLY_BYTES: usize = 1024 * 1024;
+
+/// Total ciphertext bytes the reorder buffers (application and `dilate-N` together) may hold
+/// waiting for an earlier phase. Authenticated peers only, but a count alone would still
+/// allow gigabytes; real peers are a message or two ahead.
+const MAX_REORDER_BYTES: usize = 64 * 1024 * 1024;
+
 /// How a wormhole ended; sent to the mailbox server on close (it only logs it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mood {
@@ -309,10 +319,17 @@ async fn await_pake(
     spake: Spake2<Ed25519Group>,
 ) -> Result<([u8; KEY_LENGTH], Vec<PeerMessage>), WormholeError> {
     let mut early = Vec::new();
+    let mut early_bytes = 0usize;
     loop {
         let message = mailbox.next_message().await?;
         if message.phase == "pake" {
             return Ok((finish_pake(spake, &message.body)?, early));
+        }
+        early_bytes += message_bytes(&message);
+        if early_bytes > MAX_EARLY_BYTES {
+            return Err(WormholeError::Protocol(format!(
+                "peer sent more than {MAX_EARLY_BYTES} bytes before its key exchange"
+            )));
         }
         early.push(message);
     }
@@ -324,6 +341,11 @@ async fn await_pake(
 /// ASCII (every generated code) is unchanged.
 fn to_bytes(text: &str) -> Vec<u8> {
     text.nfc().collect::<String>().into_bytes()
+}
+
+/// What a held peer message costs us, for the byte budgets.
+fn message_bytes(message: &PeerMessage) -> usize {
+    message.body.len() + message.phase.len() + message.side.len()
 }
 
 /// The close mood for a failure: "scary" when a message failed to decrypt, else "errory".
@@ -627,7 +649,6 @@ fn version_body(config: &WormholeConfig) -> Value {
 /// The receive-side reorder buffer: decrypted application messages waiting for their turn,
 /// so the application sees phases 0, 1, 2, ... exactly once each, whatever order and however
 /// many times the mailbox delivers them.
-#[derive(Default)]
 struct Inbox {
     /// The phase `receive_json` returns next.
     next_phase: u64,
@@ -636,9 +657,30 @@ struct Inbox {
     /// The same pair for the separately numbered `dilate-N` phases.
     next_dilate: u64,
     waiting_dilate: BTreeMap<u64, Vec<u8>>,
+    /// Ciphertext bytes behind everything in both `waiting` maps, against `budget`.
+    buffered: usize,
+    /// [`MAX_REORDER_BYTES`] outside tests.
+    budget: usize,
+}
+
+impl Default for Inbox {
+    fn default() -> Self {
+        Inbox::with_budget(MAX_REORDER_BYTES)
+    }
 }
 
 impl Inbox {
+    fn with_budget(budget: usize) -> Self {
+        Inbox {
+            next_phase: 0,
+            waiting: BTreeMap::new(),
+            next_dilate: 0,
+            waiting_dilate: BTreeMap::new(),
+            buffered: 0,
+            budget,
+        }
+    }
+
     /// Files one peer message. Numeric phases and `dilate-N` phases are decrypted with `key`
     /// and buffered in their own queues; other phases (a late "version", anything unknown)
     /// are ignored, as upstream ignores unrecognised phases. Fails with `WrongCode` if the
@@ -664,21 +706,48 @@ impl Inbox {
                 message.phase
             )));
         }
+        // Checked on the ciphertext, before decrypting, so an over-budget message never costs
+        // a second copy.
+        let cost = message.body.len();
+        if self.buffered + cost > self.budget {
+            return Err(WormholeError::Protocol(format!(
+                "peer is more than {} bytes ahead of what we have read",
+                self.budget
+            )));
+        }
         let plaintext = decrypt(key, &message)?;
         waiting.insert(number, plaintext);
+        self.buffered += cost;
         Ok(())
+    }
+
+    /// Takes phase `next` out of `waiting`, returning its budget. The ciphertext cost is the
+    /// plaintext plus the nonce and tag `crypto::seal` added.
+    fn take(
+        waiting: &mut BTreeMap<u64, Vec<u8>>,
+        next: u64,
+        buffered: &mut usize,
+    ) -> Option<Vec<u8>> {
+        let plaintext = waiting.remove(&next)?;
+        *buffered =
+            buffered.saturating_sub(plaintext.len() + crypto::NONCE_LENGTH + crypto::TAG_LENGTH);
+        Some(plaintext)
     }
 
     /// The next in-order application plaintext, if it has arrived.
     fn pop_next(&mut self) -> Option<Vec<u8>> {
-        let plaintext = self.waiting.remove(&self.next_phase)?;
+        let plaintext = Self::take(&mut self.waiting, self.next_phase, &mut self.buffered)?;
         self.next_phase += 1;
         Some(plaintext)
     }
 
     /// The next in-order `dilate-N` plaintext, if it has arrived.
     fn pop_next_dilate(&mut self) -> Option<Vec<u8>> {
-        let plaintext = self.waiting_dilate.remove(&self.next_dilate)?;
+        let plaintext = Self::take(
+            &mut self.waiting_dilate,
+            self.next_dilate,
+            &mut self.buffered,
+        )?;
         self.next_dilate += 1;
         Some(plaintext)
     }
@@ -759,7 +828,10 @@ mod tests {
         for case in all["nfc"].as_array().unwrap() {
             let input = hex::decode(case["input"].as_str().unwrap()).unwrap();
             let text = String::from_utf8(input).unwrap();
-            assert_eq!(hex::encode(to_bytes(&text)), case["output"].as_str().unwrap());
+            assert_eq!(
+                hex::encode(to_bytes(&text)),
+                case["output"].as_str().unwrap()
+            );
         }
     }
 
@@ -893,6 +965,44 @@ mod tests {
             version_body(&config),
             json!({"can-dilate": ["ged"], "app_versions": {"x": 1}})
         );
+    }
+
+    /// Finding 2: many individually small, valid messages must still hit one aggregate
+    /// budget, shared by the application and dilation queues, and the budget comes back as
+    /// messages are read.
+    #[test]
+    fn inbox_enforces_one_aggregate_byte_budget() {
+        let key = [3u8; 32];
+        let cost = 100 + crypto::NONCE_LENGTH + crypto::TAG_LENGTH;
+        let mut inbox = Inbox::with_budget(cost * 4);
+        // Phase 0 never arrives, so everything waits.
+        for phase in ["1", "2", "dilate-1", "dilate-2"] {
+            inbox
+                .absorb(&key, sealed(&key, "aa", phase, &[0; 100]))
+                .unwrap();
+        }
+        let over = inbox.absorb(&key, sealed(&key, "aa", "3", &[0; 100]));
+        assert!(matches!(over, Err(WormholeError::Protocol(_))), "{over:?}");
+        let over = inbox.absorb(&key, sealed(&key, "aa", "dilate-3", &[0; 100]));
+        assert!(matches!(over, Err(WormholeError::Protocol(_))), "{over:?}");
+        // Reading frees budget.
+        let mut inbox = Inbox::with_budget(cost * 2);
+        inbox
+            .absorb(&key, sealed(&key, "aa", "0", &[0; 100]))
+            .unwrap();
+        inbox
+            .absorb(&key, sealed(&key, "aa", "1", &[0; 100]))
+            .unwrap();
+        assert!(
+            inbox
+                .absorb(&key, sealed(&key, "aa", "2", &[0; 100]))
+                .is_err()
+        );
+        assert!(inbox.pop_next().is_some());
+        assert_eq!(inbox.buffered, cost);
+        inbox
+            .absorb(&key, sealed(&key, "aa", "2", &[0; 100]))
+            .unwrap();
     }
 
     #[test]

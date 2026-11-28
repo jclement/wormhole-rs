@@ -21,8 +21,9 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -48,9 +49,32 @@ pub const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// task stops reading (TCP backpressure) rather than buffering without bound.
 const INBOUND_QUEUE: usize = 1024;
 
+/// Total frame bytes that may sit in that queue (finding 2). The count alone allowed
+/// 1024 × 32 MiB; with this the task stops reading once 64 MiB is waiting, so at most this
+/// plus the one frame in hand is held.
+const INBOUND_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Total bytes of peer messages parked in `pending` while a command's reply is awaited. Must
+/// hold at least one maximal message (a large text offer can arrive during a `release`).
+const MAX_PENDING_BYTES: usize = 64 * 1024 * 1024;
+
 /// Upper bound on distinct peer phases remembered for de-duplication; a peer that sends more
 /// than this is misbehaving (a real session uses a handful).
 const MAX_DISTINCT_PHASES: usize = 100_000;
+
+/// Longest side and phase strings we accept from the peer. Real ones are 10 hex digits and
+/// "pake"/"version"/"<n>"/"dilate-<n>"; the cap keeps the de-duplication set (up to
+/// `MAX_DISTINCT_PHASES` entries) to a few megabytes.
+const MAX_SIDE_BYTES: usize = 64;
+const MAX_PHASE_BYTES: usize = 64;
+
+/// One item from the socket task: a parsed server message (or the error that ended the
+/// connection), holding its share of [`INBOUND_BUDGET_BYTES`] until the client has dealt
+/// with it.
+struct Inbound {
+    result: Result<ServerMessage, WormholeError>,
+    _budget: Option<OwnedSemaphorePermit>,
+}
 
 /// The `client_version` we report in `bind`; the server only logs it.
 const CLIENT_VERSION: (&str, &str) = ("rust", env!("WORMHOLE_VERSION"));
@@ -221,17 +245,32 @@ pub struct MailboxClient {
     side: String,
     welcome: Welcome,
     outbound: Option<mpsc::Sender<Frame>>,
-    inbound: mpsc::Receiver<Result<ServerMessage, WormholeError>>,
+    inbound: mpsc::Receiver<Inbound>,
     task: JoinHandle<()>,
     their_side: Option<String>,
     processed: HashSet<String>,
     pending: VecDeque<PeerMessage>,
+    /// Body bytes in `pending`, against [`MAX_PENDING_BYTES`].
+    pending_bytes: usize,
+    /// The socket task's inbound byte budget; closed on shutdown so a task parked waiting for
+    /// budget (because nobody is reading) wakes up and exits.
+    budget: Arc<Semaphore>,
 }
 
 impl MailboxClient {
     /// Connects to `url`, waits for the server's `welcome`, and binds to `appid` as `side`.
     /// A `welcome` carrying `error` is fatal and returned as [`WormholeError::Server`].
     pub async fn connect(url: &str, appid: &str, side: &str) -> Result<Self, WormholeError> {
+        Self::connect_with_budget(url, appid, side, INBOUND_BUDGET_BYTES).await
+    }
+
+    /// [`Self::connect`] with an explicit inbound byte budget (tests use a tiny one).
+    async fn connect_with_budget(
+        url: &str,
+        appid: &str,
+        side: &str,
+        inbound_budget: usize,
+    ) -> Result<Self, WormholeError> {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_FRAME_BYTES))
             .max_frame_size(Some(MAX_FRAME_BYTES));
@@ -243,7 +282,14 @@ impl MailboxClient {
 
         let (out_tx, out_rx) = mpsc::channel(64);
         let (in_tx, in_rx) = mpsc::channel(INBOUND_QUEUE);
-        let task = tokio::spawn(pump(socket, out_rx, in_tx));
+        let budget = Arc::new(Semaphore::new(inbound_budget));
+        let task = tokio::spawn(pump(
+            socket,
+            out_rx,
+            in_tx,
+            Arc::clone(&budget),
+            inbound_budget,
+        ));
         let mut client = MailboxClient {
             side: side.to_owned(),
             welcome: Welcome::default(),
@@ -253,6 +299,8 @@ impl MailboxClient {
             their_side: None,
             processed: HashSet::new(),
             pending: VecDeque::new(),
+            pending_bytes: 0,
+            budget,
         };
         client.welcome = client.await_welcome().await?;
         client
@@ -349,6 +397,7 @@ impl MailboxClient {
     /// future is cancel-safe (nothing is lost if it is dropped).
     pub async fn next_message(&mut self) -> Result<PeerMessage, WormholeError> {
         if let Some(message) = self.pending.pop_front() {
+            self.pending_bytes -= message.body.len();
             return Ok(message);
         }
         loop {
@@ -367,6 +416,9 @@ impl MailboxClient {
     /// Closes the websocket and waits (bounded) for the socket task to finish.
     pub async fn shutdown(&mut self) {
         self.outbound = None;
+        // The task may be blocked handing us a message we will never read; unblock it.
+        self.budget.close();
+        self.inbound.close();
         let _ = tokio::time::timeout(RESPONSE_TIMEOUT, &mut self.task).await;
         self.task.abort();
     }
@@ -386,7 +438,7 @@ impl MailboxClient {
 
     async fn recv(&mut self) -> Result<ServerMessage, WormholeError> {
         match self.inbound.recv().await {
-            Some(result) => result,
+            Some(item) => item.result, // its budget share is released here
             None => Err(WormholeError::Io(
                 "connection to mailbox server lost".into(),
             )),
@@ -418,7 +470,7 @@ impl MailboxClient {
             match message {
                 ServerMessage::Message { side, phase, body } => {
                     if let Some(peer) = self.accept(side, phase, &body)? {
-                        self.pending.push_back(peer);
+                        self.park(peer)?;
                     }
                 }
                 ServerMessage::Error { error, .. } => return Err(WormholeError::Server(error)),
@@ -426,6 +478,19 @@ impl MailboxClient {
                 _ => {}
             }
         }
+    }
+
+    /// Queues a peer message that arrived while a reply was awaited, within
+    /// [`MAX_PENDING_BYTES`].
+    fn park(&mut self, message: PeerMessage) -> Result<(), WormholeError> {
+        if self.pending_bytes + message.body.len() > MAX_PENDING_BYTES {
+            return Err(WormholeError::Protocol(format!(
+                "peer sent more than {MAX_PENDING_BYTES} bytes while we waited for the server"
+            )));
+        }
+        self.pending_bytes += message.body.len();
+        self.pending.push_back(message);
+        Ok(())
     }
 
     /// Applies upstream's mailbox filtering to a `message`; `None` means "drop it".
@@ -437,6 +502,14 @@ impl MailboxClient {
     ) -> Result<Option<PeerMessage>, WormholeError> {
         if side == self.side {
             return Ok(None);
+        }
+        if side.len() > MAX_SIDE_BYTES || phase.len() > MAX_PHASE_BYTES {
+            // Never remembered, so it cannot grow the de-duplication set or claim "the peer".
+            return Err(WormholeError::Protocol(format!(
+                "mailbox message with an oversized side or phase ({} / {} bytes)",
+                side.len(),
+                phase.len()
+            )));
         }
         match &self.their_side {
             None => self.their_side = Some(side.clone()),
@@ -490,8 +563,15 @@ fn unexpected(want: &str, got: &ServerMessage) -> WormholeError {
 async fn pump(
     mut socket: Socket,
     mut outbound: mpsc::Receiver<Frame>,
-    inbound: mpsc::Sender<Result<ServerMessage, WormholeError>>,
+    inbound: mpsc::Sender<Inbound>,
+    budget: Arc<Semaphore>,
+    budget_total: usize,
 ) {
+    // Errors carry no budget share: they end the task, so at most one is ever queued.
+    let fail = |err: WormholeError| Inbound {
+        result: Err(err),
+        _budget: None,
+    };
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.tick().await; // the first tick is immediate
     loop {
@@ -503,24 +583,24 @@ async fn pump(
                     return;
                 };
                 if let Err(err) = socket.send(frame).await {
-                    let _ = inbound.send(Err(WormholeError::Io(format!("sending to mailbox server: {err}")))).await;
+                    let _ = inbound.send(fail(WormholeError::Io(format!("sending to mailbox server: {err}")))).await;
                     return;
                 }
             }
             frame = socket.next() => {
-                let parsed = match frame {
-                    Some(Ok(Frame::Text(text))) => ServerMessage::parse(&text),
-                    Some(Ok(Frame::Binary(bytes))) => match std::str::from_utf8(&bytes) {
+                let (parsed, size) = match frame {
+                    Some(Ok(Frame::Text(text))) => (ServerMessage::parse(&text), text.len()),
+                    Some(Ok(Frame::Binary(bytes))) => (match std::str::from_utf8(&bytes) {
                         Ok(text) => ServerMessage::parse(text),
                         Err(_) => Err(WormholeError::Protocol("mailbox server sent non-UTF-8 frame".into())),
-                    },
+                    }, bytes.len()),
                     Some(Ok(Frame::Close(_))) | None => {
-                        let _ = inbound.send(Err(WormholeError::Io("mailbox server closed the connection".into()))).await;
+                        let _ = inbound.send(fail(WormholeError::Io("mailbox server closed the connection".into()))).await;
                         return;
                     }
                     Some(Ok(_)) => continue, // ping/pong: tungstenite answers pings itself
                     Some(Err(err)) => {
-                        let _ = inbound.send(Err(WormholeError::Io(format!("mailbox connection: {err}")))).await;
+                        let _ = inbound.send(fail(WormholeError::Io(format!("mailbox connection: {err}")))).await;
                         return;
                     }
                 };
@@ -528,18 +608,33 @@ async fn pump(
                     continue;
                 }
                 let fatal = parsed.is_err();
-                if inbound.send(parsed).await.is_err() || fatal {
+                // Waits (and so stops reading the socket) while the queue is over budget.
+                let Ok(permit) = take_budget(&budget, budget_total, size).await else { return };
+                let item = Inbound { result: parsed, _budget: Some(permit) };
+                if inbound.send(item).await.is_err() || fatal {
                     return;
                 }
             }
             _ = keepalive.tick() => {
                 if socket.send(Frame::Ping(Vec::new().into())).await.is_err() {
-                    let _ = inbound.send(Err(WormholeError::Io("mailbox keepalive failed".into()))).await;
+                    let _ = inbound.send(fail(WormholeError::Io("mailbox keepalive failed".into()))).await;
                     return;
                 }
             }
         }
     }
+}
+
+/// A share of the inbound budget for a `size`-byte frame. A frame bigger than the whole
+/// budget takes all of it, so it still gets through, alone.
+async fn take_budget(
+    budget: &Arc<Semaphore>,
+    total: usize,
+    size: usize,
+) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
+    let size = size.clamp(1, total.max(1));
+    let size = u32::try_from(size).unwrap_or(u32::MAX);
+    Arc::clone(budget).acquire_many_owned(size).await
 }
 
 #[cfg(test)]
@@ -687,7 +782,76 @@ mod tests {
             their_side: None,
             processed: HashSet::new(),
             pending: VecDeque::new(),
+            pending_bytes: 0,
+            budget: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    /// Finding 2: the socket task must stop reading once the queued frames reach the byte
+    /// budget (not merely a frame count), and nothing may be lost once the client catches up.
+    #[tokio::test]
+    async fn inbound_queue_is_bounded_by_bytes() {
+        const FRAMES: usize = 12;
+        const BODY_HEX: usize = 2048; // ~2 KiB per frame
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let welcome = json!({"type": "welcome", "welcome": {}}).to_string();
+            socket.send(Frame::text(welcome)).await.unwrap();
+            for n in 0..FRAMES {
+                let message = json!({"type": "message", "side": "peer", "phase": n.to_string(),
+                                     "body": "ab".repeat(BODY_HEX / 2)});
+                socket.send(Frame::text(message.to_string())).await.unwrap();
+            }
+            // Keep the socket open until the client is done.
+            while socket.next().await.is_some() {}
+        });
+        let mut client = MailboxClient::connect_with_budget(&url, "app", "me", 3 * BODY_HEX)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let queued = client.inbound.len();
+        assert!(
+            queued <= 3,
+            "{queued} frames queued past a 3-frame byte budget"
+        );
+        for n in 0..FRAMES {
+            let message = tokio::time::timeout(Duration::from_secs(5), client.next_message())
+                .await
+                .expect("a frame was lost or the task stalled")
+                .unwrap();
+            assert_eq!(message.phase, n.to_string());
+        }
+        client.shutdown().await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_sides_and_phases_are_refused() {
+        let mut client = detached_client("me");
+        let long = "x".repeat(MAX_PHASE_BYTES + 1);
+        assert!(client.accept("peer".into(), long.clone(), "00").is_err());
+        assert!(client.accept(long, "0".into(), "00").is_err());
+        // Neither became the peer nor entered the de-duplication set.
+        assert!(client.their_side.is_none());
+        assert!(client.processed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_queue_is_bounded_by_bytes() {
+        let mut client = detached_client("me");
+        let message = |phase: &str, len: usize| PeerMessage {
+            side: "peer".into(),
+            phase: phase.into(),
+            body: vec![0; len],
+        };
+        client.park(message("0", MAX_PENDING_BYTES - 10)).unwrap();
+        assert!(client.park(message("1", 11)).is_err());
+        client.park(message("1", 10)).unwrap();
+        assert_eq!(client.next_message().await.unwrap().phase, "0");
+        assert_eq!(client.pending_bytes, 10);
     }
 
     #[tokio::test]

@@ -275,6 +275,65 @@ async fn version_and_app_messages_before_pake_are_all_kept() {
     }
 }
 
+/// Review finding 2: someone who never sends a pake (an attacker without the code, or a
+/// hostile mailbox) must not be able to make us hold unbounded pre-authentication data.
+/// 2 MiB of distinct junk phases has to end the wait instead of being retained forever.
+#[tokio::test]
+async fn pre_pake_flood_is_refused_not_buffered() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let flood = async {
+        // A raw websocket client whose reads run in their own task: the mock server stops
+        // reading while it writes echoes, so a client that only writes would deadlock with it.
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as Frame;
+        let (socket, _) = tokio_tungstenite::connect_async(server.url())
+            .await
+            .unwrap();
+        let (mut write, mut read) = socket.split();
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+        let reader = tokio::spawn(async move {
+            let mut claimed_tx = Some(claimed_tx);
+            while let Some(Ok(frame)) = read.next().await {
+                let Ok(text) = frame.to_text() else { continue };
+                let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+                if value["type"] == "claimed" {
+                    if let Some(tx) = claimed_tx.take() {
+                        let _ = tx.send(value["mailbox"].as_str().unwrap_or("").to_owned());
+                    }
+                }
+            }
+        });
+        let nameplate = wordlist::parse_nameplate(&code).unwrap();
+        let commands = [
+            json!({"type": "bind", "appid": wormhole::APPID, "side": random_side()}),
+            json!({"type": "claim", "nameplate": nameplate}),
+        ];
+        for command in commands {
+            write.send(Frame::text(command.to_string())).await.unwrap();
+        }
+        let mailbox_id = claimed_rx.await.unwrap();
+        let open = json!({"type": "open", "mailbox": mailbox_id});
+        write.send(Frame::text(open.to_string())).await.unwrap();
+        let body = "5a".repeat(64 * 1024);
+        for n in 0..32 {
+            let add = json!({"type": "add", "phase": format!("junk-{n}"), "body": body});
+            if write.send(Frame::text(add.to_string())).await.is_err() {
+                break;
+            }
+        }
+        (write, reader)
+    };
+    let (result, _flooder) = tokio::join!(tokio::time::timeout(PROMPT, pending.establish()), flood);
+    let result = result.expect("a pre-pake flood was buffered instead of refused");
+    assert!(
+        matches!(result, Err(WormholeError::Protocol(_))),
+        "{:?}",
+        result.err()
+    );
+}
+
 #[tokio::test]
 async fn tampered_app_message_is_wrong_code_and_tears_down() {
     let server = MockMailbox::start().await;
