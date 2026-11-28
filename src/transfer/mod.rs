@@ -218,7 +218,10 @@ impl CancelToken {
 
     /// Runs `future` unless cancellation comes first, in which case it is dropped and
     /// [`TransferError::Cancelled`] returned.
-    pub async fn guard<T, E>(&self, future: impl Future<Output = Result<T, E>>) -> Result<T, TransferError>
+    pub async fn guard<T, E>(
+        &self,
+        future: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, TransferError>
     where
         TransferError: From<E>,
     {
@@ -325,7 +328,10 @@ pub(crate) async fn close_with<T>(
 }
 
 /// Races a prompt against cancellation.
-pub(crate) async fn ask<T>(cancel: &CancelToken, question: impl Future<Output = T>) -> Result<T, TransferError> {
+pub(crate) async fn ask<T>(
+    cancel: &CancelToken,
+    question: impl Future<Output = T>,
+) -> Result<T, TransferError> {
     tokio::select! {
         answer = question => Ok(answer),
         () = cancel.cancelled() => Err(TransferError::Cancelled),
@@ -369,8 +375,9 @@ mod tests {
         handle.cancel();
         waiter.await.unwrap();
         assert!(token.is_cancelled());
-        let result: Result<(), TransferError> =
-            token.guard(std::future::pending::<Result<(), TransferError>>()).await;
+        let result: Result<(), TransferError> = token
+            .guard(std::future::pending::<Result<(), TransferError>>())
+            .await;
         assert!(matches!(result, Err(TransferError::Cancelled)));
     }
 

@@ -66,7 +66,8 @@ impl PlainRenderer {
     pub fn new(options: PlainOptions) -> Self {
         let out_is_tty = io::stdout().is_terminal();
         let err_is_tty = io::stderr().is_terminal();
-        let mut renderer = Self::with_writers(options, Box::new(io::stdout()), Box::new(io::stderr()));
+        let mut renderer =
+            Self::with_writers(options, Box::new(io::stdout()), Box::new(io::stderr()));
         renderer.out_is_tty = out_is_tty;
         renderer.err_is_tty = err_is_tty;
         renderer
@@ -130,7 +131,10 @@ impl PlainRenderer {
             }
             Event::Code(code) => self.render_code(&code),
             Event::KeyEstablished { verifier } => {
-                let receiving = matches!(self.options.role, PlainRole::Receive | PlainRole::ReceiveAllocate);
+                let receiving = matches!(
+                    self.options.role,
+                    PlainRole::Receive | PlainRole::ReceiveAllocate
+                );
                 if self.options.verify && receiving {
                     self.status(&format!("Verifier {verifier}."));
                 }
@@ -145,7 +149,11 @@ impl PlainRenderer {
             }
             Event::Progress { done, total } => self.render_progress(done, total),
             Event::TextReceived(text) => {
-                let shown = if self.out_is_tty { escape_controls(&text) } else { text };
+                let shown = if self.out_is_tty {
+                    escape_controls(&text)
+                } else {
+                    text
+                };
                 self.write_out(&format!("{shown}\n"));
             }
             Event::Done { saved_to, .. } => self.render_done(saved_to.as_deref()),
@@ -154,7 +162,9 @@ impl PlainRenderer {
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn render_code(&self, code: &str) {
@@ -241,7 +251,7 @@ impl PlainRenderer {
             return;
         }
         if !self.options.hide_progress && self.err_is_tty {
-            let percent = if total == 0 { 100 } else { done.saturating_mul(100) / total };
+            let percent = done.saturating_mul(100).checked_div(total).unwrap_or(100);
             self.write_err(&format!(
                 "\r{percent:>3}% {} / {}\x1b[K",
                 naturalsize(done),
@@ -265,8 +275,12 @@ impl PlainRenderer {
         };
         let line = match (self.options.role, direction, offer, saved_to) {
             (PlainRole::SshInvite | PlainRole::SshAccept, ..) => return,
-            (_, Some(Direction::Sending), Some(OfferKind::Text { .. }), _) => "text message sent".to_owned(),
-            (_, Some(Direction::Sending), _, _) => "Confirmation received. Transfer complete.".to_owned(),
+            (_, Some(Direction::Sending), Some(OfferKind::Text { .. }), _) => {
+                "text message sent".to_owned()
+            }
+            (_, Some(Direction::Sending), _, _) => {
+                "Confirmation received. Transfer complete.".to_owned()
+            }
             (_, _, Some(OfferKind::Directory { .. }), Some(path)) => {
                 format!("Received files written to: {}", path.display())
             }
@@ -307,7 +321,11 @@ pub fn naturalsize(bytes: u64) -> String {
 /// the quote and control characters escaped. It keeps a hostile file name from moving the
 /// cursor or faking output (upstream issue #476).
 pub fn py_repr(text: &str) -> String {
-    let quote = if text.contains('\'') && !text.contains('"') { '"' } else { '\'' };
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
     let mut out = String::with_capacity(text.len() + 2);
     out.push(quote);
     for c in text.chars() {
@@ -320,7 +338,9 @@ pub fn py_repr(text: &str) -> String {
                 out.push('\\');
                 out.push(c);
             }
-            c if (c as u32) < 0x100 && c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x100 && c.is_control() => {
+                out.push_str(&format!("\\x{:02x}", c as u32))
+            }
             c if c.is_control() || is_unicode_separator(c) => {
                 out.push_str(&format!("\\u{:04x}", c as u32))
             }
@@ -514,7 +534,10 @@ mod tests {
             },
             description: "<-10.1.2.3:4567".into(),
         });
-        r.emit(Event::Progress { done: 300_000, total: 300_000 });
+        r.emit(Event::Progress {
+            done: 300_000,
+            total: 300_000,
+        });
         r.emit(Event::Done {
             saved_to: Some("/recv/tree".into()),
             sha256: None,
@@ -550,11 +573,17 @@ mod tests {
         };
         let r = PlainRenderer::with_writers(options, Box::new(out), Box::new(err.clone()));
         r.emit(Event::Code("0-".into()));
-        assert_eq!(err.text(), "On the other computer, please run:\n\nwormhole receive --verify -0\n\n");
+        assert_eq!(
+            err.text(),
+            "On the other computer, please run:\n\nwormhole receive --verify -0\n\n"
+        );
 
         let (r, out, _) = renderer(PlainRole::SshInvite);
         r.emit(Event::Code("4-x-y".into()));
-        assert_eq!(out.text(), "Now tell the other user to run:\n\nwormhole ssh accept 4-x-y\n\n");
+        assert_eq!(
+            out.text(),
+            "Now tell the other user to run:\n\nwormhole ssh accept 4-x-y\n\n"
+        );
     }
 
     #[test]

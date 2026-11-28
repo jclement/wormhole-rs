@@ -179,7 +179,10 @@ mod tests {
     #[test]
     fn tab_inserts_extends_or_lists() {
         assert_eq!(tab_action("4", &s(&[])), TabAction::Nothing);
-        assert_eq!(tab_action("4", &s(&["42-"])), TabAction::Replace("42-".into()));
+        assert_eq!(
+            tab_action("4", &s(&["42-"])),
+            TabAction::Replace("42-".into())
+        );
         assert_eq!(
             tab_action("4-ab", &s(&["4-absurd-", "4-abacus-"])),
             TabAction::Show(s(&["4-absurd-", "4-abacus-"]))
@@ -195,14 +198,36 @@ mod tests {
         let press = |code, modifiers| KeyEvent::new(code, modifiers);
         let none = KeyModifiers::NONE;
         let ctrl = KeyModifiers::CONTROL;
-        assert!(matches!(key_action(press(KeyCode::Char('x'), none), "4-"), Key::Edit(l) if l == "4-x"));
-        assert!(matches!(key_action(press(KeyCode::Backspace, none), "4-x"), Key::Edit(l) if l == "4-"));
-        assert!(matches!(key_action(press(KeyCode::Char('w'), ctrl), "4-foo-ba"), Key::Edit(l) if l == "4-foo-"));
-        assert!(matches!(key_action(press(KeyCode::Char('w'), ctrl), "4-foo-"), Key::Edit(l) if l == "4-"));
-        assert!(matches!(key_action(press(KeyCode::Char('u'), ctrl), "4-foo"), Key::Edit(l) if l.is_empty()));
-        assert!(matches!(key_action(press(KeyCode::Char('c'), ctrl), "4"), Key::Abort));
-        assert!(matches!(key_action(press(KeyCode::Char('d'), ctrl), ""), Key::Abort));
-        assert!(matches!(key_action(press(KeyCode::Char('d'), ctrl), "4"), Key::Ignore));
-        assert!(matches!(key_action(press(KeyCode::Enter, none), "4"), Key::Submit));
+        assert!(
+            matches!(key_action(press(KeyCode::Char('x'), none), "4-"), Key::Edit(l) if l == "4-x")
+        );
+        assert!(
+            matches!(key_action(press(KeyCode::Backspace, none), "4-x"), Key::Edit(l) if l == "4-")
+        );
+        assert!(
+            matches!(key_action(press(KeyCode::Char('w'), ctrl), "4-foo-ba"), Key::Edit(l) if l == "4-foo-")
+        );
+        assert!(
+            matches!(key_action(press(KeyCode::Char('w'), ctrl), "4-foo-"), Key::Edit(l) if l == "4-")
+        );
+        assert!(
+            matches!(key_action(press(KeyCode::Char('u'), ctrl), "4-foo"), Key::Edit(l) if l.is_empty())
+        );
+        assert!(matches!(
+            key_action(press(KeyCode::Char('c'), ctrl), "4"),
+            Key::Abort
+        ));
+        assert!(matches!(
+            key_action(press(KeyCode::Char('d'), ctrl), ""),
+            Key::Abort
+        ));
+        assert!(matches!(
+            key_action(press(KeyCode::Char('d'), ctrl), "4"),
+            Key::Ignore
+        ));
+        assert!(matches!(
+            key_action(press(KeyCode::Enter, none), "4"),
+            Key::Submit
+        ));
     }
 }

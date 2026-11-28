@@ -35,10 +35,7 @@ const S_IFDIR: u32 = 0o040000;
 #[derive(Debug, thiserror::Error)]
 pub enum ZipDirError {
     #[error("{context}: {source}")]
-    Io {
-        context: String,
-        source: io::Error,
-    },
+    Io { context: String, source: io::Error },
     #[error("bad zip archive: {0}")]
     Zip(String),
     #[error("unsafe entry {name:?} in the received zip: {reason}")]
@@ -135,7 +132,8 @@ fn collect_entries(
     seen_dirs: &mut HashSet<PathBuf>,
 ) -> Result<(), ZipDirError> {
     let here = root.join(relative);
-    let canonical = fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
+    let canonical =
+        fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
     if !seen_dirs.insert(canonical) {
         return Ok(());
     }
@@ -181,7 +179,11 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
 
 #[cfg(not(unix))]
 fn file_mode(meta: &fs::Metadata) -> u32 {
-    if meta.permissions().readonly() { 0o444 } else { 0o644 }
+    if meta.permissions().readonly() {
+        0o444
+    } else {
+        0o644
+    }
 }
 
 /// The zip name for a relative path: components joined with `/` on every platform.
@@ -225,7 +227,10 @@ pub fn sanitize_entry_name(name: &str) -> Result<PathBuf, &'static str> {
         }
     }
     // Belt and braces: whatever the platform's parser makes of it, only plain names.
-    if clean.as_os_str().is_empty() || !clean.components().all(|c| matches!(c, Component::Normal(_)))
+    if clean.as_os_str().is_empty()
+        || !clean
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
     {
         return Err("empty or not a plain relative path");
     }
@@ -250,10 +255,12 @@ pub fn extract_zip(
     limits: ExtractLimits,
 ) -> Result<TempPath, ZipDirError> {
     let file = File::open(zip_path).map_err(io_err("opening the received zip"))?;
-    let mut archive =
-        ZipArchive::new(io::BufReader::new(file)).map_err(|err| ZipDirError::Zip(err.to_string()))?;
-    let target = TempPath::create_dir(parent, stem)
-        .map_err(io_err(format!("creating a directory in {}", parent.display())))?;
+    let mut archive = ZipArchive::new(io::BufReader::new(file))
+        .map_err(|err| ZipDirError::Zip(err.to_string()))?;
+    let target = TempPath::create_dir(parent, stem).map_err(io_err(format!(
+        "creating a directory in {}",
+        parent.display()
+    )))?;
     let mut files = 0u64;
     let mut bytes_left = limits.max_bytes;
     for index in 0..archive.len() {
@@ -290,17 +297,16 @@ pub fn extract_zip(
             .create_new(true)
             .open(&out_path)
             .map_err(io_err(format!("writing {raw_name:?}")))?;
-        bytes_left = copy_limited(&mut entry, &mut out, bytes_left)
-            .map_err(|err| match err {
-                CopyError::Io(source) => ZipDirError::Io {
-                    context: format!("unpacking {raw_name:?}"),
-                    source,
-                },
-                CopyError::OverLimit => ZipDirError::OverLimit {
-                    what: "bytes",
-                    limit: limits.max_bytes,
-                },
-            })?;
+        bytes_left = copy_limited(&mut entry, &mut out, bytes_left).map_err(|err| match err {
+            CopyError::Io(source) => ZipDirError::Io {
+                context: format!("unpacking {raw_name:?}"),
+                source,
+            },
+            CopyError::OverLimit => ZipDirError::OverLimit {
+                what: "bytes",
+                limit: limits.max_bytes,
+            },
+        })?;
         set_permissions(&out_path, entry.unix_mode());
     }
     Ok(target)
@@ -357,7 +363,8 @@ mod tests {
         let mut zip = ZipWriter::new(File::create(path).unwrap());
         for (name, data) in entries {
             if name.ends_with('/') {
-                zip.add_directory(*name, SimpleFileOptions::default()).unwrap();
+                zip.add_directory(*name, SimpleFileOptions::default())
+                    .unwrap();
             } else {
                 zip.start_file(*name, SimpleFileOptions::default()).unwrap();
                 zip.write_all(data).unwrap();
@@ -373,7 +380,10 @@ mod tests {
 
     #[test]
     fn sanitizer_accepts_normal_names_and_normalises() {
-        assert_eq!(sanitize_entry_name("a.txt").unwrap(), PathBuf::from("a.txt"));
+        assert_eq!(
+            sanitize_entry_name("a.txt").unwrap(),
+            PathBuf::from("a.txt")
+        );
         assert_eq!(
             sanitize_entry_name("./sub//deeper/c.txt").unwrap(),
             Path::new("sub").join("deeper").join("c.txt")
@@ -387,7 +397,10 @@ mod tests {
             sanitize_entry_name("ünï cødé/文件.txt").unwrap(),
             Path::new("ünï cødé").join("文件.txt")
         );
-        assert_eq!(sanitize_entry_name("..hidden").unwrap(), PathBuf::from("..hidden"));
+        assert_eq!(
+            sanitize_entry_name("..hidden").unwrap(),
+            PathBuf::from("..hidden")
+        );
     }
 
     #[test]
@@ -449,7 +462,10 @@ mod tests {
         let built = build_zip(&root, tmp.path()).unwrap();
         assert_eq!(built.file_count, 5);
         assert_eq!(built.total_bytes, 6 + 30_000 + 5 + 7 + 2);
-        assert_eq!(built.zip_size, fs::metadata(built.temp.path()).unwrap().len());
+        assert_eq!(
+            built.zip_size,
+            fs::metadata(built.temp.path()).unwrap().len()
+        );
 
         let out = tempfile::tempdir().unwrap();
         let limits = ExtractLimits {
@@ -460,7 +476,10 @@ mod tests {
         let dest = out.path().join("tree");
         extracted.persist(&dest, false).unwrap();
         assert_eq!(fs::read(dest.join("sub/deeper/c.txt")).unwrap(), b"deep\n");
-        assert_eq!(fs::read(dest.join("with space/d.txt")).unwrap(), b"spaced\n");
+        assert_eq!(
+            fs::read(dest.join("with space/d.txt")).unwrap(),
+            b"spaced\n"
+        );
         assert_eq!(fs::read(dest.join("ünïcode.txt")).unwrap(), b"u\n");
         assert!(dest.join("empty").is_dir());
     }
@@ -476,7 +495,10 @@ mod tests {
         std::os::unix::fs::symlink(&root, root.join("real/loop")).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let built = build_zip(&root, tmp.path()).unwrap();
-        assert_eq!(built.file_count, 2, "link.txt is sent as a file; the loop is cut");
+        assert_eq!(
+            built.file_count, 2,
+            "link.txt is sent as a file; the loop is cut"
+        );
     }
 
     #[test]
@@ -531,7 +553,10 @@ mod tests {
             max_bytes: 1 << 20,
         };
         let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
-        assert!(matches!(err, ZipDirError::OverLimit { what: "bytes", .. }), "{err}");
+        assert!(
+            matches!(err, ZipDirError::OverLimit { what: "bytes", .. }),
+            "{err}"
+        );
 
         write_zip(&zip_path, &[("a", b"1"), ("b", b"2"), ("c", b"3")]);
         let limits = ExtractLimits {
@@ -539,7 +564,10 @@ mod tests {
             max_bytes: 100,
         };
         let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
-        assert!(matches!(err, ZipDirError::OverLimit { what: "files", .. }), "{err}");
+        assert!(
+            matches!(err, ZipDirError::OverLimit { what: "files", .. }),
+            "{err}"
+        );
     }
 
     #[test]
@@ -570,12 +598,14 @@ mod tests {
         let zip_path = tmp.path().join("perm.zip");
         let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
         let suid = SimpleFileOptions::default().external_attributes(0o104777 << 16);
-        zip.start_file("suid", suid)
-            .unwrap();
+        zip.start_file("suid", suid).unwrap();
         zip.write_all(b"x").unwrap();
         zip.finish().unwrap();
         let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
-        let mode = fs::metadata(out.path().join("suid")).unwrap().permissions().mode();
+        let mode = fs::metadata(out.path().join("suid"))
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o7777, 0o755);
     }
 }

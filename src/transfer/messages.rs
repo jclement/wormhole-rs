@@ -289,7 +289,10 @@ mod tests {
             String::from_utf8(ack.to_bytes()).unwrap(),
             format!(r#"{{"ack":"ok","sha256":"{}"}}"#, "ab".repeat(32))
         );
-        let spaced = format!(r#"{{"ack": "ok", "sha256": "{}", "x": 1}}"#, "cd".repeat(32));
+        let spaced = format!(
+            r#"{{"ack": "ok", "sha256": "{}", "x": 1}}"#,
+            "cd".repeat(32)
+        );
         let parsed = TransitAck::from_bytes(spaced.as_bytes()).unwrap();
         assert_eq!(parsed.ack, "ok");
         assert_eq!(parsed.sha256.as_deref(), Some("cd".repeat(32).as_str()));

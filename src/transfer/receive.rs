@@ -85,7 +85,9 @@ pub async fn receive<P: Prompter>(
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });
-    let mut rendezvous = cancel.guard(Wormhole::connect(config.wormhole_config())).await?;
+    let mut rendezvous = cancel
+        .guard(Wormhole::connect(config.wormhole_config()))
+        .await?;
     report_welcome(rendezvous.welcome(), events);
     let pending = match &options.code {
         CodeSource::Given(code) => cancel.guard(rendezvous.use_code(code)).await?,
@@ -100,7 +102,8 @@ pub async fn receive<P: Prompter>(
         }
     };
     let mut wormhole = establish(pending, events, cancel).await?;
-    let result = receive_established(&mut wormhole, config, options, events, prompter, cancel).await;
+    let result =
+        receive_established(&mut wormhole, config, options, events, prompter, cancel).await;
     close_with(wormhole, result).await
 }
 
@@ -291,7 +294,10 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
             numfiles,
         } => {
             if !mode.starts_with("zipfile") {
-                return Err(("unknown mode", format!("unknown directory-transfer mode '{mode}'")));
+                return Err((
+                    "unknown mode",
+                    format!("unknown directory-transfer mode '{mode}'"),
+                ));
             }
             let kind = OfferKind::Directory {
                 name: String::new(),
@@ -303,9 +309,20 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
                 max_files: *numfiles,
                 max_bytes: *numbytes,
             };
-            (dirname, kind, *zipsize, numbytes.saturating_add(*zipsize), Some(limits))
+            (
+                dirname,
+                kind,
+                *zipsize,
+                numbytes.saturating_add(*zipsize),
+                Some(limits),
+            )
         }
-        _ => return Err(("unknown offer type", "I don't know what they're offering".into())),
+        _ => {
+            return Err((
+                "unknown offer type",
+                "I don't know what they're offering".into(),
+            ));
+        }
     };
     let safe_name = last_component(name).ok_or((
         REJECTED,
@@ -426,15 +443,19 @@ async fn receive_bulk(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "wormhole".into());
-    let (temp, file) = TempPath::create_file(&parent, &stem)
-        .map_err(TransferError::io(format!("creating a file in {}", parent.display())))?;
+    let (temp, file) = TempPath::create_file(&parent, &stem).map_err(TransferError::io(
+        format!("creating a file in {}", parent.display()),
+    ))?;
     let sha256 = cancel
         .guard(receive_bytes(&mut pipe, file, plan.wire_bytes, events))
         .await?;
     let received = match plan.directory {
         None => {
             temp.persist(&plan.destination, plan.overwrite)
-                .map_err(TransferError::io(format!("saving {}", plan.destination.display())))?;
+                .map_err(TransferError::io(format!(
+                    "saving {}",
+                    plan.destination.display()
+                )))?;
             Received::File(plan.destination.clone())
         }
         Some(limits) => {
@@ -448,7 +469,10 @@ async fn receive_bulk(
             drop(temp);
             unpacked
                 .persist(&plan.destination, false)
-                .map_err(TransferError::io(format!("saving {}", plan.destination.display())))?;
+                .map_err(TransferError::io(format!(
+                    "saving {}",
+                    plan.destination.display()
+                )))?;
             Received::Directory(plan.destination.clone())
         }
     };
@@ -528,8 +552,14 @@ mod tests {
     #[test]
     fn last_component_strips_directories_and_refuses_specials() {
         assert_eq!(last_component("a.txt").as_deref(), Some("a.txt"));
-        assert_eq!(last_component("/home/x/.ssh/authorized_keys").as_deref(), Some("authorized_keys"));
-        assert_eq!(last_component("..\\..\\win.ini").as_deref(), Some("win.ini"));
+        assert_eq!(
+            last_component("/home/x/.ssh/authorized_keys").as_deref(),
+            Some("authorized_keys")
+        );
+        assert_eq!(
+            last_component("..\\..\\win.ini").as_deref(),
+            Some("win.ini")
+        );
         for bad in ["", ".", "..", "dir/", "a/..", "x\0y"] {
             assert_eq!(last_component(bad), None, "{bad:?}");
         }
@@ -587,9 +617,15 @@ mod tests {
             numbytes: 1,
             numfiles: 1,
         };
-        assert_eq!(plan_bulk(&unknown_mode, &opts).unwrap_err().0, "unknown mode");
+        assert_eq!(
+            plan_bulk(&unknown_mode, &opts).unwrap_err().0,
+            "unknown mode"
+        );
         let unknown = Offer::Unknown(serde_json::json!({"x": 1}));
-        assert_eq!(plan_bulk(&unknown, &opts).unwrap_err().0, "unknown offer type");
+        assert_eq!(
+            plan_bulk(&unknown, &opts).unwrap_err().0,
+            "unknown offer type"
+        );
         let max = Offer::Directory {
             mode: "zipfile/deflated".into(),
             dirname: "d".into(),

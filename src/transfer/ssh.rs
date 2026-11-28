@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::messages::{Answer, Offer, PeerMessage, answer_message, error_message, offer_message};
-use super::{CancelToken, EventSink, TransferConfig, TransferError, close_with, establish, report_welcome};
+use super::{
+    CancelToken, EventSink, TransferConfig, TransferError, close_with, establish, report_welcome,
+};
 use crate::core::{Wormhole, WormholeConfig};
 use crate::ui::{Direction, Event, OfferKind};
 
@@ -52,7 +54,10 @@ impl PublicKey {
         }
         let parts: Vec<&str> = line.splitn(3, char::is_whitespace).collect();
         let kind = parts[0];
-        if !KEY_TYPE_PREFIXES.iter().any(|prefix| kind.starts_with(prefix)) {
+        if !KEY_TYPE_PREFIXES
+            .iter()
+            .any(|prefix| kind.starts_with(prefix))
+        {
             return Err(format!("'{kind}' is not an SSH public key type"));
         }
         let blob = parts.get(1).copied().unwrap_or("");
@@ -87,7 +92,10 @@ pub fn find_public_key(
     let dir = match hint {
         Some(path) if path.is_file() => return read_key(path),
         Some(path) if !path.exists() => {
-            return Err(TransferError::Usage(format!("Can't find '{}'", path.display())));
+            return Err(TransferError::Usage(format!(
+                "Can't find '{}'",
+                path.display()
+            )));
         }
         Some(path) => path.to_owned(),
         None => home.join(".ssh"),
@@ -115,7 +123,8 @@ pub fn find_public_key(
 }
 
 fn read_key(path: &Path) -> Result<PublicKey, TransferError> {
-    let text = fs::read_to_string(path).map_err(TransferError::io(format!("reading {}", path.display())))?;
+    let text = fs::read_to_string(path)
+        .map_err(TransferError::io(format!("reading {}", path.display())))?;
     PublicKey::parse(&text)
         .map_err(|why| TransferError::Usage(format!("{}: {why}", path.display())))
 }
@@ -146,7 +155,9 @@ pub async fn accept(
         }
         match message.answer {
             Some(_) => Ok(()),
-            None => Err(TransferError::Protocol("unknown answer from the inviter".into())),
+            None => Err(TransferError::Protocol(
+                "unknown answer from the inviter".into(),
+            )),
         }
     }
     .await;
@@ -181,16 +192,26 @@ pub fn plan_invite(ssh_dir: &Path) -> Result<InvitePlan, TransferError> {
             authorized_keys.display()
         ));
         if !ssh_dir.exists() {
-            notes.push(format!("      '{}' doesn't exist either", ssh_dir.display()));
+            notes.push(format!(
+                "      '{}' doesn't exist either",
+                ssh_dir.display()
+            ));
         }
-    } else if fs::OpenOptions::new().append(true).open(&authorized_keys).is_err() {
+    } else if fs::OpenOptions::new()
+        .append(true)
+        .open(&authorized_keys)
+        .is_err()
+    {
         return Err(TransferError::Usage(format!(
             "No write permission on '{}'",
             authorized_keys.display()
         )));
     }
     if ssh_dir.exists() && fs::read_dir(ssh_dir).is_err() {
-        return Err(TransferError::Usage(format!("Can't read '{}'", ssh_dir.display())));
+        return Err(TransferError::Usage(format!(
+            "Can't read '{}'",
+            ssh_dir.display()
+        )));
     }
     Ok(InvitePlan {
         ssh_dir: ssh_dir.to_owned(),
@@ -204,11 +225,16 @@ pub fn plan_invite(ssh_dir: &Path) -> Result<InvitePlan, TransferError> {
 /// the current user is supported.
 pub fn ssh_dir_for(user: Option<&str>) -> Result<PathBuf, TransferError> {
     let home = match user {
-        None => home_dir().ok_or_else(|| TransferError::Usage("cannot find your home directory".into()))?,
+        None => home_dir()
+            .ok_or_else(|| TransferError::Usage("cannot find your home directory".into()))?,
         Some(name) if std::env::var("USER").ok().as_deref() == Some(name) => home_dir()
             .ok_or_else(|| TransferError::Usage("cannot find your home directory".into()))?,
-        Some(name) => home_from_passwd(name, &fs::read_to_string("/etc/passwd").unwrap_or_default())
-            .ok_or_else(|| TransferError::Usage(format!("cannot find the home directory of user '{name}'")))?,
+        Some(name) => {
+            home_from_passwd(name, &fs::read_to_string("/etc/passwd").unwrap_or_default())
+                .ok_or_else(|| {
+                    TransferError::Usage(format!("cannot find the home directory of user '{name}'"))
+                })?
+        }
     };
     Ok(home.join(".ssh"))
 }
@@ -225,7 +251,8 @@ pub fn home_dir() -> Option<PathBuf> {
 fn home_from_passwd(user: &str, passwd: &str) -> Option<PathBuf> {
     passwd.lines().find_map(|line| {
         let fields: Vec<&str> = line.split(':').collect();
-        (fields.len() >= 7 && fields[0] == user && !fields[5].is_empty()).then(|| PathBuf::from(fields[5]))
+        (fields.len() >= 7 && fields[0] == user && !fields[5].is_empty())
+            .then(|| PathBuf::from(fields[5]))
     })
 }
 
@@ -254,7 +281,9 @@ pub async fn invite(
             Ok(key) => key,
             Err(err) => {
                 // Tell the accepter, or it would wait for an answer forever.
-                let _ = cancel.guard(wormhole.send_json(&error_message(&err.to_string()))).await;
+                let _ = cancel
+                    .guard(wormhole.send_json(&error_message(&err.to_string())))
+                    .await;
                 return Err(err);
             }
         };
@@ -285,11 +314,14 @@ fn received_key(message: &Value) -> Result<PublicKey, TransferError> {
         return Err(TransferError::PeerError(error));
     }
     match parsed.offer {
-        Some(Offer::Message(text)) => PublicKey::parse(&text).map_err(|why| {
-            TransferError::Protocol(format!("refusing the received key: {why}"))
-        }),
-        Some(_) => Err(TransferError::Protocol("expected a public key, got a file offer".into())),
-        None => Err(TransferError::Protocol(format!("Do not understand response: {message}"))),
+        Some(Offer::Message(text)) => PublicKey::parse(&text)
+            .map_err(|why| TransferError::Protocol(format!("refusing the received key: {why}"))),
+        Some(_) => Err(TransferError::Protocol(
+            "expected a public key, got a file offer".into(),
+        )),
+        None => Err(TransferError::Protocol(format!(
+            "Do not understand response: {message}"
+        ))),
     }
 }
 
@@ -301,7 +333,10 @@ fn append_authorized_key(plan: &InvitePlan, key: &PublicKey) -> Result<(), Trans
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder
             .create(&plan.ssh_dir)
-            .map_err(TransferError::io(format!("creating {}", plan.ssh_dir.display())))?;
+            .map_err(TransferError::io(format!(
+                "creating {}",
+                plan.ssh_dir.display()
+            )))?;
     }
     let mut options = fs::OpenOptions::new();
     options.append(true).create(true);
@@ -309,9 +344,15 @@ fn append_authorized_key(plan: &InvitePlan, key: &PublicKey) -> Result<(), Trans
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options
         .open(&plan.authorized_keys)
-        .map_err(TransferError::io(format!("opening {}", plan.authorized_keys.display())))?;
+        .map_err(TransferError::io(format!(
+            "opening {}",
+            plan.authorized_keys.display()
+        )))?;
     file.write_all(format!("{}\n", key.line).as_bytes())
-        .map_err(TransferError::io(format!("writing {}", plan.authorized_keys.display())))
+        .map_err(TransferError::io(format!(
+            "writing {}",
+            plan.authorized_keys.display()
+        )))
 }
 
 #[cfg(test)]
@@ -326,9 +367,11 @@ mod tests {
         assert_eq!(key.kind, "ssh-ed25519");
         assert_eq!(key.key_id, "alice@laptop");
         assert_eq!(key.line, ED);
-        let no_comment = PublicKey::parse("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAA").unwrap();
+        let no_comment =
+            PublicKey::parse("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAA").unwrap();
         assert_eq!(no_comment.key_id, "unknown");
-        let spaced = PublicKey::parse("ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB my key with spaces").unwrap();
+        let spaced =
+            PublicKey::parse("ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB my key with spaces").unwrap();
         assert_eq!(spaced.key_id, "my key with spaces");
     }
 
@@ -352,12 +395,19 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let ssh = home.path().join(".ssh");
         fs::create_dir(&ssh).unwrap();
-        assert!(find_public_key(None, home.path(), |_| None).is_err(), "no keys");
+        assert!(
+            find_public_key(None, home.path(), |_| None).is_err(),
+            "no keys"
+        );
         fs::write(ssh.join("id_ed25519.pub"), format!("{ED}\n")).unwrap();
         fs::write(ssh.join("id_ed25519"), "PRIVATE").unwrap();
         let key = find_public_key(None, home.path(), |_| panic!("only one key")).unwrap();
         assert_eq!(key.key_id, "alice@laptop");
-        fs::write(ssh.join("a_rsa.pub"), "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB bob\n").unwrap();
+        fs::write(
+            ssh.join("a_rsa.pub"),
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB bob\n",
+        )
+        .unwrap();
         let key = find_public_key(None, home.path(), |names| {
             assert_eq!(names, ["a_rsa.pub", "id_ed25519.pub"]);
             Some(0)
@@ -394,8 +444,14 @@ mod tests {
     #[test]
     fn passwd_lookup() {
         let passwd = "root:x:0:0:root:/root:/bin/bash\n#comment\nbob:x:1000:1000:Bob,,,:/home/bob:/bin/zsh\n";
-        assert_eq!(home_from_passwd("bob", passwd), Some(PathBuf::from("/home/bob")));
-        assert_eq!(home_from_passwd("root", passwd), Some(PathBuf::from("/root")));
+        assert_eq!(
+            home_from_passwd("bob", passwd),
+            Some(PathBuf::from("/home/bob"))
+        );
+        assert_eq!(
+            home_from_passwd("root", passwd),
+            Some(PathBuf::from("/root"))
+        );
         assert_eq!(home_from_passwd("nobody", passwd), None);
     }
 

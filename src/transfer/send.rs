@@ -23,8 +23,8 @@ use super::messages::{
 };
 use super::zipdir::{BuiltZip, build_zip};
 use super::{
-    CancelToken, EventSink, ProgressThrottle, Prompter, RECORD_SIZE, TransferConfig,
-    TransferError, ask, close_with, establish, hex_lower, report_welcome, transit_event,
+    CancelToken, EventSink, ProgressThrottle, Prompter, RECORD_SIZE, TransferConfig, TransferError,
+    ask, close_with, establish, hex_lower, report_welcome, transit_event,
 };
 use crate::core::Wormhole;
 use crate::transit::{RecordPipe, Transit, TransitKey, TransitMessage, TransitRole};
@@ -67,23 +67,45 @@ pub async fn send<P: Prompter>(
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });
-    let rendezvous = cancel.guard(Wormhole::connect(config.wormhole_config())).await?;
+    let rendezvous = cancel
+        .guard(Wormhole::connect(config.wormhole_config()))
+        .await?;
     report_welcome(rendezvous.welcome(), events);
     let pending = match &options.code {
         Some(code) => cancel.guard(rendezvous.use_code(code)).await?,
-        None => cancel.guard(rendezvous.allocate_code(options.code_length)).await?,
+        None => {
+            cancel
+                .guard(rendezvous.allocate_code(options.code_length))
+                .await?
+        }
     };
     events.emit(Event::Code(pending.code().to_owned()));
     let mut wormhole = establish(pending, events, cancel).await?;
-    let result = send_established(&mut wormhole, config, payload, options, events, prompter, cancel).await;
+    let result = send_established(
+        &mut wormhole,
+        config,
+        payload,
+        options,
+        events,
+        prompter,
+        cancel,
+    )
+    .await;
     close_with(wormhole, result).await
 }
 
 /// What we will put on the wire, prepared before connecting.
 enum Payload {
     Text(String),
-    File { path: PathBuf, offer: Offer, size: u64 },
-    Directory { zip: BuiltZip, offer: Offer },
+    File {
+        path: PathBuf,
+        offer: Offer,
+        size: u64,
+    },
+    Directory {
+        zip: BuiltZip,
+        offer: Offer,
+    },
 }
 
 impl Payload {
@@ -96,7 +118,11 @@ impl Payload {
 }
 
 /// Builds the offer (zipping a directory if need be) and reports it.
-async fn prepare(what: SendWhat, cwd: &Path, events: &dyn EventSink) -> Result<Payload, TransferError> {
+async fn prepare(
+    what: SendWhat,
+    cwd: &Path,
+    events: &dyn EventSink,
+) -> Result<Payload, TransferError> {
     let (payload, kind) = match what {
         SendWhat::Text(text) => {
             // Python reports len(text), a count of characters.
@@ -117,7 +143,10 @@ async fn prepare(what: SendWhat, cwd: &Path, events: &dyn EventSink) -> Result<P
 async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), TransferError> {
     let joined = cwd.join(path);
     let name = offered_name(&joined).ok_or_else(|| {
-        TransferError::Usage(format!("Cannot send: '{}' has no usable name", path.display()))
+        TransferError::Usage(format!(
+            "Cannot send: '{}' has no usable name",
+            path.display()
+        ))
     })?;
     // Like Python: the *name* is what the user typed (a symlink's own name), the
     // *content* is what it resolves to.
@@ -134,7 +163,14 @@ async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), T
             filesize: size,
         };
         let kind = OfferKind::File { name, size };
-        return Ok((Payload::File { path: joined, offer, size }, kind));
+        return Ok((
+            Payload::File {
+                path: joined,
+                offer,
+                size,
+            },
+            kind,
+        ));
     }
     if meta.is_dir() {
         let temp_dir = std::env::temp_dir();
@@ -176,7 +212,9 @@ pub fn offered_name(path: &Path) -> Option<String> {
             Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    normal.last().map(|name| name.to_string_lossy().into_owned())
+    normal
+        .last()
+        .map(|name| name.to_string_lossy().into_owned())
 }
 
 /// Everything after the key is confirmed; any error here closes the mailbox "errory".
@@ -193,7 +231,9 @@ async fn send_established<P: Prompter>(
         let verifier = hex_lower(&wormhole.verifier());
         if !ask(cancel, prompter.confirm_verifier(&verifier)).await? {
             let reason = "sender rejected verification check, abandoned transfer";
-            cancel.guard(wormhole.send_json(&error_message(reason))).await?;
+            cancel
+                .guard(wormhole.send_json(&error_message(reason)))
+                .await?;
             return Err(TransferError::Rejected(reason.into()));
         }
     }
@@ -209,7 +249,9 @@ async fn send_established<P: Prompter>(
             Some(transit)
         }
     };
-    cancel.guard(wormhole.send_json(&offer_message(&payload.offer()))).await?;
+    cancel
+        .guard(wormhole.send_json(&offer_message(&payload.offer())))
+        .await?;
     let (answer, peer_hints) = await_answer(wormhole, cancel).await?;
     match (payload, transit) {
         (Payload::Text(_), _) => {
@@ -303,7 +345,9 @@ async fn stream_payload(
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(TransferError::io(format!("opening {}", path.display())))?;
-    let sha256 = cancel.guard(send_bytes(&mut pipe, file, size, events)).await?;
+    let sha256 = cancel
+        .guard(send_bytes(&mut pipe, file, size, events))
+        .await?;
     let ack_bytes = cancel.guard(pipe.receive_record()).await?;
     let _ = pipe.close().await;
     let ack = TransitAck::from_bytes(&ack_bytes).map_err(|_| {
@@ -342,10 +386,13 @@ async fn send_bytes(
     while sent < size {
         let want = usize::try_from((size - sent).min(RECORD_SIZE as u64)).unwrap_or(RECORD_SIZE);
         let chunk = &mut buf[..want];
-        reader.read_exact(chunk).await.map_err(|err| TransferError::Io {
-            context: "reading the file being sent (did it shrink?)".into(),
-            source: err,
-        })?;
+        reader
+            .read_exact(chunk)
+            .await
+            .map_err(|err| TransferError::Io {
+                context: "reading the file being sent (did it shrink?)".into(),
+                source: err,
+            })?;
         hasher.update(&*chunk);
         pipe.send_record(chunk).await?;
         sent += want as u64;
@@ -360,10 +407,22 @@ mod tests {
 
     #[test]
     fn offered_name_matches_python_basename_of_normpath() {
-        assert_eq!(offered_name(Path::new("/home/me/file.txt")).as_deref(), Some("file.txt"));
-        assert_eq!(offered_name(Path::new("/home/me/dir/")).as_deref(), Some("dir"));
-        assert_eq!(offered_name(Path::new("/home/me/dir/.")).as_deref(), Some("dir"));
-        assert_eq!(offered_name(Path::new("/home/me/dir/sub/..")).as_deref(), Some("dir"));
+        assert_eq!(
+            offered_name(Path::new("/home/me/file.txt")).as_deref(),
+            Some("file.txt")
+        );
+        assert_eq!(
+            offered_name(Path::new("/home/me/dir/")).as_deref(),
+            Some("dir")
+        );
+        assert_eq!(
+            offered_name(Path::new("/home/me/dir/.")).as_deref(),
+            Some("dir")
+        );
+        assert_eq!(
+            offered_name(Path::new("/home/me/dir/sub/..")).as_deref(),
+            Some("dir")
+        );
         assert_eq!(offered_name(Path::new("/")), None);
     }
 }

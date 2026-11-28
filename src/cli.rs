@@ -161,7 +161,10 @@ enum SshCommand {
 /// Parses the command line, runs it, and returns the process exit code.
 pub fn main() -> i32 {
     let cli = Cli::parse();
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(err) => {
             eprintln!("ERROR: cannot start the async runtime: {err}");
@@ -191,7 +194,11 @@ async fn run(cli: Cli) -> i32 {
         Ok(()) => 0,
         Err(err) => {
             renderer.emit(Event::Failed(describe_error(&err)));
-            if matches!(err, TransferError::Cancelled) { 130 } else { 1 }
+            if matches!(err, TransferError::Cancelled) {
+                130
+            } else {
+                1
+            }
         }
     }
 }
@@ -201,7 +208,9 @@ async fn run(cli: Cli) -> i32 {
 fn make_renderer(cli: &Cli) -> PlainRenderer {
     let (role, common, qr) = match &cli.command {
         Command::Send(args) => (PlainRole::Send, Some(&args.common), qr_wanted(args)),
-        Command::Receive(args) if args.allocate => (PlainRole::ReceiveAllocate, Some(&args.common), false),
+        Command::Receive(args) if args.allocate => {
+            (PlainRole::ReceiveAllocate, Some(&args.common), false)
+        }
         Command::Receive(args) => (PlainRole::Receive, Some(&args.common), false),
         Command::Ssh(SshCommand::Invite { .. }) => (PlainRole::SshInvite, None, false),
         Command::Ssh(SshCommand::Accept { .. }) => (PlainRole::SshAccept, None, false),
@@ -224,11 +233,17 @@ fn qr_wanted(args: &SendArgs) -> bool {
     if args.qr {
         return true;
     }
-    let env = std::env::var("WORMHOLE_QR").unwrap_or_default().to_ascii_lowercase();
+    let env = std::env::var("WORMHOLE_QR")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     !matches!(env.as_str(), "0" | "false" | "no" | "off" | "f" | "n")
 }
 
-async fn dispatch(cli: Cli, renderer: &PlainRenderer, cancel: &CancelToken) -> Result<(), TransferError> {
+async fn dispatch(
+    cli: Cli,
+    renderer: &PlainRenderer,
+    cancel: &CancelToken,
+) -> Result<(), TransferError> {
     let listen = match &cli.command {
         Command::Send(SendArgs { common, .. }) | Command::Receive(ReceiveArgs { common, .. }) => {
             !common.no_listen
@@ -243,11 +258,14 @@ async fn dispatch(cli: Cli, renderer: &PlainRenderer, cancel: &CancelToken) -> R
     if let Some(appid) = &cli.appid {
         config.appid = appid.clone();
     }
-    let cwd = std::env::current_dir().map_err(TransferError::io("finding the current directory"))?;
+    let cwd =
+        std::env::current_dir().map_err(TransferError::io("finding the current directory"))?;
     let prompter = TerminalPrompter;
     match cli.command {
         Command::Send(args) => run_send(&config, args, cwd, renderer, &prompter, cancel).await,
-        Command::Receive(args) => run_receive(&config, args, cwd, renderer, &prompter, cancel).await,
+        Command::Receive(args) => {
+            run_receive(&config, args, cwd, renderer, &prompter, cancel).await
+        }
         Command::Ssh(command) => run_ssh(&config, command, cancel, renderer).await,
     }
 }
@@ -261,7 +279,11 @@ async fn run_send(
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
     let code = match (args.common.zeromode, args.code) {
-        (true, Some(_)) => return Err(TransferError::Usage("-0 cannot be combined with --code".into())),
+        (true, Some(_)) => {
+            return Err(TransferError::Usage(
+                "-0 cannot be combined with --code".into(),
+            ));
+        }
         (true, None) => Some("0-".to_owned()),
         (false, code) => code,
     };
@@ -296,10 +318,14 @@ async fn run_receive(
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
     if !args.code.is_empty() && args.allocate {
-        return Err(TransferError::Usage("Cannot specify a code when using --allocate".into()));
+        return Err(TransferError::Usage(
+            "Cannot specify a code when using --allocate".into(),
+        ));
     }
     if args.common.code_length.is_some() && !args.allocate {
-        return Err(TransferError::Usage("Must use --allocate with --code-length".into()));
+        return Err(TransferError::Usage(
+            "Must use --allocate with --code-length".into(),
+        ));
     }
     if args.code.len() > 1 {
         return Err(TransferError::Usage(format!(
@@ -310,7 +336,11 @@ async fn run_receive(
     }
     let code_length = args.common.code_length.unwrap_or(2);
     let code = match (args.common.zeromode, args.code.into_iter().next()) {
-        (true, Some(_)) => return Err(TransferError::Usage("-0 cannot be combined with a code".into())),
+        (true, Some(_)) => {
+            return Err(TransferError::Usage(
+                "-0 cannot be combined with a code".into(),
+            ));
+        }
         (true, None) => CodeSource::Given("0-".into()),
         (false, Some(code)) => CodeSource::Given(code),
         (false, None) if args.allocate => CodeSource::Allocate { code_length },
@@ -323,7 +353,9 @@ async fn run_receive(
         only_text: args.only_text,
         cwd,
     };
-    receive(config, &options, renderer, prompter, cancel).await.map(drop)
+    receive(config, &options, renderer, prompter, cancel)
+        .await
+        .map(drop)
 }
 
 async fn run_ssh(
@@ -347,11 +379,23 @@ async fn run_ssh(
             );
             Ok(())
         }
-        SshCommand::Accept { code, key_file, yes } => {
+        SshCommand::Accept {
+            code,
+            key_file,
+            yes,
+        } => {
             let home = ssh::home_dir().unwrap_or_default();
             let key = ssh::find_public_key(key_file.as_deref(), &home, choose_key)?;
-            println!("Sending public key type='{}' keyid='{}'", key.kind, key.key_id);
-            if !yes && !confirm(&format!("Really send public key '{}' ? [y/N]: ", key.key_id))? {
+            println!(
+                "Sending public key type='{}' keyid='{}'",
+                key.kind, key.key_id
+            );
+            if !yes
+                && !confirm(&format!(
+                    "Really send public key '{}' ? [y/N]: ",
+                    key.key_id
+                ))?
+            {
                 println!("Aborted!");
                 return Err(TransferError::Rejected("not sending the key".into()));
             }
@@ -364,7 +408,11 @@ async fn run_ssh(
 
 /// Upstream's key menu: "Multiple public-keys found: ... Send which one?".
 fn choose_key(names: &[String]) -> Option<usize> {
-    let menu: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("  {i}: {n}")).collect();
+    let menu: Vec<String> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("  {i}: {n}"))
+        .collect();
     loop {
         let answer = read_prompted_line(&format!(
             "Multiple public-keys found:\n{}\nSend which one?: ",
@@ -404,10 +452,12 @@ fn read_prompted_line(prompt: &str) -> Result<String, TransferError> {
 /// upstream's wording for the well-known ones.
 fn describe_error(err: &TransferError) -> String {
     match err {
-        TransferError::Wormhole(WormholeError::WrongCode) => "ERROR:  Key confirmation failed. Either you or your correspondent\n\
+        TransferError::Wormhole(WormholeError::WrongCode) => {
+            "ERROR:  Key confirmation failed. Either you or your correspondent\n\
              typed the code wrong, or a would-be man-in-the-middle attacker guessed\n\
              incorrectly. Try sending the file again."
-            .into(),
+                .into()
+        }
         TransferError::Wormhole(WormholeError::Server(reason)) if reason.contains("crowded") => {
             "ERROR: Too many peers have attempted to connect to this mailbox. Try again with \
              your intended peer, making sure you get a brand-new code and that it is \
@@ -429,12 +479,14 @@ struct TerminalPrompter;
 impl Prompter for TerminalPrompter {
     async fn confirm_verifier(&self, verifier: &str) -> bool {
         let prompt = format!("Verifier {verifier}. ok? (yes/no): ");
-        blocking(move || loop {
-            match read_prompted_line(&prompt).map(|a| a.to_ascii_lowercase()) {
-                Ok(answer) if answer == "yes" => return true,
-                Ok(answer) if answer == "no" => return false,
-                Ok(_) => continue,
-                Err(_) => return false,
+        blocking(move || {
+            loop {
+                match read_prompted_line(&prompt).map(|a| a.to_ascii_lowercase()) {
+                    Ok(answer) if answer == "yes" => return true,
+                    Ok(answer) if answer == "no" => return false,
+                    Ok(_) => continue,
+                    Err(_) => return false,
+                }
             }
         })
         .await
@@ -455,7 +507,11 @@ impl Prompter for TerminalPrompter {
                 return read_prompted_line(prompt).ok();
             }
             let complete = |line: &str| {
-                let nameplates = if line.contains('-') { Vec::new() } else { lister.list_blocking() };
+                let nameplates = if line.contains('-') {
+                    Vec::new()
+                } else {
+                    lister.list_blocking()
+                };
                 wormhole::core::wordlist::complete_code(line, &nameplates, code_length)
             };
             let (code, used_tab) = lineedit::read_line(prompt, complete).ok()??;
@@ -490,28 +546,52 @@ mod tests {
     #[test]
     fn python_flags_parse() {
         let cli = parse(&[
-            "--relay-url", "ws://x:4000/v1", "--transit-helper", "tcp:r:4001", "send",
-            "--hide-progress", "--code", "7-a-b", "-v", "--no-listen", "--no-qr", "file.bin",
+            "--relay-url",
+            "ws://x:4000/v1",
+            "--transit-helper",
+            "tcp:r:4001",
+            "send",
+            "--hide-progress",
+            "--code",
+            "7-a-b",
+            "-v",
+            "--no-listen",
+            "--no-qr",
+            "file.bin",
         ]);
         assert_eq!(cli.relay_url, "ws://x:4000/v1");
-        let Command::Send(args) = cli.command else { panic!() };
-        assert!(args.common.verify && args.common.hide_progress && args.common.no_listen && args.no_qr);
+        let Command::Send(args) = cli.command else {
+            panic!()
+        };
+        assert!(
+            args.common.verify && args.common.hide_progress && args.common.no_listen && args.no_qr
+        );
         assert_eq!(args.code.as_deref(), Some("7-a-b"));
         assert_eq!(args.what, Some(PathBuf::from("file.bin")));
 
         let cli = parse(&["rx", "--accept-file", "-o", "out", "--only-text", "-0"]);
-        let Command::Receive(args) = cli.command else { panic!() };
+        let Command::Receive(args) = cli.command else {
+            panic!()
+        };
         assert!(args.accept_file && args.only_text && args.common.zeromode);
         assert_eq!(args.output_file, Some(PathBuf::from("out")));
 
         let cli = parse(&["send", "--text", "-"]);
-        let Command::Send(args) = cli.command else { panic!() };
+        let Command::Send(args) = cli.command else {
+            panic!()
+        };
         assert_eq!(args.text.as_deref(), Some("-"));
 
         let cli = parse(&["ssh", "accept", "4-x-y", "-y", "-F", "k.pub"]);
-        assert!(matches!(cli.command, Command::Ssh(SshCommand::Accept { yes: true, .. })));
+        assert!(matches!(
+            cli.command,
+            Command::Ssh(SshCommand::Accept { yes: true, .. })
+        ));
         let cli = parse(&["ssh", "invite", "-u", "bob", "-c", "3"]);
-        assert!(matches!(cli.command, Command::Ssh(SshCommand::Invite { code_length: 3, .. })));
+        assert!(matches!(
+            cli.command,
+            Command::Ssh(SshCommand::Invite { code_length: 3, .. })
+        ));
         let cli = parse(&["recieve", "1-a-b"]);
         assert!(matches!(cli.command, Command::Receive(_)));
     }
@@ -524,6 +604,9 @@ mod tests {
             describe_error(&TransferError::PeerError("transfer rejected".into())),
             "TransferError: remote error, transfer abandoned: transfer rejected"
         );
-        assert_eq!(describe_error(&TransferError::HashMismatch), "TransferError: Transfer failed (bad remote hash)");
+        assert_eq!(
+            describe_error(&TransferError::HashMismatch),
+            "TransferError: Transfer failed (bad remote hash)"
+        );
     }
 }
