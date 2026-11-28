@@ -34,6 +34,8 @@ pub mod record;
 
 mod connection;
 mod connector;
+#[cfg(test)]
+mod hostile;
 mod manager;
 mod reliable;
 mod subchannel;
@@ -141,11 +143,25 @@ pub enum DilationError {
     /// The dilated wormhole was closed or has failed.
     #[error("dilation has stopped: {0}")]
     Stopped(String),
+    /// The peer sent a record larger than we accept (32 MiB). A Python application that
+    /// writes more than about that in one call does this; the record would only be
+    /// replayed on every reconnection, so dilation stops instead (finding r2#5).
+    #[error(
+        "the peer sent a {len}-byte record, too large for us (limit {limit} bytes; the \
+         sending application must write in smaller pieces)"
+    )]
+    RecordTooLarge { len: usize, limit: usize },
 }
 
 impl DilationError {
     pub(crate) fn io(context: &str, err: std::io::Error) -> Self {
         DilationError::Io(format!("{context}: {err}"))
+    }
+
+    /// Whether losing a connection to this error must end dilation rather than start a
+    /// reconnection, because the peer would only repeat it on the next connection.
+    pub(crate) fn ends_dilation(&self) -> bool {
+        matches!(self, DilationError::RecordTooLarge { .. })
     }
 }
 

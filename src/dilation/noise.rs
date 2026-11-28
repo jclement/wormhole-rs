@@ -29,7 +29,9 @@ pub const PROLOGUE_FOLLOWER: &[u8] = b"Magic-Wormhole Dilation Handshake v1 Foll
 /// The largest frame we accept. The protocol allows 4 GiB; a peer could make us allocate
 /// that much, so we refuse anything larger than this before reading it. Python never
 /// chunks a subchannel write, so a Python application writing a huge buffer in one call
-/// could exceed it; real applications (fowl, file transfer) write socket-sized chunks.
+/// exceeds it; that ends dilation with [`DilationError::RecordTooLarge`] (finding r2#5)
+/// rather than reconnecting, since the peer would replay the record forever. Real
+/// applications (fowl, file transfer) write socket-sized chunks.
 pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 
 /// The dilation key: `HKDF-SHA256(PAKE key, info = "dilation-v1")`, 32 bytes, as
@@ -178,9 +180,7 @@ pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
         .map_err(|e| DilationError::io("reading a frame length", e))?;
     let len = u32::from_be_bytes(len) as usize;
     if len > max {
-        return Err(DilationError::Protocol(format!(
-            "frame of {len} bytes exceeds the {max}-byte limit"
-        )));
+        return Err(DilationError::RecordTooLarge { len, limit: max });
     }
     let mut body = Vec::with_capacity(len.min(NOISE_MAX_CIPHERTEXT));
     let mut limited = reader.take(len as u64);
@@ -334,7 +334,7 @@ mod tests {
         let mut big = &b"\xff\xff\xff\xffabc"[..];
         assert!(matches!(
             read_frame(&mut big, 10).await,
-            Err(DilationError::Protocol(_))
+            Err(DilationError::RecordTooLarge { limit: 10, .. })
         ));
         let mut short = &b"\x00\x00\x00\x05abc"[..];
         assert!(read_frame(&mut short, 10).await.is_err());

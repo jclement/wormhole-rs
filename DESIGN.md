@@ -435,8 +435,11 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   handshake payloads. Frames are `u32 BE length || body`; after the handshake a body is one
   record encrypted as consecutive Noise messages of ≤ 65535 bytes (65519 plaintext) with no
   inner lengths. We refuse frames over 32 MiB before reading them (the protocol allows
-  4 GiB; Python never chunks a subchannel write, so a Python app writing >32 MiB in one call
-  would be refused — real apps write socket-sized chunks). Handshakes time out after 60 s.
+  4 GiB). Python never chunks a subchannel write, so a Python app writing more than ~32 MiB
+  in one call (encryption adds 16 bytes per 64 KiB, so exactly 32 MiB is already over) sends
+  a record we refuse; that **ends dilation** with `DilationError::RecordTooLarge` (status
+  `stopped` says why) instead of reconnecting, since the peer would replay the same record
+  on every new connection forever (finding r2#5). Real apps write socket-sized chunks. Handshakes time out after 60 s.
 - **Selection**: the follower sends an empty KCM record right after its Noise reply. The
   leader takes the **first** connection whose KCM decrypts (as Python does), sends its own
   KCM on it, and drops the connector (closing every other attempt and listener). The
@@ -541,6 +544,9 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
 ## Known limitations
 
 - No Tor hints yet (`tor-tcp-v1` hints are parsed and ignored).
-- Dilation is a library only: no CLI feature uses it yet. The deprecated control
+- Dilation is a library only: no CLI feature uses it yet.
+- Dilation cannot receive a single record over 32 MiB, which a Python application sends if
+  it writes more than ~32 MiB in one `transport.write()`: dilation stops with
+  `RecordTooLarge` (finding r2#5). Streaming such records is not implemented. The deprecated control
   channel, per-subchannel flow control and Tor hints are not implemented (upstream has
   the first two only as TODOs).

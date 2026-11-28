@@ -353,6 +353,7 @@ impl Manager {
         match event {
             PhaseEvent::Candidate(connection) => self.select(connection).await,
             PhaseEvent::Record(record) => self.on_record(record),
+            PhaseEvent::Lost(err) if err.ends_dilation() => Err(err),
             PhaseEvent::Lost(err) => {
                 self.status
                     .send_modify(|s| s.last_loss = Some(err.to_string()));

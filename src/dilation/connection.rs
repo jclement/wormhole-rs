@@ -81,6 +81,12 @@ impl RecordWriter {
             .map_err(|e| DilationError::io("writing a record", e))
     }
 
+    /// The raw byte stream, for tests that send what no honest peer would.
+    #[cfg(test)]
+    pub fn stream_for_tests(&mut self) -> &mut BoxWrite {
+        &mut self.stream
+    }
+
     /// Flushes buffered bytes (a no-op for TCP, but cheap).
     pub async fn flush(&mut self) -> Result<(), DilationError> {
         self.stream
