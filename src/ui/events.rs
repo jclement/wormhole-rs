@@ -22,10 +22,22 @@ pub enum TransitPath {
 /// What is being transferred, as offered by the sender.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfferKind {
-    Text { length: usize },
-    File { name: String, size: u64 },
-    Directory { name: String, zip_size: u64, total_bytes: u64, file_count: u64 },
-    SshKey { key_type: String },
+    Text {
+        length: usize,
+    },
+    File {
+        name: String,
+        size: u64,
+    },
+    Directory {
+        name: String,
+        zip_size: u64,
+        total_bytes: u64,
+        file_count: u64,
+    },
+    SshKey {
+        key_type: String,
+    },
 }
 
 /// One step of a transfer's life, in the order they normally occur.
@@ -40,7 +52,10 @@ pub enum Event {
     /// Peer joined and the shared key is confirmed. `verifier` is the hex string `--verify` shows.
     KeyEstablished { verifier: String },
     /// The offer being sent or received.
-    Offer { direction: Direction, kind: OfferKind },
+    Offer {
+        direction: Direction,
+        kind: OfferKind,
+    },
     /// The bulk-data connection is up.
     TransitConnected { path: TransitPath },
     /// Cumulative progress. Emitted at most ~20 times a second.
@@ -48,7 +63,10 @@ pub enum Event {
     /// Received text (receiver side of a text transfer).
     TextReceived(String),
     /// Finished successfully. `sha256` is set for file/directory transfers (peer-verified).
-    Done { saved_to: Option<PathBuf>, sha256: Option<String> },
+    Done {
+        saved_to: Option<PathBuf>,
+        sha256: Option<String>,
+    },
     /// Fatal error, already phrased for a human ("what to do next", not internals).
     Failed(String),
 }
