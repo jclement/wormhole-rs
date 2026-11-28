@@ -28,6 +28,10 @@ jobs:
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
       - run: mise run test:interop
+        env:
+          # rs joins the matrix once the CLI lands (DESIGN.md §Testing); until then this
+          # proves the harness itself with Python <-> wormhole-william.
+          INTEROP_IMPLS: py go
 
   release:
     needs: [check, interop]
