@@ -1,8 +1,11 @@
-✗ Key confirmation failed.
-  Either you or your
-  correspondent typed the code
-  wrong, or a would-be
-  man-in-the-middle attacker
-  guessed incorrectly. Try
-  sending the file again.
-  stopped at peer after 0:02
+╭─┐ ✗ failed ┌──────┐ 0:02 ┌─╮
+│ Key confirmation failed.   │
+│ Either you or your         │
+│ correspondent typed the    │
+│ code wrong, or a would-be  │
+│ man-in-the-middle attacker │
+│ guessed incorrectly. Try   │
+│ sending the file again.    │
+│                            │
+│ ✓ ✗ ○ ○ ○  peer            │
+╰─┐ nothing was transferre ┌─╯

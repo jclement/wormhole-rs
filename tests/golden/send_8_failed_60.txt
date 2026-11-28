@@ -1,0 +1,5 @@
+╭─┐ ✗ failed ┌────────────────────────────────────┐ 0:09 ┌─╮
+│ The receiver rejected the file.                          │
+│                                                          │
+│ ✓ mailbox ─ ✓ peer ─ ✗ transit ─ ○ transfer ─ ○ verify   │
+╰─┐ nothing was transferred ┌──────────────────────────────╯

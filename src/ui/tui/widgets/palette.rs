@@ -83,20 +83,60 @@ pub enum Tone {
     Slab,
 }
 
-/// The gradient's stops, coolest (empty, slow) to warmest (full, fast).
-const GRADIENT: [Color; 3] = [VIOLET, CYAN, GREEN];
+/// Which gradient graphs and gauges use: the path the bytes take, visible at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ramp {
+    /// Violet → cyan → green: a direct connection (and the default).
+    Direct,
+    /// Burnt orange → amber → gold: bytes going through the transit relay.
+    Relay,
+}
+
+impl Ramp {
+    /// The gradient's stops, coolest (empty, slow) to warmest (full, fast).
+    fn stops(self) -> [Color; 3] {
+        match self {
+            Ramp::Direct => [VIOLET, CYAN, GREEN],
+            Ramp::Relay => [RELAY_LOW, AMBER, RELAY_HIGH],
+        }
+    }
+
+    /// The 16-colour bands. The relay ramp is one band: yellow is the only amber there is,
+    /// and red would read as an error.
+    fn bands(self) -> [Color; 3] {
+        match self {
+            Ramp::Direct => [Color::Magenta, Color::Cyan, Color::Green],
+            Ramp::Relay => [Color::Yellow; 3],
+        }
+    }
+}
+
+/// The relay ramp's ends: darker and lighter than the theme's amber, both still mid-tones so
+/// the graph reads on a light background.
+const RELAY_LOW: Color = Color::Rgb(0xc8, 0x5a, 0x10);
+const RELAY_HIGH: Color = Color::Rgb(0xe8, 0xb8, 0x2a);
 
 /// Resolved colours for one run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Palette {
     /// The depth everything is mapped to.
     pub depth: ColorDepth,
+    /// The gradient [`Palette::gradient`] walks.
+    pub ramp: Ramp,
 }
 
 impl Palette {
-    /// A palette for `depth`.
+    /// A palette for `depth`, with the direct ramp.
     pub fn new(depth: ColorDepth) -> Self {
-        Self { depth }
+        Self {
+            depth,
+            ramp: Ramp::Direct,
+        }
+    }
+
+    /// The same palette with gradients along `ramp`.
+    pub fn with_ramp(self, ramp: Ramp) -> Self {
+        Self { ramp, ..self }
     }
 
     /// Whether any colour is drawn. Callers use it only where a glyph choice depends on it.
@@ -125,9 +165,9 @@ impl Palette {
         }
     }
 
-    /// The foreground style at `t` (clamped to 0..=1) along the violet → cyan → green
-    /// gradient. Truecolor interpolates; 256 colours take the nearest index; 16 colours use
-    /// three bands; mono has no colour.
+    /// The foreground style at `t` (clamped to 0..=1) along the palette's [`Ramp`].
+    /// Truecolor interpolates; 256 colours take the nearest index; 16 colours use three
+    /// bands; mono has no colour.
     pub fn gradient(&self, t: f64) -> Style {
         let t = if t.is_finite() {
             t.clamp(0.0, 1.0)
@@ -137,10 +177,13 @@ impl Palette {
         match self.depth {
             ColorDepth::Mono => Style::new(),
             ColorDepth::Ansi16 => {
-                let band = ((t * 3.0) as usize).min(GRADIENT.len() - 1);
-                self.fg(GRADIENT[band])
+                let bands = self.ramp.bands();
+                let band = ((t * 3.0) as usize).min(bands.len() - 1);
+                Style::new().fg(bands[band])
             }
-            ColorDepth::TrueColor | ColorDepth::Ansi256 => self.fg(lerp_stops(t)),
+            ColorDepth::TrueColor | ColorDepth::Ansi256 => {
+                self.fg(lerp_stops(&self.ramp.stops(), t))
+            }
         }
     }
 
@@ -171,7 +214,7 @@ impl Palette {
     }
 }
 
-/// Mono styles mirror `Theme::plain`: bold where colour would have carried emphasis, reverse
+/// Mono styles: bold where colour would have carried emphasis, reverse
 /// video for the code slab so it is still a slab.
 fn mono_tone(tone: Tone) -> Style {
     let bold = Style::new().add_modifier(Modifier::BOLD);
@@ -196,15 +239,14 @@ fn nearest_named(color: Color) -> Color {
     }
 }
 
-/// Linear interpolation along [`GRADIENT`] at `t` in 0..=1.
-fn lerp_stops(t: f64) -> Color {
-    let segments = (GRADIENT.len() - 1) as f64;
+/// Linear interpolation along `stops` at `t` in 0..=1.
+fn lerp_stops(stops: &[Color; 3], t: f64) -> Color {
+    let segments = (stops.len() - 1) as f64;
     let position = t * segments;
-    let index = (position.floor() as usize).min(GRADIENT.len() - 2);
+    let index = (position.floor() as usize).min(stops.len() - 2);
     let local = position - index as f64;
-    let (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) = (GRADIENT[index], GRADIENT[index + 1])
-    else {
-        return GRADIENT[0];
+    let (Color::Rgb(r0, g0, b0), Color::Rgb(r1, g1, b1)) = (stops[index], stops[index + 1]) else {
+        return stops[0];
     };
     let mix = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * local).round() as u8;
     Color::Rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))

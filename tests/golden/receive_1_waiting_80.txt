@@ -1,15 +1,4 @@
-╭ wormhole-rs · receive ───────────────────────────────────────────────── 0:01 ╮
-│                                                                              │
-│                                                                              │
-│     7-crossover-clockwork                                                    │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│  ✓ mailbox ─ ⠸ peer ─ ○ transit ─ ○ transfer ─ ○ verified                    │
-│                                                                              │
-│  Waiting for the sender                                                      │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
+╭─┐ wormhole-rs ↓ receive ┌───────────────────────────────────────────┐ 0:01 ┌─╮
+│ ✓ mailbox ── ⠸ peer ── ○ transit ── ○ transfer ── ○ verify                   │
+│ code 7-crossover-clockwork · waiting for the sender                          │
 ╰──────────────────────────────────────────────────────────────────────────────╯

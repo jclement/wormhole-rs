@@ -1,4 +1,6 @@
-✗ The receiver rejected the
-  file.
-  stopped at transit after
-0:09
+╭─┐ ✗ failed ┌──────┐ 0:09 ┌─╮
+│ The receiver rejected the  │
+│ file.                      │
+│                            │
+│ ✓ ✓ ✗ ○ ○  transit         │
+╰─┐ nothing was transferre ┌─╯

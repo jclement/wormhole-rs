@@ -34,6 +34,7 @@ impl GradientGauge {
 
 impl Widget for GradientGauge {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
         if area.width == 0 || area.height == 0 {
             return;
         }

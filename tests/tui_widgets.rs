@@ -1,6 +1,7 @@
 //! The btop-style widgets (`ui::tui::widgets`) rendered into ratatui buffers: braille dot
 //! maths, gauge fill, panel labels, stage-line fallbacks, colour-depth detection and mapping,
-//! and the text/ANSI frame dumps.
+//! the relay ramp, the `⚡`/`↯` heuristic, clipping to a short buffer, and the text/ANSI frame
+//! dumps.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -8,8 +9,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Widget;
 use wormhole::ui::tui::widgets::{
-    BrailleGraph, ColorBy, ColorDepth, GradientGauge, Palette, Panel, RateHistory, Stage,
-    StageLine, StageState, Tone, buffer_to_ansi, buffer_to_text,
+    BrailleGraph, ColorBy, ColorDepth, Glyphs, GradientGauge, Palette, Panel, Ramp, RateHistory,
+    Stage, StageLine, StageState, Tone, buffer_to_ansi, buffer_to_text,
 };
 
 fn mono() -> Palette {
@@ -295,4 +296,92 @@ fn ansi_dump_resets_each_row_and_skips_wide_glyph_tails() {
     Line::styled("a", Style::new().fg(Color::Indexed(99)).bg(Color::Magenta))
         .render(Rect::new(0, 0, 1, 1), &mut buf);
     assert_eq!(buffer_to_ansi(&buf), "\x1b[0;38;5;99;45ma\x1b[0m\n");
+}
+
+// ---- The relay ramp ----
+
+#[test]
+fn the_relay_ramp_is_amber_at_every_depth_that_has_colour() {
+    let relay = Palette::new(ColorDepth::TrueColor).with_ramp(Ramp::Relay);
+    for t in [0.0, 0.5, 1.0] {
+        let Some(Color::Rgb(r, g, b)) = relay.gradient(t).fg else {
+            panic!("truecolor relay gradient at {t}");
+        };
+        assert!(r > g && g > b, "warm at {t}: {r} {g} {b}");
+    }
+    let direct = Palette::new(ColorDepth::TrueColor);
+    assert_ne!(relay.gradient(0.5), direct.gradient(0.5));
+    assert_eq!(direct.ramp, Ramp::Direct, "direct is the default");
+    let sixteen = Palette::new(ColorDepth::Ansi16).with_ramp(Ramp::Relay);
+    for t in [0.0, 0.5, 1.0] {
+        assert_eq!(
+            sixteen.gradient(t).fg,
+            Some(Color::Yellow),
+            "one band at {t}"
+        );
+    }
+    let mono = mono().with_ramp(Ramp::Relay);
+    assert_eq!(mono.gradient(0.5), Style::new());
+    let ansi256 = Palette::new(ColorDepth::Ansi256).with_ramp(Ramp::Relay);
+    assert!(matches!(ansi256.gradient(0.5).fg, Some(Color::Indexed(_))));
+}
+
+// ---- The ⚡ / ↯ heuristic ----
+
+#[test]
+fn the_narrow_glyph_is_used_where_the_wide_one_is_likely_to_break() {
+    let truecolor = ColorDepth::TrueColor;
+    let wide = |tmux, sty, term| Glyphs::from_vars(tmux, sty, term, truecolor) == Glyphs::WIDE;
+    assert!(
+        wide(None, None, Some("xterm-256color")),
+        "an ordinary terminal"
+    );
+    assert!(
+        wide(Some(""), Some(""), Some("xterm-ghostty")),
+        "empty values do not count"
+    );
+    assert!(
+        !wide(Some("/tmp/tmux-501/default,1,0"), None, Some("xterm")),
+        "inside tmux"
+    );
+    assert!(
+        !wide(None, Some("1234.pts-0"), Some("xterm")),
+        "inside screen"
+    );
+    assert!(
+        !wide(None, None, Some("screen-256color")),
+        "TERM says screen"
+    );
+    assert!(!wide(None, None, Some("tmux-256color")), "TERM says tmux");
+    assert!(!wide(None, None, Some("linux")), "the Linux console");
+    for depth in [ColorDepth::Ansi16, ColorDepth::Mono] {
+        assert_eq!(
+            Glyphs::from_vars(None, None, Some("xterm"), depth),
+            Glyphs::NARROW,
+            "{depth:?}"
+        );
+    }
+    assert_eq!(Glyphs::NARROW.direct, "↯");
+    assert_eq!(ratatui::text::Span::raw(Glyphs::NARROW.direct).width(), 1);
+    assert_eq!(ratatui::text::Span::raw(Glyphs::WIDE.direct).width(), 2);
+}
+
+// ---- Short buffers ----
+
+#[test]
+fn widgets_clip_to_the_buffer_instead_of_writing_outside_it() {
+    // A panel, a graph and a gauge laid out for more rows than the viewport has (a short
+    // terminal): drawing must clip, not panic on an out-of-bounds cell.
+    let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+    Panel::new(mono())
+        .title("tall")
+        .footer("lost")
+        .render(Rect::new(0, 1, 20, 7), &mut buf);
+    BrailleGraph::new(&[1.0, 2.0, 3.0], 3.0, mono()).render(Rect::new(1, 2, 18, 5), &mut buf);
+    GradientGauge::new(0.5, mono()).render(Rect::new(0, 5, 20, 1), &mut buf);
+    assert!(
+        row(&buf, 1).starts_with("╭─┐ tall ┌"),
+        "{}",
+        buffer_to_text(&buf)
+    );
 }

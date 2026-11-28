@@ -1,0 +1,9 @@
+ ✓ mailbox ── ✓ peer ── ↻ relay ── ⠦ transfer ── ○ verify
+╭─┐ ↓ receive · holiday-photos/ ┌───────────┐ 10.0 MiB/s ┌─╮
+│                                                         ⣤│
+│                                                         ⣿│
+│                                                         ⣿│
+│                                                         ⣿│
+╰─┐ peak 10.0 MiB/s · avg 9.1 MiB/s ┌──────────────────────╯
+ ███████▍░░░░░░░░░░░░░   35%  7.0 MiB / 20.0 MiB · ETA 0:01
+ ↻ relay transit.magic-wormhole.io:4001 · key ✓

@@ -1,15 +1,11 @@
-╭ wormhole-rs · receive ───────────────────────────────────────────────── 0:00 ╮
+╭─┐ wormhole-rs ↓ receive ┌───────────────────────────────────────────┐ 0:00 ┌─╮
 │                                                                              │
 │                                                                              │
 │     7-crossover-clockwork                                                    │
 │                                                                              │
-│  On the other computer, run:                                                 │
+│                                                                              │
+│  On the other computer:                                                      │
 │  wormhole send --code 7-crossover-clockwork <filename>                       │
 │                                                                              │
-│  ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                    │
-│                                                                              │
-│  Waiting for the sender                                                      │
-│                                                                              │
-│                                                                              │
-│                                                                              │
+│  ✓ mailbox ── ⠏ waiting for the sender                                       │
 ╰──────────────────────────────────────────────────────────────────────────────╯

@@ -1,14 +1,13 @@
-
-
-   7-crossover-clockwork
-
-On the other computer, run:
-wormhole receive <code>
-
-✓─⠋─○─○─○  peer
-
-Waiting for the receiver
-Server says: Welcome! Be nice.
-
-
-copied ✓
+╭─┐ wormhole-rs ↑ send ┌─────╮
+│                            │
+│                            │
+│ 7-crossover-clockwork      │
+│                            │
+│                            │
+│ On the other computer:     │
+│ wormhole receive           │
+│ 7-crossover-clockwork      │
+│                            │
+│ ✓ mailbox ── ⠇ waiting     │
+│ Server says: Welcome! Be n │
+╰─┐ copied ✓ ┌───────────────╯

@@ -9,6 +9,13 @@
 //! question) and drawing resumes, so the question and its answer stay in scrollback above the
 //! panel, as they would in the plain renderer.
 //!
+//! Height: each screen has its own ([`live_height`]), and before every frame the loop resizes
+//! the inline viewport to it. ratatui fixes an inline viewport's height when the terminal is
+//! built, so a resize clears the old viewport, puts the cursor on its top row and builds a new
+//! terminal there ([`InlineBackend::reopen`] supplies the fresh backend). Clearing first is
+//! what keeps a shrink from leaving stale rows behind and a grow (which scrolls the screen)
+//! from pushing a half-drawn copy of the old screen into scrollback.
+//!
 //! Input (see `input`): after every wake-up the loop drains the console's pending keys and
 //! clicks, copies what they ask for, and keeps mouse capture on exactly while the code waits
 //! for the peer. Capture is turned off before a prompt borrows the terminal and on every way
@@ -19,42 +26,59 @@ use std::io;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use ratatui::Terminal;
-use ratatui::backend::Backend;
+use ratatui::backend::{Backend, CrosstermBackend, TestBackend};
 use ratatui::layout::Rect;
+use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::oneshot;
 
 use super::control::Control;
 use super::input::{Console, NoConsole, UserInput};
 use super::state::{CopyTarget, Outcome, TuiState};
-use super::view::{LiveView, SummaryView, live_layout, used_rows};
+use super::view::{LiveView, SummaryView, live_height, live_layout, summary_height, used_rows};
 use crate::ui::Event;
-use crate::ui::theme::Theme;
 
 /// How often the panel redraws without an event, for the spinner and the elapsed clock. Also
 /// bounds how long a terminal resize goes unnoticed (ratatui re-measures on every draw).
 const TICK: Duration = Duration::from_millis(100);
 
-/// Redraws the live panel on every event batch and every [`TICK`] until the state has an
-/// outcome, then draws the summary and parks the cursor under it. `control` lends the terminal
-/// to prompts; `interrupt` resolving (Ctrl-C) ends the run as [`Outcome::Interrupted`]. No
+/// A backend the loop can build a fresh terminal on, for resizing the inline viewport.
+pub trait InlineBackend: Backend + Sized {
+    /// A backend writing to the same place, with the same cursor position: a new handle on
+    /// stdout for the real terminal, a copy of the screen for the test backend.
+    fn reopen(&self) -> Self;
+}
+
+impl InlineBackend for CrosstermBackend<io::Stdout> {
+    fn reopen(&self) -> Self {
+        CrosstermBackend::new(io::stdout())
+    }
+}
+
+impl InlineBackend for TestBackend {
+    fn reopen(&self) -> Self {
+        self.clone()
+    }
+}
+
+/// Redraws the live screen on every event batch and every [`TICK`] until the state has an
+/// outcome, then draws the card and parks the cursor under it. `control` lends the terminal to
+/// prompts; `interrupt` resolving (Ctrl-C) ends the run as [`Outcome::Interrupted`]. No
 /// keyboard or mouse input: see [`drive_with_console`].
 pub async fn drive<B>(
     terminal: &mut Terminal<B>,
     events: &mut UnboundedReceiver<Event>,
     control: &mut UnboundedReceiver<Control>,
     state: &mut TuiState,
-    theme: &Theme,
     interrupt: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut console = NoConsole;
     let channels = Channels { events, control };
-    drive_with_console(terminal, channels, &mut console, state, theme, interrupt).await
+    drive_with_console(terminal, channels, &mut console, state, interrupt).await
 }
 
 /// The two channels into the loop: transfer events, and requests to lend the terminal.
@@ -72,20 +96,19 @@ pub async fn drive_with_console<B>(
     channels: Channels<'_>,
     console: &mut impl Console,
     state: &mut TuiState,
-    theme: &Theme,
     interrupt: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     state.keys = console.keys();
-    let result = run_loop(terminal, channels, console, state, theme, interrupt).await;
+    let result = run_loop(terminal, channels, console, state, interrupt).await;
     let released = console.set_mouse(false);
     state.mouse = false;
     result?;
     released?;
-    draw_summary(terminal, state, theme, Instant::now())
+    draw_summary(terminal, state, Instant::now())
 }
 
 async fn run_loop<B>(
@@ -93,11 +116,10 @@ async fn run_loop<B>(
     channels: Channels<'_>,
     console: &mut impl Console,
     state: &mut TuiState,
-    theme: &Theme,
     interrupt: impl Future<Output = ()>,
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let Channels { events, control } = channels;
@@ -106,7 +128,9 @@ where
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !state.is_finished() {
         sync_mouse(console, state)?;
-        draw_live(terminal, state, theme, Instant::now())?;
+        let now = Instant::now();
+        state.tick(now);
+        draw_live(terminal, state, now)?;
         tokio::select! {
             event = events.recv() => fold(event, events, state),
             Some(Control::Suspend { ready, resume }) = control.recv() => {
@@ -241,39 +265,60 @@ where
         .map_err(io::Error::other)
 }
 
-fn draw_live<B>(
-    terminal: &mut Terminal<B>,
-    state: &TuiState,
-    theme: &Theme,
-    now: Instant,
-) -> io::Result<()>
+fn draw_live<B>(terminal: &mut Terminal<B>, state: &TuiState, now: Instant) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    let width = terminal.size().map_err(io::Error::other)?.width;
+    fit_viewport(terminal, live_height(state, width))?;
     terminal
-        .draw(|frame| frame.render_widget(LiveView { state, theme, now }, frame.area()))
+        .draw(|frame| frame.render_widget(LiveView { state, now }, frame.area()))
         .map_err(io::Error::other)?;
     Ok(())
 }
 
-/// Replaces the panel with the summary, then puts the cursor on the row after the summary's
-/// last line and shows it, so the shell prompt (or the received text) follows directly.
-fn draw_summary<B>(
-    terminal: &mut Terminal<B>,
-    state: &TuiState,
-    theme: &Theme,
-    now: Instant,
-) -> io::Result<()>
+/// Makes the inline viewport `rows` tall (or the whole screen, if that is less). A no-op when
+/// it already is; otherwise the old viewport is cleared and a new terminal is built on its top
+/// row, which scrolls the screen first if the new height does not fit below.
+pub fn fit_viewport<B>(terminal: &mut Terminal<B>, rows: u16) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
+    let screen = terminal.size().map_err(io::Error::other)?;
+    let current = terminal.get_frame().area();
+    let rows = rows.min(screen.height).max(1);
+    if current.height == rows {
+        return Ok(());
+    }
+    terminal.clear().map_err(io::Error::other)?;
+    terminal
+        .set_cursor_position((0, current.y))
+        .map_err(io::Error::other)?;
+    terminal.backend_mut().flush().map_err(io::Error::other)?;
+    let backend = terminal.backend().reopen();
+    let options = TerminalOptions {
+        viewport: Viewport::Inline(rows),
+    };
+    *terminal = Terminal::with_options(backend, options).map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Replaces the live screen with the card, then puts the cursor on the row after the card's
+/// last line and shows it, so the shell prompt (or the received text) follows directly.
+fn draw_summary<B>(terminal: &mut Terminal<B>, state: &TuiState, now: Instant) -> io::Result<()>
+where
+    B: InlineBackend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let width = terminal.size().map_err(io::Error::other)?.width;
+    fit_viewport(terminal, summary_height(state, width))?;
     let mut below = 0;
     terminal
         .draw(|frame| {
             let area = frame.area();
-            frame.render_widget(SummaryView { state, theme, now }, area);
+            frame.render_widget(SummaryView { state, now }, area);
             below = area.y + used_rows(frame.buffer_mut(), area);
         })
         .map_err(io::Error::other)?;

@@ -1,9 +1,4 @@
-
-
-waiting for a code…
-
-
-
-⠙─○─○─○─○  mailbox
-
-Connecting to the mailbox
+╭─┐ wormhole-rs ↑ send ┌─────╮
+│ ⠙ ○ ○ ○ ○  mailbox         │
+│ Connecting to the mailbox  │
+╰────────────────────────────╯

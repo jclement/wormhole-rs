@@ -95,6 +95,7 @@ fn column_bits(level: usize, row_from_bottom: usize, bottom_up: &[u8; DOTS_HIGH]
 
 impl Widget for BrailleGraph<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(buf.area);
         let (width, height) = (usize::from(area.width), usize::from(area.height));
         if width == 0 || height == 0 {
             return;

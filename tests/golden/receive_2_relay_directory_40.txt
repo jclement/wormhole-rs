@@ -1,15 +1,9 @@
-╭ wormhole-rs · receive ───────── 0:03 ╮
-│                                      │
-│                                      │
-│     7-crossover-clockwork            │
-│                                      │
-│  ✓ connected, key confirmed          │
-│                                      │
-│  ✓─✓─✓─⠇─○  transfer                 │
-│                                      │
-│  ↻ relay ->relay:tcp:transit.magic-  │
-│  ↓ holiday-photos/ · 37 files · 24.  │
-│  ██████████░░░░░░░░░░░░░░░░░░░  35%  │
-│  7.0 MiB / 20.0 MiB · 10.0 MiB/s     │
-│                                      │
-╰──────────────────────────────────────╯
+ ✓ ✓ ↻ ⠦ ○  transfer
+╭─┐ ↓ receive · holiday-photos/ ┌──────╮
+│                                     ⣤│
+│                                     ⣿│
+│                                     ⣿│
+│                                     ⣿│
+╰─┐ peak 10.0 MiB/s · avg 9.1 MiB/s ┌──╯
+ ████▎░░░░░░░   35%  7.0 MiB / 20.0 MiB
+ ↻ relay transit.magic-wormhole.io:4001

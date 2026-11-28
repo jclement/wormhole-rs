@@ -1,123 +1,170 @@
-//! Drawing: the live panel shown while a transfer runs, and the compact summary that replaces
-//! it and stays in scrollback. Both are ratatui widgets over a borrowed [`TuiState`], so the
-//! same code renders into the real terminal and into `TestBackend` for the golden tests.
+//! Drawing: the live screens shown while a transfer runs, and the card that replaces them and
+//! stays in scrollback. All are ratatui widgets over a borrowed [`TuiState`], built from the
+//! btop-style pieces in `widgets`, so the same code renders into the real terminal and into
+//! `TestBackend` for the golden tests.
 //!
-//! Layout of the live panel (≥ 40 columns; narrower terminals get the same rows unboxed). The
-//! blank rows are air, dropped first when the viewport is short; the QR (`--qr`) keeps a
-//! cell of margin and is dropped rather than clipped:
+//! Which screen is up follows from the state alone ([`screen`]), and each screen has its own
+//! height ([`live_height`]); the event loop resizes the inline viewport to match, so a
+//! transfer takes nine rows rather than the waiting screen's eighteen. Everything is drawn in
+//! at most [`MAX_WIDTH`] columns; below [`SIDE_BY_SIDE`] the transfer screen stacks.
+//!
+//! While the code waits for the peer (sending, or `receive --allocate`), the code and the QR
+//! are the hero; the copy keys live in the bottom border:
 //!
 //! ```text
-//! ╭ wormhole-rs · send ─────────────────────────────────────── 0:07 ╮
-//! │                                                                  │
-//! │  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                                     │
-//! │  ▒▒▒7-crossover-clockwork▒▒▒  copied ✓                          │
-//! │  ▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒                                     │
-//! │  On the other computer: wormhole receive 7-crossover-clockwork   │
-//! │                                                                  │
-//! │  ✓ mailbox ─ ⠹ peer ─ ○ transit ─ ○ transfer ─ ○ verified        │
-//! │                                                                  │
-//! │  Waiting for the receiver                                        │
-//! │  ↑ report.pdf · 12.3 MiB                                         │
-//! │  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0%   │
-//! │                                                                  │
-//! │  c copy code · y copy command · or click either · shift-drag …   │
-//! ╰──────────────────────────────────────────────────────────────────╯
+//! ╭─┐ wormhole-rs ↑ send ┌───────────────────────────────────┐ 0:05 ┌─╮
+//! │                                         █▀▀▀▀▀▀▀██▀▀█▀▀██▀▀▀▀▀█▀▀▀ │
+//! │     7-crossover-clockwork     copied ✓  █ █▀▀▀█ █▀▀▀▀▀▄ ▄ ▄█▀██ █▀ │
+//! │  On the other computer:                 …                          │
+//! │  wormhole receive 7-crossover-clockwork                            │
+//! │  ✓ mailbox ── ⠋ waiting for the receiver                           │
+//! ╰─┐ c copy code · y copy command · or click either ┌─────────────────╯
 //! ```
+//!
+//! From the confirmed key until the end, a file or directory transfer shows the stage line, the
+//! throughput graph beside the link panel, and the gauge:
+//!
+//! ```text
+//!  ✓ mailbox ── ✓ peer ── ⚡ direct ── ⠼ transfer ── ○ verify
+//! ╭─┐ ↑ send · report.pdf ┌──┐ 10.0 MiB/s ┌─╮ ╭─┐ link ┌───────────┐ 0:18 ┌─╮
+//! │                    ⣄ ⢠⣰⣤⣾⣿⣆⣤⣄⢀⣸⣿⣶⣿⣇⡀⣤⣤⣴⣾│ │ path     ⚡ direct            │
+//! │                   ⣠⣿⣿⣿⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿│ │ peer     192.168.1.20:52144   │
+//! ╰─┐ peak 10.5 MiB/s · avg 9.8 MiB/s ┌────╯ ╰───────────────────────────────╯
+//!  ███████████████▊░░░░░░░░░░░░░░░░░░░   41%  5.0 MiB / 12.0 MiB · ETA 0:01
+//! ```
+//!
+//! Everything else (connecting, the receiver waiting for the sender, a text message) is a small
+//! status panel: the stage line and a sentence.
 
 use std::time::{Duration, Instant};
 
 use qrcodegen::{QrCode, QrCodeEcc};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Margin, Position, Rect};
-use ratatui::style::Style;
+use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
+use ratatui::widgets::Widget;
 
 use super::Role;
 use super::meter::{eta, format_bytes, format_clock, format_duration, format_rate, short_digest};
 use super::state::{CopyTarget, Outcome, Step, TuiState};
-use crate::ui::theme::Theme;
+use super::widgets::{
+    BrailleGraph, ColorBy, ColorDepth, GradientGauge, Palette, Panel, Ramp, Stage, StageLine,
+    StageState, Tone, buffer_to_ansi, spinner_frame,
+};
 use crate::ui::{OfferKind, TransitPath};
 
 // ---- Geometry ----
 
-/// Below this width the panel drops its border and padding rather than squeezing them.
-pub const MIN_BOXED_WIDTH: u16 = 40;
+/// The widest the TUI draws, whatever the terminal: a wider graph is prettier, but the eye has
+/// to travel further between the code, the gauge and the numbers.
+pub const MAX_WIDTH: u16 = 100;
 
-/// Blank columns between the border and the content, either side.
-const PADDING: u16 = 2;
+/// Below this width the transfer screen stacks its panels instead of putting them side by side.
+pub const SIDE_BY_SIDE: u16 = 80;
 
-/// Rows of the text column at its most spacious: air under the border, code slab (3), the
-/// command, air, stepper, air, status, offer, gauge, stats, copy hint. A command that needs
-/// a second row (narrow terminals) costs one row of air; so does a viewport shorter than
-/// this (see [`LiveView::slots`]).
-const TEXT_ROWS: u16 = 13;
+/// The link panel's width when it sits beside the graph.
+const LINK_PANEL: u16 = 42;
+
+/// Rows of the graph panel (border included), side by side and stacked.
+const GRAPH_ROWS_WIDE: u16 = 7;
+const GRAPH_ROWS_NARROW: u16 = 6;
+
+/// The transfer screen: stage line, graph panel, gauge (and, stacked, the link line).
+const TRANSFER_ROWS: u16 = 9;
+
+/// The narrowest text column worth keeping beside a QR code on the waiting screen: the
+/// command for the peer (38 cells with a three-word code) and the stage line must fit.
+const WAITING_TEXT: u16 = 42;
 
 /// Rows budgeted for the QR code. A three-word code (`wormhole-transfer:` + ~25 characters)
-/// needs version 3 (29 modules, 16 rows with border); 18 rows also fits version 4, which
-/// covers codes made with `--code-length 4`. A larger QR is skipped rather than clipped:
+/// needs version 3 (29 modules, 16 rows with the quiet zone); 18 rows also fits version 4,
+/// which covers codes made with `--code-length 4`. A larger QR is skipped rather than clipped:
 /// a partial QR code does not scan.
 const QR_ROWS: u16 = 18;
 
-/// Blank cells kept around the QR on every side (dropped before the QR itself is).
-const QR_MARGIN: u16 = 1;
+/// The label column of the link panel's key/value rows.
+const LABEL: usize = 9;
 
 /// How long "copied ✓" stays beside whatever was copied.
 pub const COPIED_FLASH: Duration = Duration::from_millis(1500);
 
-/// Spinner frames, one per [`SPINNER_FRAME`] of elapsed time.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const SPINNER_FRAME: Duration = Duration::from_millis(80);
-
-/// Glyphs shared by the live view and the summary.
-const DIRECT_GLYPH: &str = "⚡";
-const RELAY_GLYPH: &str = "↻";
-
-/// The inline viewport height the live panel needs for these options.
-pub fn live_height(qr: bool) -> u16 {
-    let inner = if qr {
-        TEXT_ROWS.max(QR_ROWS + 2 * QR_MARGIN)
-    } else {
-        TEXT_ROWS
-    };
-    inner + 2
+/// The area actually drawn in: the viewport's left [`MAX_WIDTH`] columns.
+fn frame(area: Rect) -> Rect {
+    Rect {
+        width: area.width.min(MAX_WIDTH),
+        ..area
+    }
 }
 
-// ---- Layout ----
+// ---- Which screen ----
 
-/// What one row of the text column holds.
+/// What the TUI is showing, decided by the state alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Slot {
-    /// Breathing room; the first thing dropped when the viewport is short.
-    Air,
-    /// One of the code slab's three rows (0 is the top).
-    Slab(u16),
-    /// What the peer should type (or the verifier, once the key is confirmed).
-    Hint,
-    /// The hint's second row, present only when one row is too narrow.
-    HintMore,
-    Stepper,
+pub enum Screen {
+    /// A small panel: connecting, the receiver waiting for the sender, a text message.
     Status,
-    Offer,
-    Gauge,
-    Stats,
-    /// The copy hint (`c copy code · y copy command …`), only while copying makes sense.
-    Footer,
+    /// The code (and QR) waiting for the peer, when the code is ours to pass on.
+    Waiting,
+    /// A file or directory from the confirmed key to the end: graph, link panel, gauge.
+    Transfer,
+    /// The green card left in scrollback.
+    Done,
+    /// The red card left in scrollback (failure, Ctrl-C, or a producer that vanished).
+    Failed,
 }
 
-/// Where everything on the live panel sits, in absolute terminal cells. Computed once per
-/// frame by the renderer, and again by the event loop to turn a mouse click into a
-/// [`CopyTarget`], so what is clickable is exactly what is drawn.
+/// The screen `state` calls for.
+pub fn screen(state: &TuiState) -> Screen {
+    match state.outcome {
+        Some(Outcome::Done { .. }) => Screen::Done,
+        Some(_) => Screen::Failed,
+        None if state.waiting_for_peer() && state.copy_text(CopyTarget::Code).is_some() => {
+            Screen::Waiting
+        }
+        None if state.key_confirmed && !state.is_text() => Screen::Transfer,
+        None => Screen::Status,
+    }
+}
+
+/// The rows the current screen needs in a terminal `width` columns wide: the height the event
+/// loop gives the inline viewport. The terminal may be shorter; every screen copes with less.
+pub fn live_height(state: &TuiState, width: u16) -> u16 {
+    let width = width.min(MAX_WIDTH);
+    match screen(state) {
+        Screen::Status => status_lines(state, state.started, width, &mono()).len() as u16 + 2,
+        Screen::Waiting => waiting_height(state, width),
+        Screen::Transfer => TRANSFER_ROWS,
+        Screen::Done | Screen::Failed => summary_height(state, width),
+    }
+}
+
+/// The rows the end-of-run card needs at `width` columns.
+pub fn summary_height(state: &TuiState, width: u16) -> u16 {
+    let width = width.min(MAX_WIDTH);
+    let now = state.finished.unwrap_or(state.started);
+    let card = Card::for_state(state, now, width, &mono());
+    card.lines.len() as u16 + u16::from(card.sparkline) + 2
+}
+
+/// A palette used only to measure (line counts do not depend on colour).
+fn mono() -> Palette {
+    Palette::new(ColorDepth::Mono)
+}
+
+// ---- Clickable regions ----
+
+/// Where the copyable things sit on the waiting screen, in absolute terminal cells. Computed
+/// by the renderer and again by the event loop to turn a click into a [`CopyTarget`], so what
+/// is clickable is exactly what is drawn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveLayout {
     /// The code badge (slab), when the code is ours to copy.
     pub code: Option<Rect>,
     /// The row(s) telling the peer what to type, when there is a command to copy.
     pub command: Option<Rect>,
-    /// The QR code itself (without its margin), when drawn.
+    /// The QR code itself, when drawn.
     pub qr: Option<Rect>,
-    text: Rect,
-    rows: Vec<(Slot, u16)>,
 }
 
 impl LiveLayout {
@@ -132,634 +179,1166 @@ impl LiveLayout {
             None
         }
     }
-
-    fn row(&self, slot: Slot) -> Option<u16> {
-        self.rows.iter().find(|(s, _)| *s == slot).map(|(_, y)| *y)
-    }
 }
 
-/// The layout of the live panel for `state` drawn into `area` (the inline viewport).
+/// The copyable regions for `state` drawn into `area` (the inline viewport). Empty except on
+/// the waiting screen.
 pub fn live_layout(state: &TuiState, area: Rect) -> LiveLayout {
-    let theme = Theme::new(false);
-    LiveView {
-        state,
-        theme: &theme,
-        now: state.started,
+    if screen(state) != Screen::Waiting {
+        return LiveLayout {
+            code: None,
+            command: None,
+            qr: None,
+        };
     }
-    .layout(area)
+    WaitingLayout::new(state, frame(area), &mono()).clickable()
 }
 
-// ---- Live panel ----
+// ---- Live view ----
 
-/// The live panel: code, stepper, transit, gauge and stats.
+/// The live screens: whichever [`screen`] the state calls for.
 pub struct LiveView<'a> {
     /// The state to draw.
     pub state: &'a TuiState,
-    /// The styles to draw it with.
-    pub theme: &'a Theme,
     /// The instant to draw it at (spinner frame, elapsed time, speed decay).
     pub now: Instant,
 }
 
 impl Widget for LiveView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        if area.width >= MIN_BOXED_WIDTH {
-            self.render_frame(area, buf);
-        }
-        let layout = self.layout(area);
-        self.render_text_column(&layout, buf);
-        if let (Some(qr_area), Some(code)) = (layout.qr, self.state.code.as_deref()) {
-            render_qr(code, qr_area, buf, self.theme);
+        let area = frame(area.intersection(buf.area));
+        let palette = self.state.opts.palette();
+        match screen(self.state) {
+            Screen::Status => self.render_status(area, buf, &palette),
+            Screen::Waiting => self.render_waiting(area, buf, &palette),
+            Screen::Transfer => self.render_transfer(area, buf, &palette),
+            Screen::Done | Screen::Failed => SummaryView {
+                state: self.state,
+                now: self.now,
+            }
+            .render(area, buf),
         }
     }
 }
 
 impl LiveView<'_> {
-    fn render_frame(&self, area: Rect, buf: &mut Buffer) {
-        let role = match self.state.opts.role {
-            Role::Send => "send",
-            Role::Receive => "receive",
-        };
-        let theme = self.theme;
-        let title = Line::from(vec![
-            Span::styled(" wormhole-rs ", theme.strong),
-            Span::styled(format!("· {role} "), theme.dim),
-        ]);
-        let clock = format!(" {} ", format_clock(self.state.elapsed(self.now)));
-        Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(theme.border)
-            .title_top(title)
-            .title_top(Line::styled(clock, theme.dim).right_aligned())
-            .render(area, buf);
+    /// `wormhole-rs ↑ send` on the left of the top border, the elapsed time on the right.
+    fn titled_panel(&self, palette: &Palette) -> Panel<'static> {
+        Panel::new(*palette)
+            .title(brand(self.state, palette))
+            .title_right(Span::styled(
+                format_clock(self.state.elapsed(self.now)),
+                palette.tone(Tone::Dim),
+            ))
     }
 
-    /// Places the text column, the QR and the clickable regions inside `area`.
-    fn layout(&self, area: Rect) -> LiveLayout {
-        let inner = if area.width < MIN_BOXED_WIDTH {
-            area
-        } else {
-            area.inner(Margin::new(1 + PADDING, 1))
-        };
-        let (text, qr) = self.split_for_qr(inner);
-        let hint_more = self.hint_lines(text.width)[1].width() > 0;
-        let rows: Vec<(Slot, u16)> = self
-            .slots(hint_more, text.height)
-            .into_iter()
-            .zip(text.y..)
-            .collect();
-        let mut layout = LiveLayout {
-            code: None,
-            command: None,
-            qr,
-            text,
-            rows,
-        };
+    fn render_status(&self, area: Rect, buf: &mut Buffer, palette: &Palette) {
+        self.titled_panel(palette).render(area, buf);
+        let inner = Panel::inner(area);
+        let (x, width) = (inner.x + 1, inner.width.saturating_sub(2));
+        let lines = status_lines(self.state, self.now, width, palette);
+        for (y, line) in (inner.y..inner.bottom()).zip(lines) {
+            put(buf, x, y, width, &line);
+        }
+    }
+
+    // ---- Waiting for the peer ----
+
+    fn render_waiting(&self, area: Rect, buf: &mut Buffer, palette: &Palette) {
         let state = self.state;
-        if let (Some(top), Some(_)) = (layout.row(Slot::Slab(0)), state.copy_text(CopyTarget::Code))
-        {
-            let slab_rows = layout
-                .rows
-                .iter()
-                .filter(|(s, _)| matches!(s, Slot::Slab(_)))
-                .count();
-            layout.code = Some(Rect::new(
-                text.x,
-                top,
-                self.slab_text(text.width).1,
-                slab_rows as u16,
-            ));
+        let layout = WaitingLayout::new(state, area, palette);
+        let mut panel = self.titled_panel(palette);
+        let flash = self.flash_spot(&layout);
+        if let Some(hint) = layout.footer.clone() {
+            panel = panel.footer(hint);
         }
-        let command_shown = !state.key_confirmed && state.copy_text(CopyTarget::Command).is_some();
-        if let (Some(top), true) = (layout.row(Slot::Hint), command_shown) {
-            let height = if layout.row(Slot::HintMore).is_some() {
-                2
-            } else {
-                1
-            };
-            layout.command = Some(Rect::new(text.x, top, text.width, height));
+        if flash == Some(FlashSpot::Footer) {
+            panel = panel.footer(Span::styled("copied ✓", palette.tone(Tone::Ok)));
         }
-        layout
-    }
+        panel.render(area, buf);
 
-    /// The rows of the text column, top to bottom, fitted to `height`: air is dropped first
-    /// (the gap under the stepper, then above it, then under the border), then the copy hint,
-    /// and only then is content clipped from the bottom.
-    fn slots(&self, hint_more: bool, height: u16) -> Vec<Slot> {
-        use Slot::*;
-        // (slot, drop rank): rank 0 is content; higher ranks survive longer.
-        let mut rows = vec![
-            (Air, 3),
-            (Slab(0), 0),
-            (Slab(1), 0),
-            (Slab(2), 0),
-            (Hint, 0),
-        ];
-        if hint_more {
-            rows.push((HintMore, 0));
-        }
-        rows.extend([(Air, 2), (Stepper, 0), (Air, 1), (Status, 0), (Offer, 0)]);
-        rows.extend([(Gauge, 0), (Stats, 0)]);
-        if self.state.offers_copy() {
-            rows.push((Footer, 4));
-        }
-        for rank in 1..=4 {
-            if rows.len() <= usize::from(height) {
-                break;
-            }
-            rows.retain(|&(_, r)| r != rank);
-        }
-        rows.truncate(usize::from(height));
-        rows.into_iter().map(|(slot, _)| slot).collect()
-    }
-
-    /// Carves the QR column off the right when `--qr` is on and there is room for both it and
-    /// a usable text column: first with its margin, then without, else not at all. A QR that
-    /// would be clipped is not drawn.
-    fn split_for_qr(&self, inner: Rect) -> (Rect, Option<Rect>) {
-        /// The narrowest text column worth keeping beside a QR code.
-        const MIN_TEXT_WIDTH: u16 = 36;
-        /// Columns between the text column and the QR's margin.
-        const GAP: u16 = 1;
-        let wanted = self.state.opts.shows_qr();
-        let Some(code) = self.state.code.as_deref().filter(|_| wanted) else {
-            return (inner, None);
-        };
-        let Some(lines) = qr_lines(code) else {
-            return (inner, None);
-        };
-        let qr_width = lines[0].chars().count() as u16;
-        let qr_height = lines.len() as u16;
-        if inner.height < qr_height {
-            return (inner, None);
-        }
-        for margin in [QR_MARGIN, 0] {
-            let column = qr_width + 2 * margin;
-            if inner.width < column + GAP + MIN_TEXT_WIDTH {
-                continue;
-            }
-            let text = Rect {
-                width: inner.width - column - GAP,
-                ..inner
-            };
-            // Vertically centred in the column; the margin rows come out of the spare height.
-            let qr = Rect {
-                x: inner.right() - margin - qr_width,
-                y: inner.y + (inner.height - qr_height) / 2,
-                width: qr_width,
-                height: qr_height,
-            };
-            return (text, Some(qr));
-        }
-        (inner, None)
-    }
-
-    fn render_text_column(&self, layout: &LiveLayout, buf: &mut Buffer) {
-        let area = layout.text;
-        let [hint, hint_more] = self.hint_lines(area.width);
-        self.render_code_slab(layout, buf);
+        let text = layout.text;
         for &(slot, y) in &layout.rows {
             let line = match slot {
                 Slot::Air | Slot::Slab(_) => continue,
-                Slot::Hint => hint.clone(),
-                Slot::HintMore => hint_more.clone(),
-                Slot::Stepper => self.stepper_line(area.width),
-                Slot::Status => self.status_line(area.width),
-                Slot::Offer => self.offer_line(),
-                Slot::Gauge => self.gauge_line(area.width),
-                Slot::Stats => self.stats_line(area.width),
-                Slot::Footer => self.footer_line(area.width),
+                Slot::Label => Line::styled("On the other computer:", palette.tone(Tone::Dim)),
+                Slot::Command(row) => layout.command[usize::from(row)].clone(),
+                Slot::Stage => {
+                    let waiting = match state.opts.role {
+                        Role::Send => "waiting for the receiver",
+                        Role::Receive => "waiting for the sender",
+                    };
+                    // "waiting" alone when the whole phrase would be clipped.
+                    let long = "✓ mailbox ── ⠋ ".chars().count() + waiting.chars().count();
+                    let waiting = if long <= usize::from(text.width) || text.width >= 36 {
+                        waiting
+                    } else {
+                        "waiting"
+                    };
+                    let stages = [
+                        Stage::new("mailbox", StageState::Done),
+                        Stage::new(waiting, StageState::Active),
+                    ];
+                    let seconds = state.elapsed(self.now).as_secs_f64();
+                    stage_line_owned(StageLine::new(&stages, *palette, seconds).fitted(text.width))
+                }
+                Slot::Motd => motd_line(state, palette),
             };
-            buf.set_line(area.x, y, &line, area.width);
+            put(buf, text.x, y, text.width, &line);
         }
-        self.render_flash(layout, [&hint, &hint_more], buf);
-    }
-
-    /// The code with its padding (dropped when the column is too narrow for it), and its
-    /// width in cells, clamped to `width`.
-    fn slab_text(&self, width: u16) -> (String, u16) {
-        /// Columns of slab either side of the code.
-        const PAD: usize = 3;
-        let code = self.state.code.as_deref().unwrap_or_default();
-        let pad = if code.chars().count() + PAD * 2 <= usize::from(width) {
-            PAD
-        } else {
-            0
-        };
-        let text = format!("{}{code}{}", " ".repeat(pad), " ".repeat(pad));
-        let cells = (text.chars().count() as u16).min(width);
-        (text, cells)
+        self.render_slab(&layout, buf, palette);
+        if let Some(FlashSpot::At(x, y)) = flash {
+            put(
+                buf,
+                x,
+                y,
+                8,
+                &Line::styled("copied ✓", palette.tone(Tone::Ok)),
+            );
+        }
+        if let (Some((qr_area, lines)), Some(code)) = (&layout.qr, state.code.as_deref()) {
+            render_qr(code, lines, *qr_area, buf, palette);
+        }
     }
 
     /// The code as a three-row slab of background colour (reverse video without colour). The
-    /// padding is spaces, so a triple-click copy picks up the code and nothing else.
-    fn render_code_slab(&self, layout: &LiveLayout, buf: &mut Buffer) {
-        let theme = self.theme;
-        let area = layout.text;
-        if self.state.code.is_none() {
-            if let Some(y) = layout.row(Slot::Slab(1)) {
-                let waiting = Line::styled("waiting for a code…", theme.dim);
-                buf.set_line(area.x, y, &waiting, area.width);
-            }
-            return;
-        }
-        let style = if self.state.key_confirmed {
-            theme.code_used
-        } else {
-            theme.code
-        };
-        let (text, width) = self.slab_text(area.width);
+    /// padding is spaces, so a triple-click copy picks up the code and nothing else. Once the
+    /// peer has joined the code no longer needs to shout, but by then this screen is gone.
+    fn render_slab(&self, layout: &WaitingLayout, buf: &mut Buffer, palette: &Palette) {
+        let style = palette.tone(Tone::Slab);
+        let text = slab_text(self.state, layout.text.width);
+        let blank = " ".repeat(text.chars().count());
         for &(slot, y) in &layout.rows {
             let Slot::Slab(index) = slot else { continue };
-            buf.set_style(Rect::new(area.x, y, width, 1), style);
-            if index == 1 {
-                buf.set_stringn(area.x, y, &text, usize::from(width), style);
-            }
+            let row = if index == 1 { &text } else { &blank };
+            put(
+                buf,
+                layout.text.x,
+                y,
+                layout.slab_width,
+                &Line::styled(row.clone(), style),
+            );
         }
     }
 
-    /// "copied ✓" for [`COPIED_FLASH`] after a copy: right of the code badge, or after the
-    /// command, or (when neither has room) on the copy-hint row.
-    fn render_flash(&self, layout: &LiveLayout, hints: [&Line<'_>; 2], buf: &mut Buffer) {
-        const FLASH: &str = "copied ✓";
-        let Some((target, at)) = self.state.copied else {
-            return;
-        };
+    /// Where "copied ✓" goes, while it shows: right of the badge or after the command, or in
+    /// the bottom border when neither has room.
+    fn flash_spot(&self, layout: &WaitingLayout) -> Option<FlashSpot> {
+        const FLASH_WIDTH: u16 = 8;
+        let (target, at) = self.state.copied?;
         if self.now.saturating_duration_since(at) >= COPIED_FLASH {
-            return;
+            return None;
         }
-        let area = layout.text;
-        let flash_width = FLASH.chars().count() as u16;
-        let fits = |x: u16| x + flash_width <= area.right();
+        let clickable = layout.clickable();
+        let fits = |x: u16| x + FLASH_WIDTH <= layout.text.right();
         let spot = match target {
-            CopyTarget::Code => layout
+            CopyTarget::Code => clickable
                 .code
                 .and_then(|slab| Some((slab.right() + 2, layout.row(Slot::Slab(1))?))),
-            CopyTarget::Command => layout.command.map(|command| {
-                let last = usize::from(command.height - 1);
-                (
-                    area.x + hints[last].width() as u16 + 2,
-                    command.y + command.height - 1,
-                )
+            CopyTarget::Command => clickable.command.map(|rows| {
+                let last = layout.command.len().saturating_sub(1);
+                let width = layout.command.get(last).map_or(0, Line::width) as u16;
+                (layout.text.x + width + 2, rows.bottom() - 1)
             }),
         };
-        if let Some((x, y)) = spot.filter(|&(x, _)| fits(x)) {
-            buf.set_string(x, y, FLASH, self.theme.ok);
-        } else if let Some(y) = layout.row(Slot::Footer) {
-            // No room beside it: the flash takes over the copy-hint row for its moment.
-            let blank = " ".repeat(usize::from(area.width));
-            buf.set_string(area.x, y, blank, Style::reset());
-            buf.set_string(area.x, y, FLASH, self.theme.ok);
-        }
+        Some(match spot.filter(|&(x, _)| fits(x)) {
+            Some((x, y)) => FlashSpot::At(x, y),
+            None => FlashSpot::Footer,
+        })
     }
 
-    /// `c copy code · y copy command · click to copy · shift-drag selects`, keeping what fits.
-    fn footer_line(&self, width: u16) -> Line<'static> {
-        let theme = self.theme;
-        let key = |key: &'static str, what: &'static str| {
-            vec![
-                Span::styled(key, theme.strong),
-                Span::styled(what, theme.dim),
-            ]
-        };
-        let mut segments = vec![key("c", " copy code"), key("y", " copy command")];
-        if self.state.mouse {
-            segments.push(vec![Span::styled("or click either", theme.dim)]);
-            segments.push(vec![Span::styled("shift-drag selects", theme.dim)]);
-        }
-        fit_segments(segments, Span::styled(" · ", theme.dim), width)
-    }
+    // ---- Transfer ----
 
-    /// The two rows under the code: what the peer should type (sending, before they join),
-    /// then the verifier (`--verify`) or a confirmation once they have. The second row is the
-    /// gap above the stepper and is only used when one row is too narrow.
-    fn hint_lines(&self, width: u16) -> [Line<'static>; 2] {
-        let theme = self.theme;
+    fn render_transfer(&self, area: Rect, buf: &mut Buffer, palette: &Palette) {
         let state = self.state;
-        let width = usize::from(width);
-        if state.key_confirmed {
-            return match state.verifier.as_deref().filter(|_| state.opts.verify) {
-                Some(verifier) => verifier_lines(verifier, width, theme),
-                None => [
-                    Line::from(vec![
-                        Span::styled("✓ ", theme.ok),
-                        Span::styled("connected, key confirmed", theme.dim),
-                    ]),
-                    Line::default(),
-                ],
-            };
-        }
-        let Some(command) = state.peer_command() else {
-            return [Line::default(), Line::default()];
+        let ramp = match state.transit {
+            Some(TransitPath::Relay { .. }) => Ramp::Relay,
+            _ => Ramp::Direct,
         };
-        let full = Line::from(vec![
-            Span::styled("On the other computer: ", theme.dim),
-            Span::styled(command.clone(), theme.strong),
-        ]);
-        if full.width() <= width {
-            return [full, Line::default()];
-        }
-        let lead = Line::styled("On the other computer, run:", theme.dim);
-        if command.chars().count() <= width {
-            return [lead, Line::styled(command, theme.strong)];
-        }
-        // Too narrow even for the command: point at the code slab rather than clip the code.
-        let code = state.code.as_deref().unwrap_or_default();
-        let short = command
-            .replace(code, "<code>")
-            .replace("<filename>", "<file>");
-        let mut spans = Vec::new();
-        for (index, part) in short.split("<code>").enumerate() {
-            if index > 0 {
-                spans.push(Span::styled("<code>", theme.dim));
-            }
-            spans.push(Span::styled(part.to_string(), theme.strong));
-        }
-        let short = Line::from(spans);
-        [lead, short]
-    }
+        let graph_palette = palette.with_ramp(ramp);
+        let stages = progress_stages(state);
+        let seconds = state.elapsed(self.now).as_secs_f64();
+        let width = area.width.saturating_sub(1);
+        let line = StageLine::new(&stages, *palette, seconds).fitted(width);
+        put(buf, area.x + 1, area.y, width, &line);
 
-    /// `✓ mailbox ─ ✓ peer ─ ⠹ transit ─ ○ transfer ─ ○ verified`, or just the glyphs and the
-    /// active label when that does not fit.
-    fn stepper_line(&self, width: u16) -> Line<'static> {
-        let theme = self.theme;
-        let current = self.state.current_step();
-        let failed = matches!(
-            self.state.outcome,
-            Some(Outcome::Failed(_) | Outcome::Interrupted | Outcome::Abandoned)
+        let (graph, below) = if area.width >= SIDE_BY_SIDE {
+            let graph_width = area.width - LINK_PANEL - 1;
+            let graph = Rect::new(area.x, area.y + 1, graph_width, GRAPH_ROWS_WIDE);
+            let link = Rect::new(graph.right() + 1, graph.y, LINK_PANEL, GRAPH_ROWS_WIDE);
+            self.render_link(link, buf, palette);
+            (graph, None)
+        } else {
+            let graph = Rect::new(area.x, area.y + 1, area.width, GRAPH_ROWS_NARROW);
+            (graph, Some(graph.bottom() + 1))
+        };
+        let title = GraphTitle::new(state, self.now, graph.width);
+        self.render_graph(graph, &title, buf, palette, &graph_palette);
+        let rate = title.rate_moved.as_deref();
+        self.render_gauge(
+            area.x,
+            graph.bottom(),
+            area.width,
+            rate,
+            buf,
+            palette,
+            &graph_palette,
         );
-        let spinner = spinner_frame(self.state.elapsed(self.now));
-        let marks: Vec<(Span<'static>, Step, bool)> = self
-            .state
-            .steps()
-            .iter()
-            .map(|&step| {
-                let (glyph, style, is_current) = match current {
-                    Some(active) if step == active && failed => ("✗", theme.error, true),
-                    Some(active) if step == active => (spinner, theme.active, true),
-                    Some(active) if step > active => ("○", theme.dim, false),
-                    _ => ("✓", theme.ok, false),
-                };
-                (Span::styled(glyph, style), step, is_current)
-            })
-            .collect();
-
-        let mut full = Vec::new();
-        for (index, (glyph, step, is_current)) in marks.iter().enumerate() {
-            if index > 0 {
-                full.push(Span::styled(" ─ ", theme.dim));
-            }
-            let label_style = if *is_current { glyph.style } else { theme.dim };
-            full.push(glyph.clone());
-            full.push(Span::styled(format!(" {}", step.label()), label_style));
+        if let Some(y) = below {
+            put(buf, area.x + 1, y, width, &self.link_line(palette, width));
         }
-        let full = Line::from(full);
-        if full.width() <= usize::from(width) {
-            return full;
-        }
-        let mut compact = Vec::new();
-        for (index, (glyph, _, _)) in marks.iter().enumerate() {
-            if index > 0 {
-                compact.push(Span::styled("─", theme.dim));
-            }
-            compact.push(glyph.clone());
-        }
-        if let Some((glyph, step, _)) = marks.iter().find(|(_, _, is_current)| *is_current) {
-            compact.push(Span::styled(format!("  {}", step.label()), glyph.style));
-        }
-        Line::from(compact)
     }
 
-    /// What is happening right now, in words, or the transit path once bytes are moving.
-    fn status_line(&self, width: u16) -> Line<'static> {
-        let theme = self.theme;
+    /// The throughput graph, titled with what is moving and the current speed, peak and
+    /// average in its bottom border. Before the first byte it says what it is waiting for.
+    fn render_graph(
+        &self,
+        area: Rect,
+        title: &GraphTitle,
+        buf: &mut Buffer,
+        palette: &Palette,
+        graph: &Palette,
+    ) {
         let state = self.state;
-        let sending = state.opts.role == Role::Send;
-        let phrase = match state.current_step() {
-            None => return transit_line(state, theme, true),
-            Some(Step::Mailbox) => match state.mailbox_url.as_deref() {
-                Some(url) => {
-                    let long = format!("Connecting to {}", server_name(url));
-                    if long.chars().count() <= usize::from(width) {
-                        long
-                    } else {
-                        "Connecting to the mailbox".to_string()
-                    }
-                }
-                None => "Starting".to_string(),
-            },
-            Some(Step::Peer) if sending => "Waiting for the receiver".to_string(),
-            Some(Step::Peer) => "Waiting for the sender".to_string(),
-            Some(Step::Transit) if sending && state.offer.is_some() => {
-                "Waiting for the receiver to accept".to_string()
-            }
-            Some(Step::Transit) => "Opening a transit connection".to_string(),
-            Some(Step::Transfer) if state.is_text() && sending => "Sending the message".to_string(),
-            Some(Step::Transfer) if state.is_text() => "Receiving the message".to_string(),
-            Some(Step::Transfer) => return transit_line(state, theme, true),
-            Some(Step::Verify) => {
-                let mut line = transit_line(state, theme, true);
-                line.push_span(Span::styled(" · checking sha256", theme.dim));
-                return line;
-            }
-        };
-        Line::styled(phrase, theme.text)
-    }
-
-    /// What is being transferred, or the server's message of the day before that is known.
-    fn offer_line(&self) -> Line<'static> {
-        let theme = self.theme;
-        let Some(kind) = self.state.offer.as_ref() else {
-            return match self.state.motd.as_deref() {
-                Some(motd) => Line::from(vec![
-                    Span::styled("Server says: ", theme.dim),
-                    Span::styled(printable(motd), theme.text),
-                ]),
-                None => Line::default(),
-            };
-        };
-        let arrow = match self.state.opts.role {
-            Role::Send => "↑ ",
-            Role::Receive => "↓ ",
-        };
-        let mut spans = vec![Span::styled(arrow, theme.dim)];
-        spans.extend(describe_offer(kind, theme));
-        Line::from(spans)
-    }
-
-    /// The progress bar and percentage; empty until the transfer has a size.
-    fn gauge_line(&self, width: u16) -> Line<'static> {
-        let theme = self.theme;
-        let progress = &self.state.progress;
-        let total = progress.total.max(offer_size(self.state.offer.as_ref()));
-        if self.state.is_text() || self.state.offer.is_none() || total == 0 {
-            return Line::default();
+        let progress = &state.progress;
+        let mut spans = vec![Span::styled(role_arrow(state), palette.tone(Tone::Accent))];
+        if let Some(name) = title.name.clone() {
+            spans.push(Span::styled(" · ", palette.tone(Tone::Dim)));
+            spans.push(Span::styled(name, palette.tone(Tone::Strong)));
         }
-        let fraction = (progress.done as f64 / total as f64).clamp(0.0, 1.0);
-        let percent = format!(" {:>3}%", (fraction * 100.0).floor() as u64);
-        let bar_width = usize::from(width).saturating_sub(percent.chars().count());
-        let filled = ((bar_width as f64) * fraction).floor() as usize;
-        Line::from(vec![
-            Span::styled("█".repeat(filled), theme.bar_done),
-            Span::styled("░".repeat(bar_width - filled), theme.bar_todo),
-            Span::styled(percent, theme.strong),
-        ])
-    }
-
-    /// `5.5 MiB / 12.3 MiB · 2.9 MiB/s · ETA 0:02`, dropping the least important parts first
-    /// when the line would not fit.
-    fn stats_line(&self, width: u16) -> Line<'static> {
-        let theme = self.theme;
-        let progress = &self.state.progress;
-        if progress.started.is_none() || self.state.is_text() {
-            return Line::default();
+        let mut panel = Panel::new(*palette).title(Line::from(spans));
+        if let Some(rate) = title.rate.clone() {
+            panel = panel.title_right(Span::styled(rate, palette.tone(Tone::Strong)));
         }
-        let rate = progress.meter.rate(self.now);
-        let mut segments = vec![vec![
-            Span::styled(format_bytes(progress.done), theme.strong),
-            Span::styled(format!(" / {}", format_bytes(progress.total)), theme.dim),
-        ]];
-        if let Some(rate) = rate {
-            segments.push(vec![Span::styled(format_rate(rate), theme.text)]);
+        let room = usize::from(area.width).saturating_sub(BORDER_LABEL_COST);
+        if let Some(footer) = self.graph_footer(room) {
+            panel = panel.footer(Span::styled(footer, palette.tone(Tone::Dim)));
         }
-        if let Some(left) = eta(progress.done, progress.total, rate) {
-            segments.push(vec![
-                Span::styled("ETA ", theme.dim),
-                Span::styled(format_clock(left), theme.text),
+        panel.render(area, buf);
+        let inner = Panel::inner(area);
+        if progress.started.is_none() {
+            let phrase = status_phrase(state, inner.width);
+            let seconds = state.elapsed(self.now).as_secs_f64();
+            let line = Line::from(vec![
+                Span::styled(spinner_frame(seconds), palette.tone(Tone::Active)),
+                Span::styled(format!(" {phrase}"), palette.tone(Tone::Dim)),
             ]);
+            let y = inner.y + inner.height.saturating_sub(1) / 2;
+            put(buf, inner.x + 1, y, inner.width.saturating_sub(1), &line);
+            return;
         }
-        fit_segments(segments, Span::styled(" · ", theme.dim), width)
+        let samples = progress.history.samples();
+        // Headroom above the peak so the graph never pins to the border.
+        let scale = progress.history.peak() * 1.15;
+        BrailleGraph::new(&samples, scale, *graph).render(inner, buf);
+    }
+
+    /// `peak 10.5 MiB/s · avg 9.8 MiB/s` (or just the average) in at most `room` cells, once
+    /// there is something to report.
+    fn graph_footer(&self, room: usize) -> Option<String> {
+        let state = self.state;
+        let peak = state.progress.history.peak();
+        let average = state.average_speed(self.now)?;
+        let both = format!("peak {} · avg {}", format_rate(peak), format_rate(average));
+        let average = format!("avg {}", format_rate(average));
+        [both, average]
+            .into_iter()
+            .skip(usize::from(peak <= 0.0))
+            .find(|text| text.chars().count() <= room)
+    }
+
+    /// The link panel: path, peer (or relay), code, verifier (or key), mailbox.
+    fn render_link(&self, area: Rect, buf: &mut Buffer, palette: &Palette) {
+        let state = self.state;
+        Panel::new(*palette)
+            .title(Span::styled("link", palette.tone(Tone::Accent)))
+            .title_right(Span::styled(
+                format_clock(state.elapsed(self.now)),
+                palette.tone(Tone::Dim),
+            ))
+            .render(area, buf);
+        let inner = Panel::inner(area);
+        let dim = |text: String| vec![Span::styled(text, palette.tone(Tone::Dim))];
+        let (peer_label, peer) = match &state.transit {
+            Some(TransitPath::Direct { peer }) => ("peer", peer.to_string()),
+            Some(TransitPath::Relay { relay }) => ("via", printable(relay)),
+            None => ("peer", "—".to_string()),
+        };
+        let peer_tone = if state.transit.is_some() {
+            Tone::Text
+        } else {
+            Tone::Dim
+        };
+        let rows = [
+            key_value(palette, "path", self.path_spans(palette)),
+            key_value(
+                palette,
+                peer_label,
+                vec![Span::styled(peer, palette.tone(peer_tone))],
+            ),
+            key_value(palette, "code", dim(state.code.clone().unwrap_or_default())),
+            self.key_row(palette),
+            key_value(
+                palette,
+                "mailbox",
+                dim(state
+                    .mailbox_url
+                    .as_deref()
+                    .map(server_name)
+                    .unwrap_or("—")
+                    .to_string()),
+            ),
+        ];
+        let width = inner.width.saturating_sub(1);
+        for (y, line) in (inner.y..inner.bottom()).zip(rows) {
+            put(buf, inner.x + 1, y, width, &line);
+        }
+    }
+
+    /// `⚡ direct` / `↻ relay`, or a spinner while transit is still being negotiated.
+    fn path_spans(&self, palette: &Palette) -> Vec<Span<'static>> {
+        let glyphs = self.state.opts.glyphs;
+        match self.state.transit {
+            Some(TransitPath::Direct { .. }) => vec![Span::styled(
+                format!("{} direct", glyphs.direct),
+                palette.tone(Tone::Direct),
+            )],
+            Some(TransitPath::Relay { .. }) => vec![Span::styled(
+                format!("{} relay", glyphs.relay),
+                palette.tone(Tone::Relay),
+            )],
+            None => {
+                let seconds = self.state.elapsed(self.now).as_secs_f64();
+                vec![
+                    Span::styled(spinner_frame(seconds), palette.tone(Tone::Active)),
+                    Span::styled(" connecting", palette.tone(Tone::Dim)),
+                ]
+            }
+        }
+    }
+
+    /// The verifier with `--verify` (shortened to fit: the full one is in the prompt that asks
+    /// about it), otherwise just that the key is confirmed.
+    fn key_row(&self, palette: &Palette) -> Line<'static> {
+        let state = self.state;
+        match state.verifier.as_deref().filter(|_| state.opts.verify) {
+            Some(verifier) => key_value(
+                palette,
+                "verifier",
+                vec![Span::styled(
+                    short_verifier(verifier),
+                    palette.tone(Tone::Text),
+                )],
+            ),
+            None => key_value(
+                palette,
+                "key",
+                vec![Span::styled("✓ confirmed", palette.tone(Tone::Ok))],
+            ),
+        }
+    }
+
+    /// The link panel squeezed onto one line, for the stacked layout.
+    fn link_line(&self, palette: &Palette, width: u16) -> Line<'static> {
+        let state = self.state;
+        let mut path = self.path_spans(palette);
+        match &state.transit {
+            Some(TransitPath::Direct { peer }) => {
+                path.push(Span::styled(format!(" {peer}"), palette.tone(Tone::Text)));
+            }
+            Some(TransitPath::Relay { relay }) => {
+                let relay = format!(" {}", printable(relay));
+                path.push(Span::styled(relay, palette.tone(Tone::Text)));
+            }
+            None => {}
+        }
+        let key = match state.verifier.as_deref().filter(|_| state.opts.verify) {
+            Some(verifier) => vec![
+                Span::styled("verifier ", palette.tone(Tone::Dim)),
+                Span::styled(short_verifier(verifier), palette.tone(Tone::Text)),
+            ],
+            None => vec![Span::styled("key ✓", palette.tone(Tone::Ok))],
+        };
+        fit_segments(vec![path, key], dot(palette), width)
+    }
+
+    /// `████████▌░░░░  41%  5.0 MiB / 12.0 MiB · ETA 0:01`, the numbers dropping their least
+    /// important parts first when the row is narrow.
+    #[allow(clippy::too_many_arguments)]
+    fn render_gauge(
+        &self,
+        x: u16,
+        y: u16,
+        width: u16,
+        rate: Option<&str>,
+        buf: &mut Buffer,
+        palette: &Palette,
+        graph: &Palette,
+    ) {
+        let state = self.state;
+        let progress = &state.progress;
+        let total = progress.total.max(offer_size(state.offer.as_ref()));
+        let ratio = if total == 0 {
+            0.0
+        } else {
+            (progress.done as f64 / total as f64).clamp(0.0, 1.0)
+        };
+        let percent = Span::styled(
+            format!("{:>4}%", (ratio * 100.0).floor() as u64),
+            palette.tone(Tone::Strong),
+        );
+        let amounts = (total > 0).then(|| {
+            Span::styled(
+                format!(
+                    "  {} / {}",
+                    format_bytes(progress.done),
+                    format_bytes(total)
+                ),
+                palette.tone(Tone::Dim),
+            )
+        });
+        let tail = if state.current_step() == Some(Step::Verify) {
+            Some("checking sha256".to_string())
+        } else {
+            let rate = progress.meter.rate(self.now);
+            eta(progress.done, progress.total, rate)
+                .map(|left| format!("ETA {}", format_clock(left)))
+        }
+        .map(|tail| Span::styled(format!(" · {tail}"), palette.tone(Tone::Dim)));
+
+        /// The gauge is not worth drawing narrower than this.
+        const MIN_GAUGE: u16 = 10;
+        // The current speed is here only when the graph's title had no room for it.
+        let rate = rate.map(|rate| Span::styled(format!(" · {rate}"), palette.tone(Tone::Text)));
+        let candidates = [
+            [Some(percent.clone()), amounts.clone(), rate, tail.clone()],
+            [Some(percent.clone()), amounts.clone(), tail, None],
+            [Some(percent.clone()), amounts, None, None],
+            [Some(percent), None, None, None],
+        ];
+        let inner = width.saturating_sub(1);
+        let stats = candidates
+            .into_iter()
+            .map(|spans| Line::from(spans.into_iter().flatten().collect::<Vec<_>>()))
+            .find(|line| line.width() as u16 + 2 + MIN_GAUGE <= inner)
+            .unwrap_or_default();
+        let stats_width = stats.width() as u16;
+        let gauge_width = inner.saturating_sub(stats_width + 2);
+        GradientGauge::new(ratio, *graph).render(Rect::new(x + 1, y, gauge_width, 1), buf);
+        put(buf, x + 1 + gauge_width + 1, y, stats_width + 1, &stats);
     }
 }
 
-// ---- Summary ----
+/// Cells a border label costs beyond its text: two of border kept at each corner, plus `┐ `
+/// and ` ┌` around the text (see `Panel`).
+const BORDER_LABEL_COST: usize = 8;
 
-/// The compact summary drawn in place of the live panel when the run ends. It is the last
-/// frame drawn, so it is what stays in the terminal's scrollback.
+/// What the graph panel's top border says. The name comes first: when the name and the
+/// current speed do not both fit, the speed moves down to the gauge row, and a name too long
+/// even alone is shortened in the middle (keeping its extension).
+struct GraphTitle {
+    /// The file or folder name, possibly shortened; `None` before the offer or when there is
+    /// no room for even a few characters of it.
+    name: Option<String>,
+    /// The current speed, when it fits in the title.
+    rate: Option<String>,
+    /// The current speed, when it did not fit and the gauge row shows it instead.
+    rate_moved: Option<String>,
+}
+
+impl GraphTitle {
+    fn new(state: &TuiState, now: Instant, width: u16) -> Self {
+        /// Fewer characters than this of a name say nothing.
+        const MIN_NAME: usize = 4;
+        let rate = state.progress.meter.rate(now).map(format_rate);
+        let width = usize::from(width);
+        let left = role_arrow(state).chars().count() + BORDER_LABEL_COST;
+        let right = rate
+            .as_ref()
+            .map_or(0, |r| r.chars().count() + BORDER_LABEL_COST - 4);
+        let Some(name) = state.offer.as_ref().map(offer_name) else {
+            return Self::split(None, rate, left + right < width);
+        };
+        let with_name = left + " · ".len() + name.chars().count();
+        if with_name + right < width {
+            return Self::split(Some(name), rate, true);
+        }
+        let room = width.saturating_sub(left + " · ".len());
+        let name = (room >= MIN_NAME).then(|| ellipsize(&name, room));
+        Self::split(name, rate, false)
+    }
+
+    fn split(name: Option<String>, rate: Option<String>, rate_fits: bool) -> Self {
+        let (rate, rate_moved) = if rate_fits {
+            (rate, None)
+        } else {
+            (None, rate)
+        };
+        Self {
+            name,
+            rate,
+            rate_moved,
+        }
+    }
+}
+
+/// Where the copy flash is drawn this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlashSpot {
+    /// At this cell, beside what was copied.
+    At(u16, u16),
+    /// In place of the copy hint in the bottom border.
+    Footer,
+}
+
+// ---- Waiting layout ----
+
+/// What one row of the waiting screen's text column holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// Breathing room; the first thing dropped when the viewport is short.
+    Air,
+    /// One of the code slab's three rows (0 is the top).
+    Slab(u16),
+    /// "On the other computer:".
+    Label,
+    /// A row of the command the peer should type (it may need two).
+    Command(u16),
+    /// `✓ mailbox ── ⠋ waiting for the receiver`.
+    Stage,
+    /// The server's message of the day, when it sent one.
+    Motd,
+}
+
+/// Where everything on the waiting screen goes, for one area.
+struct WaitingLayout {
+    /// The text column (left of the QR, inside the border and padding).
+    text: Rect,
+    /// Each row's content and its absolute row.
+    rows: Vec<(Slot, u16)>,
+    /// The badge's width in cells.
+    slab_width: u16,
+    /// The command for the peer, fitted to the column: one or two rows.
+    command: Vec<Line<'static>>,
+    /// The QR code and its rows, when it fits.
+    qr: Option<(Rect, Vec<String>)>,
+    /// The copy hint for the bottom border, when copying is on offer.
+    footer: Option<Line<'static>>,
+}
+
+impl WaitingLayout {
+    fn new(state: &TuiState, area: Rect, palette: &Palette) -> Self {
+        let inner = Panel::inner(area);
+        let pad = if inner.width >= 40 { 2 } else { 1 };
+        let qr = waiting_qr(state, inner, pad);
+        let text_x = inner.x + pad;
+        let text_width = match &qr {
+            Some((qr_area, _)) => qr_area.x.saturating_sub(text_x + 1),
+            None => inner.width.saturating_sub(2 * pad),
+        };
+        let command = command_lines(state, text_width, palette);
+        let slots = waiting_slots(state, command.len(), inner.height);
+        let spare = inner.height.saturating_sub(slots.len() as u16);
+        let top = inner.y + if qr.is_some() { spare / 2 } else { 0 };
+        let rows = slots.into_iter().zip(top..).collect();
+        let slab_width = (slab_text(state, text_width).chars().count() as u16).min(text_width);
+        Self {
+            text: Rect::new(text_x, inner.y, text_width, inner.height),
+            rows,
+            slab_width,
+            command,
+            qr,
+            footer: copy_hint(state, area.width.saturating_sub(6), palette),
+        }
+    }
+
+    fn row(&self, slot: Slot) -> Option<u16> {
+        self.rows.iter().find(|(s, _)| *s == slot).map(|(_, y)| *y)
+    }
+
+    /// The badge and the command rows, as far as they are on screen and copyable.
+    fn clickable(&self) -> LiveLayout {
+        let slab_rows: Vec<u16> = self
+            .rows
+            .iter()
+            .filter(|(slot, _)| matches!(slot, Slot::Slab(_)))
+            .map(|(_, y)| *y)
+            .collect();
+        let code = slab_rows
+            .first()
+            .map(|&top| Rect::new(self.text.x, top, self.slab_width, slab_rows.len() as u16));
+        let command_rows: Vec<u16> = self
+            .rows
+            .iter()
+            .filter(|(slot, _)| matches!(slot, Slot::Command(_)))
+            .map(|(_, y)| *y)
+            .collect();
+        let command = command_rows
+            .first()
+            .map(|&top| Rect::new(self.text.x, top, self.text.width, command_rows.len() as u16));
+        LiveLayout {
+            code,
+            command,
+            qr: self.qr.as_ref().map(|(rect, _)| *rect),
+        }
+    }
+}
+
+/// The waiting screen's rows top to bottom, fitted to `height`: air is dropped first (above
+/// the stage line, then above the label, then under the border), and only then is content
+/// clipped from the bottom.
+fn waiting_slots(state: &TuiState, command_rows: usize, height: u16) -> Vec<Slot> {
+    use Slot::*;
+    // (slot, drop rank): rank 0 is content; higher ranks survive longer.
+    let mut rows = vec![(Air, 3), (Slab(0), 0), (Slab(1), 0), (Slab(2), 0), (Air, 2)];
+    if command_rows > 0 {
+        rows.push((Label, 0));
+        rows.extend((0..command_rows as u16).map(|row| (Command(row), 0)));
+    }
+    rows.extend([(Air, 1), (Stage, 0)]);
+    if state.motd.is_some() {
+        rows.push((Motd, 0));
+    }
+    for rank in 1..=3 {
+        if rows.len() <= usize::from(height) {
+            break;
+        }
+        rows.retain(|&(_, r)| r != rank);
+    }
+    rows.truncate(usize::from(height));
+    rows.into_iter().map(|(slot, _)| slot).collect()
+}
+
+/// The waiting screen's height at `width`: its text rows, or the QR's if taller, plus border.
+fn waiting_height(state: &TuiState, width: u16) -> u16 {
+    let area = Rect::new(0, 0, width, u16::MAX / 2);
+    let inner = Panel::inner(area);
+    let pad = if inner.width >= 40 { 2 } else { 1 };
+    let qr_rows = waiting_qr(state, inner, pad).map_or(0, |(rect, _)| rect.height);
+    let text_width = inner.width.saturating_sub(2 * pad);
+    let command = command_lines(state, text_width, &mono()).len();
+    let text_rows = waiting_slots(state, command, u16::MAX).len() as u16;
+    text_rows.max(qr_rows) + 2
+}
+
+/// The QR for the code against the panel's right edge (one cell of margin), when `--qr` asks
+/// for it, the code has one, and both it and a usable text column fit in `inner`. A QR that
+/// would be clipped is not drawn: half a QR code does not scan.
+fn waiting_qr(state: &TuiState, inner: Rect, pad: u16) -> Option<(Rect, Vec<String>)> {
+    let code = state.code.as_deref().filter(|_| state.opts.shows_qr())?;
+    let lines = qr_lines(code)?;
+    let width = lines.first().map_or(0, |line| line.chars().count()) as u16;
+    let height = lines.len() as u16;
+    let room = inner.width.saturating_sub(pad + 1);
+    if room < WAITING_TEXT + 1 + width || inner.height < height {
+        return None;
+    }
+    let rect = Rect::new(
+        inner.right() - 1 - width,
+        inner.y + (inner.height - height) / 2,
+        width,
+        height,
+    );
+    Some((rect, lines))
+}
+
+/// The code with three cells of slab either side (none when the column is too narrow for
+/// them).
+fn slab_text(state: &TuiState, width: u16) -> String {
+    /// Columns of slab either side of the code.
+    const PAD: usize = 3;
+    let code = state.code.as_deref().unwrap_or_default();
+    let pad = if code.chars().count() + PAD * 2 <= usize::from(width) {
+        PAD
+    } else {
+        0
+    };
+    format!("{}{code}{}", " ".repeat(pad), " ".repeat(pad))
+}
+
+/// The command the peer should type, as it fits `width`: whole on one row; else broken before
+/// the code onto two; else with `<code>` standing in for the code (which is on the badge right
+/// above it), on one row or two. Nothing when there is nobody to instruct.
+fn command_lines(state: &TuiState, width: u16, palette: &Palette) -> Vec<Line<'static>> {
+    let Some(command) = state.peer_command() else {
+        return Vec::new();
+    };
+    let code = state.code.as_deref().unwrap_or_default();
+    let text = palette.tone(Tone::Text);
+    let width = usize::from(width);
+    // No code in the command (`wormhole receive -0`): nothing to emphasise or stand in for.
+    let Some((before, after)) = command.split_once(code).filter(|_| !code.is_empty()) else {
+        return wrap_words(&command, width)
+            .into_iter()
+            .map(|row| Line::styled(row, text))
+            .collect();
+    };
+    let short_after = after.replace("<filename>", "<file>");
+    let forms = [
+        (
+            Span::styled(code.to_string(), palette.tone(Tone::Strong)),
+            after,
+        ),
+        (
+            Span::styled("<code>", palette.tone(Tone::Dim)),
+            short_after.as_str(),
+        ),
+    ];
+    for (code_span, after) in &forms {
+        let one = Line::from(vec![
+            Span::styled(before.to_string(), text),
+            code_span.clone(),
+            Span::styled(after.to_string(), text),
+        ]);
+        if one.width() <= width {
+            return vec![one];
+        }
+        let first = Line::styled(before.trim_end().to_string(), text);
+        let second = Line::from(vec![
+            code_span.clone(),
+            Span::styled(after.to_string(), text),
+        ]);
+        if first.width() <= width && second.width() <= width {
+            return vec![first, second];
+        }
+    }
+    let first = Line::styled(before.trim_end().to_string(), text);
+    let second = Line::from(vec![
+        forms[1].0.clone(),
+        Span::styled(short_after.clone(), text),
+    ]);
+    vec![first, second]
+}
+
+/// `text` broken between words into rows of at most `width` (a word longer than that gets a
+/// row of its own and is clipped when drawn).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match rows.last_mut() {
+            Some(row) if row.chars().count() + 1 + word.chars().count() <= width => {
+                row.push(' ');
+                row.push_str(word);
+            }
+            _ => rows.push(word.to_string()),
+        }
+    }
+    rows
+}
+
+/// `c copy code · y copy command · or click either` (or as much as fits `width`), while the
+/// panel offers copying.
+fn copy_hint(state: &TuiState, width: u16, palette: &Palette) -> Option<Line<'static>> {
+    if !state.offers_copy() {
+        return None;
+    }
+    let key = |key: &'static str, what: &'static str| {
+        vec![
+            Span::styled(key, palette.tone(Tone::Strong)),
+            Span::styled(what, palette.tone(Tone::Dim)),
+        ]
+    };
+    let mut long = vec![key("c", " copy code"), key("y", " copy command")];
+    if state.mouse {
+        long.push(vec![Span::styled(
+            "or click either",
+            palette.tone(Tone::Dim),
+        )]);
+    }
+    let short = vec![key("c", " code"), key("y", " command")];
+    let separator = || Span::styled(" · ", palette.tone(Tone::Dim));
+    let long = fit_segments(long, separator(), width);
+    if long.width() > 0 && long.spans.len() >= 4 {
+        return Some(long);
+    }
+    Some(fit_segments(short, separator(), width))
+}
+
+// ---- Status panel ----
+
+/// The status panel's rows: the stage line, what is happening, and what is being sent and
+/// the server's message when known.
+fn status_lines(
+    state: &TuiState,
+    now: Instant,
+    width: u16,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let stages = progress_stages(state);
+    let seconds = state.elapsed(now).as_secs_f64();
+    let stage_line = StageLine::new(&stages, *palette, seconds).fitted(width);
+    let mut lines = vec![stage_line_owned(stage_line)];
+    let phrase = status_phrase(state, width);
+    let mut status = vec![Span::styled(phrase, palette.tone(Tone::Text))];
+    let receiver_waiting = state.opts.role == Role::Receive && state.waiting_for_peer();
+    if let (true, Some(code)) = (receiver_waiting, state.code.as_deref()) {
+        status = vec![
+            Span::styled("code ", palette.tone(Tone::Dim)),
+            Span::styled(code.to_string(), palette.tone(Tone::Strong)),
+            Span::styled(" · waiting for the sender", palette.tone(Tone::Dim)),
+        ];
+    }
+    lines.push(Line::from(status));
+    if let Some(kind) = state.offer.as_ref() {
+        let mut spans = vec![Span::styled(
+            format!("{} ", role_arrow(state)),
+            palette.tone(Tone::Dim),
+        )];
+        spans.extend(describe_offer(kind, palette));
+        lines.push(Line::from(spans));
+    }
+    if state.motd.is_some() {
+        lines.push(motd_line(state, palette));
+    }
+    lines
+}
+
+/// A stage line with its borrowed labels made owned, so it can outlive the stages.
+fn stage_line_owned(line: Line<'_>) -> Line<'static> {
+    Line::from(
+        line.spans
+            .into_iter()
+            .map(|span| Span::styled(span.content.into_owned(), span.style))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// What is happening right now, in a few words.
+fn status_phrase(state: &TuiState, width: u16) -> String {
+    let sending = state.opts.role == Role::Send;
+    match state.current_step() {
+        None => "Done".to_string(),
+        Some(Step::Mailbox) => match state.mailbox_url.as_deref() {
+            Some(url) => {
+                let long = format!("Connecting to {}", server_name(url));
+                if long.chars().count() <= usize::from(width) {
+                    long
+                } else {
+                    "Connecting to the mailbox".to_string()
+                }
+            }
+            None => "Starting".to_string(),
+        },
+        Some(Step::Peer) if sending => "Waiting for the receiver".to_string(),
+        Some(Step::Peer) => "Waiting for the sender".to_string(),
+        Some(Step::Transit) if sending && state.offer.is_some() => {
+            "waiting for the receiver to accept".to_string()
+        }
+        Some(Step::Transit) => "opening a transit connection".to_string(),
+        Some(Step::Transfer) if state.is_text() && sending => "Sending the message".to_string(),
+        Some(Step::Transfer) if state.is_text() => "Receiving the message".to_string(),
+        Some(Step::Transfer) => "transferring".to_string(),
+        Some(Step::Verify) => "checking sha256".to_string(),
+    }
+}
+
+/// `Server says: …`.
+fn motd_line(state: &TuiState, palette: &Palette) -> Line<'static> {
+    let motd = state.motd.as_deref().unwrap_or_default();
+    Line::from(vec![
+        Span::styled("Server says: ", palette.tone(Tone::Dim)),
+        Span::styled(printable(motd), palette.tone(Tone::Text)),
+    ])
+}
+
+/// The steps for this transfer and how far each has got. Transit is named after the path
+/// once it is up (`⚡ direct`, `↻ relay`), so the path is visible at a glance; the step where
+/// a failed run stopped is marked `✗`.
+fn progress_stages(state: &TuiState) -> Vec<Stage<'static>> {
+    let current = state.current_step();
+    let failed = matches!(
+        state.outcome,
+        Some(Outcome::Failed(_) | Outcome::Interrupted | Outcome::Abandoned)
+    );
+    let glyphs = state.opts.glyphs;
+    state
+        .steps()
+        .iter()
+        .map(|&step| {
+            let progress = match current {
+                Some(active) if step == active && failed => StageState::Failed,
+                Some(active) if step == active => StageState::Active,
+                Some(active) if step > active => StageState::Pending,
+                _ => StageState::Done,
+            };
+            match (step, &state.transit) {
+                (Step::Transit, Some(TransitPath::Direct { .. })) => {
+                    Stage::new("direct", progress).with_done_glyph(glyphs.direct, Tone::Direct)
+                }
+                (Step::Transit, Some(TransitPath::Relay { .. })) => {
+                    Stage::new("relay", progress).with_done_glyph(glyphs.relay, Tone::Relay)
+                }
+                _ => Stage::new(step.label(), progress),
+            }
+        })
+        .collect()
+}
+
+// ---- The card left in scrollback ----
+
+/// The end-of-run card drawn in place of the live screen. It is the last frame drawn, so it is
+/// what stays in the terminal's scrollback.
 pub struct SummaryView<'a> {
     /// The finished state.
     pub state: &'a TuiState,
-    /// The styles to draw it with.
-    pub theme: &'a Theme,
     /// The instant to draw it at (used only if the state has no finish time).
     pub now: Instant,
 }
 
 impl Widget for SummaryView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let width = area.width;
-        let lines = match self.state.outcome.as_ref() {
-            Some(Outcome::Done { saved_to, sha256 }) => {
-                self.success_lines(saved_to.as_deref(), sha256.as_deref(), width)
-            }
-            Some(Outcome::Failed(message)) => self.failure_lines(message, width),
-            Some(Outcome::Interrupted) => self.failure_lines("Interrupted.", width),
-            Some(Outcome::Abandoned) => {
-                self.failure_lines("The transfer stopped without saying why.", width)
-            }
-            None => Vec::new(),
-        };
-        // Lines are already broken at phrase boundaries; this only catches a single phrase
-        // wider than the terminal (a long path or file name).
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .render(area, buf);
+        let area = frame(area.intersection(buf.area));
+        let palette = self.state.opts.palette();
+        let card = Card::for_state(self.state, self.now, area.width, &palette);
+        let mut panel = Panel::new(palette)
+            .tone(card.tone)
+            .title(card.title.clone())
+            .title_right(Span::styled(
+                format_clock(self.state.elapsed(self.now)),
+                palette.tone(Tone::Dim),
+            ));
+        if let Some(footer) = card.footer.clone() {
+            panel = panel.footer(footer);
+        }
+        let height = (card.lines.len() as u16 + u16::from(card.sparkline) + 2).min(area.height);
+        let area = Rect { height, ..area };
+        panel.render(area, buf);
+        let inner = Panel::inner(area);
+        let (x, width) = (inner.x + 1, inner.width.saturating_sub(2));
+        for (y, line) in (inner.y..inner.bottom()).zip(&card.lines) {
+            put(buf, x, y, width, line);
+        }
+        if card.sparkline {
+            let y = inner.y + card.lines.len() as u16;
+            self.render_sparkline(Rect::new(x, y, width, 1), buf, &palette);
+        }
     }
 }
 
 impl SummaryView<'_> {
-    /// `✓ Sent report.pdf · 12.3 MiB`, then the details (time, average speed, transit path,
-    /// verified digest) broken between phrases to fit, then where it was saved.
-    fn success_lines(
-        &self,
-        saved_to: Option<&std::path::Path>,
-        sha256: Option<&str>,
-        width: u16,
-    ) -> Vec<Line<'static>> {
-        let theme = self.theme;
-        let state = self.state;
-        let verb = match state.opts.role {
-            Role::Send => "Sent ",
-            Role::Receive => "Received ",
+    /// The whole transfer's throughput squeezed into one row: what the run looked like, kept in
+    /// scrollback.
+    fn render_sparkline(&self, row: Rect, buf: &mut Buffer, palette: &Palette) {
+        let samples = resample(
+            &self.state.progress.history.samples(),
+            usize::from(row.width) * 2,
+        );
+        let peak = samples.iter().copied().fold(0.0, f64::max);
+        let ramp = match self.state.transit {
+            Some(TransitPath::Relay { .. }) => Ramp::Relay,
+            _ => Ramp::Direct,
         };
-        let mut headline = vec![Span::styled("✓ ", theme.ok), Span::styled(verb, theme.ok)];
-        if let Some(kind) = state.offer.as_ref() {
-            headline.extend(describe_offer(kind, theme));
-        }
-        let mut lines = vec![Line::from(headline)];
-
-        let mut details: Vec<Vec<Span<'static>>> = Vec::new();
-        if let Some(duration) = state.transfer_duration(self.now) {
-            details.push(vec![Span::styled(format_duration(duration), theme.text)]);
-            if let Some(speed) = average_speed(state.progress.done, duration) {
-                details.push(vec![Span::styled(
-                    format!("{} avg", format_rate(speed)),
-                    theme.text,
-                )]);
-            }
-        }
-        if state.transit.is_some() {
-            // The address alone: Python's `->relay:tcp:` form is for the live view, and would
-            // only make the summary wrap.
-            details.push(transit_line(state, theme, false).spans);
-        }
-        if let Some(digest) = sha256 {
-            details.push(vec![
-                Span::styled("sha256 ", theme.dim),
-                Span::styled(short_digest(digest), theme.text),
-                Span::styled(" ✓", theme.ok),
-            ]);
-        }
-        lines.extend(wrap_segments(
-            details,
-            Span::styled(" · ", theme.dim),
-            width,
-            "  ",
-        ));
-        if let Some(path) = saved_to {
-            let path = Span::styled(printable(&path.display().to_string()), theme.strong);
-            let label = vec![Span::styled("saved to", theme.dim)];
-            lines.extend(wrap_segments(
-                vec![label, vec![path]],
-                Span::raw(" "),
-                width,
-                "  ",
-            ));
-        }
-        lines
-    }
-
-    /// The failure in red (one line per line of the message, without the `ERROR:` prefix
-    /// the plain renderer keeps for Python's sake), then where and when it stopped.
-    fn failure_lines(&self, message: &str, width: u16) -> Vec<Line<'static>> {
-        let theme = self.theme;
-        let state = self.state;
-        let message = message.trim();
-        let message = message
-            .strip_prefix("ERROR:")
-            .map_or(message, str::trim_start);
-        // Python breaks its messages for an 80-column terminal; rejoin and wrap for this one,
-        // between words, with continuation lines indented under the first.
-        let words: Vec<Vec<Span<'static>>> = message
-            .split_whitespace()
-            .map(|word| vec![Span::styled(printable(word), theme.error)])
-            .collect();
-        let mut lines = wrap_segments(words, Span::raw(" "), width, "  ");
-        if let Some(first) = lines.first_mut() {
-            first.spans[0] = Span::styled("✗ ", theme.error);
-        }
-        let mut context = format!("  after {}", format_clock(state.elapsed(self.now)));
-        if let Some(step) = state.current_step() {
-            context = format!("  stopped at {} {}", step.label(), context.trim_start());
-        }
-        lines.push(Line::styled(context, theme.dim));
-        lines
+        BrailleGraph::new(&samples, peak, palette.with_ramp(ramp))
+            .color_by(ColorBy::Value)
+            .render(row, buf);
     }
 }
 
-/// How many rows of `area` the summary actually used: its rendered lines, counted from the
-/// buffer so word wrapping is accounted for exactly as ratatui did it. The caller parks the
-/// cursor below this row so the shell prompt follows the summary without a gap.
+/// What the end-of-run card says, laid out for one width.
+struct Card {
+    title: Line<'static>,
+    tone: Tone,
+    lines: Vec<Line<'static>>,
+    footer: Option<Line<'static>>,
+    /// Whether a sparkline row follows the lines.
+    sparkline: bool,
+}
+
+impl Card {
+    fn for_state(state: &TuiState, now: Instant, width: u16, palette: &Palette) -> Self {
+        let text_width = width.saturating_sub(4);
+        match state.outcome.as_ref() {
+            Some(Outcome::Done { saved_to, sha256 }) => done_card(
+                state,
+                now,
+                saved_to.as_deref(),
+                sha256.as_deref(),
+                text_width,
+                palette,
+            ),
+            Some(Outcome::Failed(message)) => {
+                failed_card(state, "failed", message, text_width, palette)
+            }
+            Some(Outcome::Interrupted) => {
+                failed_card(state, "interrupted", "Interrupted.", text_width, palette)
+            }
+            Some(Outcome::Abandoned) | None => failed_card(
+                state,
+                "stopped",
+                "The transfer stopped without saying why.",
+                text_width,
+                palette,
+            ),
+        }
+    }
+}
+
+/// `report.pdf · 12.0 MiB  1.2 s · avg 10.0 MiB/s · peak 10.5 MiB/s`, then the path and the
+/// verified digest, then where it was saved, each broken between phrases to fit `width`.
+fn done_card(
+    state: &TuiState,
+    now: Instant,
+    saved_to: Option<&std::path::Path>,
+    sha256: Option<&str>,
+    width: u16,
+    palette: &Palette,
+) -> Card {
+    let verb = match state.opts.role {
+        Role::Send => "✓ sent",
+        Role::Receive => "✓ received",
+    };
+    let what = state
+        .offer
+        .as_ref()
+        .map(|kind| describe_offer(kind, palette))
+        .unwrap_or_default();
+    let speed = speed_parts(state, now);
+    let mut lines = Vec::new();
+    let mut joined = Line::from(what.clone());
+    if !speed.is_empty() {
+        let text = format!("  {}", speed.join(" · "));
+        joined.push_span(Span::styled(text, palette.tone(Tone::Dim)));
+    }
+    if joined.width() <= usize::from(width) || speed.is_empty() {
+        lines.push(joined);
+    } else {
+        lines.push(Line::from(what));
+        let segments = speed
+            .into_iter()
+            .map(|part| vec![Span::styled(part, palette.tone(Tone::Dim))])
+            .collect();
+        lines.extend(wrap_segments(segments, dot(palette), width));
+    }
+
+    let mut details: Vec<Vec<Span<'static>>> = Vec::new();
+    if let Some(path) = path_segment(state, palette) {
+        details.push(path);
+    }
+    if let Some(digest) = sha256 {
+        let digest = if width >= SIDE_BY_SIDE {
+            short_verifier(digest)
+        } else {
+            short_digest(digest)
+        };
+        details.push(vec![
+            Span::styled("sha256 ", palette.tone(Tone::Dim)),
+            Span::styled(digest, palette.tone(Tone::Text)),
+            Span::styled(" ✓", palette.tone(Tone::Ok)),
+        ]);
+    }
+    lines.extend(wrap_segments(details, dot(palette), width));
+    if let Some(path) = saved_to {
+        let path = Span::styled(
+            printable(&path.display().to_string()),
+            palette.tone(Tone::Strong),
+        );
+        let label = vec![Span::styled("saved to", palette.tone(Tone::Dim))];
+        lines.extend(wrap_segments(
+            vec![label, vec![path]],
+            Span::raw(" "),
+            width,
+        ));
+    }
+    Card {
+        title: Line::styled(verb, palette.tone(Tone::Ok)),
+        tone: Tone::Ok,
+        lines,
+        footer: None,
+        sparkline: !state.progress.history.samples().is_empty(),
+    }
+}
+
+/// `1.2s`, `avg 10.0 MiB/s`, `peak 10.5 MiB/s`: as much as is known.
+fn speed_parts(state: &TuiState, now: Instant) -> Vec<String> {
+    /// Shorter than this, a duration (and any speed over it) is noise: `0.0s`.
+    const MIN_MEASURABLE: Duration = Duration::from_millis(100);
+    let Some(duration) = state
+        .transfer_duration(now)
+        .filter(|d| *d >= MIN_MEASURABLE)
+    else {
+        return Vec::new();
+    };
+    let mut parts = vec![format_duration(duration)];
+    if let Some(speed) = state.average_speed(now) {
+        parts.push(format!("avg {}", format_rate(speed)));
+    }
+    let peak = state.progress.history.peak();
+    if peak > 0.0 {
+        parts.push(format!("peak {}", format_rate(peak)));
+    }
+    parts
+}
+
+/// `⚡ direct 192.168.1.20:52144` / `↻ relay transit.magic-wormhole.io:4001`.
+fn path_segment(state: &TuiState, palette: &Palette) -> Option<Vec<Span<'static>>> {
+    let glyphs = state.opts.glyphs;
+    let (label, tone, address) = match state.transit.as_ref()? {
+        TransitPath::Direct { peer } => (
+            format!("{} direct ", glyphs.direct),
+            Tone::Direct,
+            peer.to_string(),
+        ),
+        TransitPath::Relay { relay } => (
+            format!("{} relay ", glyphs.relay),
+            Tone::Relay,
+            printable(relay),
+        ),
+    };
+    Some(vec![
+        Span::styled(label, palette.tone(tone)),
+        Span::styled(address, palette.tone(Tone::Text)),
+    ])
+}
+
+/// The failure in words (without the `ERROR:` prefix the plain renderer keeps for Python's
+/// sake), a blank row, then the stage line stopped where it failed; the footer says what had
+/// moved by then.
+fn failed_card(
+    state: &TuiState,
+    headline: &str,
+    message: &str,
+    width: u16,
+    palette: &Palette,
+) -> Card {
+    let message = message.trim();
+    let message = message
+        .strip_prefix("ERROR:")
+        .map_or(message, str::trim_start);
+    // Python breaks its messages for an 80-column terminal; rejoin and wrap for this one.
+    let words: Vec<Vec<Span<'static>>> = message
+        .split_whitespace()
+        .map(|word| vec![Span::styled(printable(word), palette.tone(Tone::Text))])
+        .collect();
+    let mut lines = wrap_segments(words, Span::raw(" "), width);
+    lines.push(Line::default());
+    let stages = progress_stages(state);
+    let stage_line = StageLine::new(&stages, *palette, 0.0).fitted(width);
+    lines.push(stage_line_owned(stage_line));
+    let progress = &state.progress;
+    let footer = if state.is_text() {
+        None
+    } else if progress.started.is_some() && progress.total > 0 {
+        let percent = (progress.done as f64 / progress.total as f64 * 100.0).floor();
+        Some(format!(
+            "stopped at {percent}% · {} of {}",
+            format_bytes(progress.done),
+            format_bytes(progress.total)
+        ))
+    } else {
+        Some("nothing was transferred".to_string())
+    };
+    Card {
+        title: Line::styled(format!("✗ {headline}"), palette.tone(Tone::Error)),
+        tone: Tone::Error,
+        lines,
+        footer: footer.map(|text| Line::styled(text, palette.tone(Tone::Dim))),
+        sparkline: false,
+    }
+}
+
+/// How many rows of `area` the card actually used: its last non-blank row, counted from the
+/// buffer. The caller parks the cursor below this row so the shell prompt follows the card
+/// without a gap.
 pub fn used_rows(buf: &Buffer, area: Rect) -> u16 {
     (0..area.height)
         .rev()
@@ -772,76 +1351,131 @@ pub fn used_rows(buf: &Buffer, area: Rect) -> u16 {
         .map_or(0, |row| row + 1)
 }
 
+// ---- The offer card (receive prompt) ----
+
+/// The incoming offer as a small card in ANSI, printed above the `ok? (Y/n)` line prompt
+/// while the panel is suspended, so the question stays in scrollback with its answer (as
+/// Python's does) but looks like the rest of the TUI. `width` is the terminal's.
+pub fn offer_card(kind: &OfferKind, palette: Palette, width: u16) -> String {
+    let width = width.clamp(20, MAX_WIDTH);
+    let area = Rect::new(0, 0, width, 3);
+    let mut buf = Buffer::empty(area);
+    Panel::new(palette)
+        .title(Line::from(vec![
+            Span::styled("wormhole-rs", palette.tone(Tone::Accent)),
+            Span::styled(" ↓ incoming", palette.tone(Tone::Dim)),
+        ]))
+        .footer(Span::styled(
+            "enter accepts · n declines",
+            palette.tone(Tone::Dim),
+        ))
+        .render(area, &mut buf);
+    let mut spans = vec![Span::styled("↓ ", palette.tone(Tone::Accent))];
+    spans.extend(describe_offer(kind, &palette));
+    put(&mut buf, 2, 1, width.saturating_sub(4), &Line::from(spans));
+    buffer_to_ansi(&buf)
+}
+
 // ---- Shared pieces ----
 
-/// The verifier on one row if it fits, otherwise split in two halves over both rows; the label
-/// goes first when there is room for it.
-fn verifier_lines(verifier: &str, width: usize, theme: &Theme) -> [Line<'static>; 2] {
-    const LABEL: &str = "Verifier ";
-    let label = Span::styled(LABEL, theme.dim);
-    if LABEL.len() + verifier.chars().count() <= width || !verifier.is_ascii() {
-        return [
-            Line::from(vec![
-                label,
-                Span::styled(verifier.to_string(), theme.strong),
-            ]),
-            Line::default(),
-        ];
+/// Draws `line` at (`x`, `y`) clipped to `width` cells and to the buffer; a row outside the
+/// buffer (a viewport shorter than the screen wants) is skipped.
+fn put(buf: &mut Buffer, x: u16, y: u16, width: u16, line: &Line<'_>) {
+    if !buf.area.contains(Position::new(x, y)) {
+        return;
     }
-    let (first, second) = verifier.split_at(verifier.len().div_ceil(2));
-    let first = Span::styled(first.to_string(), theme.strong);
-    let second = Span::styled(second.to_string(), theme.strong);
-    if LABEL.len() + first.width() <= width {
-        let indent = Span::raw(" ".repeat(LABEL.len()));
-        return [
-            Line::from(vec![label, first]),
-            Line::from(vec![indent, second]),
-        ];
-    }
-    [Line::from(first), Line::from(second)]
+    let width = width.min(buf.area.right() - x);
+    buf.set_line(x, y, line, width);
 }
 
-fn spinner_frame(elapsed: Duration) -> &'static str {
-    let frame = (elapsed.as_millis() / SPINNER_FRAME.as_millis()) as usize;
-    SPINNER[frame % SPINNER.len()]
-}
-
-/// `⚡ direct <-192.168.1.20:52144` or `↻ relay ->relay:tcp:transit.magic-wormhole.io:4001`:
-/// the kind as a glyph and word, then Python's own description of the path (the string the
-/// plain renderer prints as `Sending (...)..`), or the bare address if there is none.
-fn transit_line(state: &TuiState, theme: &Theme, describe: bool) -> Line<'static> {
-    let (label, style, address) = match state.transit.as_ref() {
-        Some(TransitPath::Direct { peer }) => (
-            format!("{DIRECT_GLYPH} direct "),
-            theme.direct,
-            peer.to_string(),
-        ),
-        Some(TransitPath::Relay { relay }) => {
-            (format!("{RELAY_GLYPH} relay "), theme.relay, relay.clone())
-        }
-        None => return Line::default(),
+/// `wormhole-rs ↑ send` for a panel title.
+fn brand(state: &TuiState, palette: &Palette) -> Line<'static> {
+    let role = match state.opts.role {
+        Role::Send => "↑ send",
+        Role::Receive => "↓ receive",
     };
-    let description = state.transit_description.as_deref().filter(|_| describe);
-    let shown = description.unwrap_or(&address);
     Line::from(vec![
-        Span::styled(label, style),
-        Span::styled(printable(shown), theme.text),
+        Span::styled("wormhole-rs", palette.tone(Tone::Accent)),
+        Span::styled(format!(" {role}"), palette.tone(Tone::Dim)),
     ])
 }
 
-/// `report.pdf · 12.3 MiB`, `photos/ · 4 files · 12.3 MiB`, `text message · 42 bytes`.
-fn describe_offer(kind: &OfferKind, theme: &Theme) -> Vec<Span<'static>> {
-    let dot = || Span::styled(" · ", theme.dim);
+/// `↑ send` / `↓ receive`.
+fn role_arrow(state: &TuiState) -> &'static str {
+    match state.opts.role {
+        Role::Send => "↑ send",
+        Role::Receive => "↓ receive",
+    }
+}
+
+/// A dim label column and a value.
+fn key_value(palette: &Palette, label: &str, value: Vec<Span<'static>>) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{label:<LABEL$}"),
+        palette.tone(Tone::Dim),
+    )];
+    spans.extend(value);
+    Line::from(spans)
+}
+
+fn dot(palette: &Palette) -> Span<'static> {
+    Span::styled(" · ", palette.tone(Tone::Dim))
+}
+
+/// A long hex string (verifier, digest) as its first and last twelve digits, which is what a
+/// person compares; the full value is in the prompt or the plain output.
+fn short_verifier(hex: &str) -> String {
+    const KEEP: usize = 12;
+    let chars: Vec<char> = hex.chars().collect();
+    if chars.len() <= KEEP * 2 + 1 {
+        return printable(hex);
+    }
+    let head: String = chars[..KEEP].iter().collect();
+    let tail: String = chars[chars.len() - KEEP..].iter().collect();
+    printable(&format!("{head}…{tail}"))
+}
+
+/// `text` in at most `max` characters, the middle replaced by `…` when it is longer: the start
+/// and the end (a file's extension) are what tell names apart.
+fn ellipsize(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max < 3 {
+        return chars[..max].iter().collect();
+    }
+    let tail = (max - 1) / 2;
+    let head = max - 1 - tail;
+    let start: String = chars[..head].iter().collect();
+    let end: String = chars[chars.len() - tail..].iter().collect();
+    format!("{start}…{end}")
+}
+
+/// What the graph panel's title calls the transfer: the file or folder name.
+fn offer_name(kind: &OfferKind) -> String {
+    match kind {
+        OfferKind::Text { .. } => "text message".to_string(),
+        OfferKind::File { name, .. } => printable(name),
+        OfferKind::Directory { name, .. } => format!("{}/", printable(name)),
+        OfferKind::SshKey { .. } => "ssh key".to_string(),
+    }
+}
+
+/// `report.pdf · 12.0 MiB`, `photos/ · 4 files · 12.0 MiB`, `text message · 42 bytes`.
+fn describe_offer(kind: &OfferKind, palette: &Palette) -> Vec<Span<'static>> {
+    let strong = palette.tone(Tone::Strong);
+    let text = palette.tone(Tone::Text);
     match kind {
         OfferKind::Text { length } => vec![
-            Span::styled("text message", theme.strong),
-            dot(),
-            Span::styled(plural(*length as u64, "byte"), theme.text),
+            Span::styled("text message", strong),
+            dot(palette),
+            Span::styled(plural(*length as u64, "byte"), text),
         ],
         OfferKind::File { name, size } => vec![
-            Span::styled(printable(name), theme.strong),
-            dot(),
-            Span::styled(format_bytes(*size), theme.text),
+            Span::styled(printable(name), strong),
+            dot(palette),
+            Span::styled(format_bytes(*size), text),
         ],
         OfferKind::Directory {
             name,
@@ -849,23 +1483,23 @@ fn describe_offer(kind: &OfferKind, theme: &Theme) -> Vec<Span<'static>> {
             file_count,
             ..
         } => vec![
-            Span::styled(format!("{}/", printable(name)), theme.strong),
-            dot(),
-            Span::styled(plural(*file_count, "file"), theme.text),
-            dot(),
-            Span::styled(format_bytes(*total_bytes), theme.text),
+            Span::styled(format!("{}/", printable(name)), strong),
+            dot(palette),
+            Span::styled(plural(*file_count, "file"), text),
+            dot(palette),
+            Span::styled(format_bytes(*total_bytes), text),
         ],
         OfferKind::SshKey { key_type } => vec![
-            Span::styled("ssh key ", theme.strong),
-            Span::styled(format!("({})", printable(key_type)), theme.text),
+            Span::styled("ssh key ", strong),
+            Span::styled(format!("({})", printable(key_type)), text),
         ],
     }
 }
 
-/// The offer as plain text, `report.pdf · 12.3 MiB`, for prompts written outside the panel
-/// (the "accept this?" question). Peer-supplied names are made printable.
+/// The offer as plain text, `report.pdf · 12.0 MiB`, for prompts written outside the panel.
+/// Peer-supplied names are made printable.
 pub fn offer_text(kind: &OfferKind) -> String {
-    describe_offer(kind, &Theme::new(false))
+    describe_offer(kind, &mono())
         .iter()
         .map(|span| span.content.as_ref())
         .collect()
@@ -898,35 +1532,35 @@ fn plural(count: u64, noun: &str) -> String {
     }
 }
 
-/// The host and port of a mailbox URL, for the status line: `relay.magic-wormhole.io:4000`.
+/// The host and port of a mailbox URL: `relay.magic-wormhole.io:4000`.
 fn server_name(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split('/').next().unwrap_or(rest)
 }
 
-/// Bytes per second over `duration`, or `None` when the transfer was too quick for the
-/// figure to mean anything (a 2 KiB file "at 4 GiB/s").
-fn average_speed(bytes: u64, duration: Duration) -> Option<f64> {
-    const MIN_MEASURABLE: Duration = Duration::from_millis(100);
-    (duration >= MIN_MEASURABLE && bytes > 0).then(|| bytes as f64 / duration.as_secs_f64())
+/// `samples` stretched or squeezed to exactly `count` points (nearest sample).
+fn resample(samples: &[f64], count: usize) -> Vec<f64> {
+    if samples.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|index| samples[index * samples.len() / count])
+        .collect()
 }
 
-/// Lays `segments` out as indented lines no wider than `width`, joining with `separator` and
-/// breaking only between segments, so a phrase like `sha256 3f2a…` is never split. A segment
-/// wider than a whole line gets a line of its own (and ratatui wraps it).
+/// Lays `segments` out as lines no wider than `width`, joining with `separator` and breaking
+/// only between segments, so a phrase like `sha256 3f2a…` is never split. A segment wider than
+/// a whole line gets a line of its own (and is clipped).
 fn wrap_segments(
     segments: Vec<Vec<Span<'static>>>,
     separator: Span<'static>,
     width: u16,
-    indent: &'static str,
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line = Line::default();
     for segment in segments {
         let mut candidate = line.clone();
-        if candidate.spans.is_empty() {
-            candidate.push_span(Span::raw(indent));
-        } else {
+        if !candidate.spans.is_empty() {
             candidate.push_span(separator.clone());
         }
         candidate.extend(segment.iter().cloned());
@@ -935,8 +1569,7 @@ fn wrap_segments(
             continue;
         }
         lines.push(line);
-        line = Line::from(Span::raw(indent));
-        line.extend(segment);
+        line = Line::from(segment);
     }
     if !line.spans.is_empty() {
         lines.push(line);
@@ -979,7 +1612,7 @@ pub fn qr_lines(code: &str) -> Option<Vec<String>> {
         return None;
     }
     // Light modules (including the quiet zone) are drawn as ink: on a dark terminal that is the
-    // light colour, and in colour mode the theme pins white ink on black paper.
+    // light colour, and in colour mode the QR pins white ink on black paper.
     let light = |x: i32, y: i32| {
         let (qx, qy) = (x - QUIET, y - QUIET);
         y < size && !qr.get_module(qx, qy)
@@ -1000,23 +1633,28 @@ pub fn qr_lines(code: &str) -> Option<Vec<String>> {
     Some(rows)
 }
 
-fn render_qr(code: &str, area: Rect, buf: &mut Buffer, theme: &Theme) {
-    let Some(lines) = qr_lines(code) else { return };
+/// Draws the QR white on black in colour, so it scans on light terminals too. With an odd
+/// number of module rows the last character row is `▀`, only its top half QR: its bottom half
+/// must be the terminal's own background, or a black bar shows under the quiet zone.
+fn render_qr(code: &str, lines: &[String], area: Rect, buf: &mut Buffer, palette: &Palette) {
     let half_last_row = qr_has_half_row(code);
-    for (row, line) in (0u16..).zip(lines.iter()) {
+    for (row, line) in (0u16..).zip(lines) {
         if row >= area.height {
             break;
         }
-        // With an odd number of module rows the last character row is `▀`: only its top half
-        // is QR. Its bottom half must be the terminal's own background, not the QR's paper,
-        // or a black bar shows under the quiet zone.
         let last = usize::from(row) + 1 == lines.len();
-        let style = if last && half_last_row {
-            theme.qr_edge
-        } else {
-            theme.qr
+        let style = match (palette.has_color(), last && half_last_row) {
+            (false, _) => Style::new(),
+            (true, true) => Style::new().fg(Color::White).bg(Color::Reset),
+            (true, false) => Style::new().fg(Color::White).bg(Color::Black),
         };
-        buf.set_string(area.x, area.y + row, line, style);
+        put(
+            buf,
+            area.x,
+            area.y + row,
+            area.width,
+            &Line::styled(line.clone(), style),
+        );
     }
 }
 

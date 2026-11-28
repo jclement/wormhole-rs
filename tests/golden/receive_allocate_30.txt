@@ -1,10 +1,12 @@
-
-
-   7-crossover-clockwork
-
-On the other computer, run:
-wormhole send --code <code> <f
-
-✓─⠋─○─○─○  peer
-
-Waiting for the sender
+╭─┐ wormhole-rs ↓ receive ┌──╮
+│                            │
+│                            │
+│ 7-crossover-clockwork      │
+│                            │
+│                            │
+│ On the other computer:     │
+│ wormhole send --code       │
+│ <code> <file>              │
+│                            │
+│ ✓ mailbox ── ⠏ waiting     │
+╰────────────────────────────╯

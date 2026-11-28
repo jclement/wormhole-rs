@@ -1,15 +1,12 @@
-╭ wormhole-rs · send ──────────────────────────────────────────────────── 0:02 ╮
+╭─┐ wormhole-rs ↑ send ┌──────────────────────────────────────────────┐ 0:02 ┌─╮
 │                                                                              │
 │                                                                              │
 │     7-crossover-clockwork     copied ✓                                       │
 │                                                                              │
-│  On the other computer: wormhole receive 7-crossover-clockwork               │
 │                                                                              │
-│  ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                    │
+│  On the other computer:                                                      │
+│  wormhole receive 7-crossover-clockwork                                      │
 │                                                                              │
-│  Waiting for the receiver                                                    │
+│  ✓ mailbox ── ⠇ waiting for the receiver                                     │
 │  Server says: Welcome! Be nice.                                              │
-│                                                                              │
-│                                                                              │
-│  c copy code · y copy command · or click either · shift-drag selects         │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╰─┐ c copy code · y copy command · or click either ┌───────────────────────────╯

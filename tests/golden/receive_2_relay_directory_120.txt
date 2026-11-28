@@ -1,15 +1,9 @@
-╭ wormhole-rs · receive ───────────────────────────────────────────────────────────────────────────────────────── 0:03 ╮
-│                                                                                                                      │
-│                                                                                                                      │
-│     7-crossover-clockwork                                                                                            │
-│                                                                                                                      │
-│  ✓ connected, key confirmed                                                                                          │
-│                                                                                                                      │
-│  ✓ mailbox ─ ✓ peer ─ ✓ transit ─ ⠇ transfer ─ ○ verified                                                            │
-│                                                                                                                      │
-│  ↻ relay ->relay:tcp:transit.magic-wormhole.io:4001                                                                  │
-│  ↓ holiday-photos/ · 37 files · 24.0 MiB                                                                             │
-│  ██████████████████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35%  │
-│  7.0 MiB / 20.0 MiB · 10.0 MiB/s · ETA 0:01                                                                          │
-│                                                                                                                      │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ ✓ mailbox ── ✓ peer ── ↻ relay ── ⠦ transfer ── ○ verify
+╭─┐ ↓ receive · holiday-photos/ ┌────────┐ 10.0 MiB/s ┌─╮ ╭─┐ link ┌──────────────────────┐ 0:03 ┌─╮
+│                                                      ⣀│ │ path     ↻ relay                       │
+│                                                      ⣿│ │ via      transit.magic-wormhole.io:4001│
+│                                                      ⣿│ │ code     7-crossover-clockwork         │
+│                                                      ⣿│ │ key      ✓ confirmed                   │
+│                                                      ⣿│ │ mailbox  relay.magic-wormhole.io:4000  │
+╰─┐ peak 10.0 MiB/s · avg 9.1 MiB/s ┌───────────────────╯ ╰────────────────────────────────────────╯
+ █████████████████████▍░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   35%  7.0 MiB / 20.0 MiB · ETA 0:01

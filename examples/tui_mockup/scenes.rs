@@ -13,7 +13,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use wormhole::ui::tui::widgets::{
-    BrailleGraph, ColorBy, GradientGauge, Palette, Panel, Stage, StageLine, StageState, Tone,
+    BrailleGraph, ColorBy, GradientGauge, Palette, Panel, Ramp, Stage, StageLine, StageState, Tone,
     spinner_frame,
 };
 use wormhole::ui::tui::{format_bytes, format_clock, format_duration, format_rate, qr_lines};
@@ -555,7 +555,15 @@ fn render_graph_panel(area: Rect, buf: &mut Buffer, ctx: &Ctx, view: &TransferVi
     // Headroom above the peak so the graph never pins to the border.
     let scale = history.peak() * 1.15;
     let samples = history.samples();
-    BrailleGraph::new(&samples, scale, ctx.palette).render(Panel::inner(area), buf);
+    BrailleGraph::new(&samples, scale, ramp(ctx, view)).render(Panel::inner(area), buf);
+}
+
+/// The palette for graphs and gauges: amber through the relay, as the real TUI draws it.
+fn ramp(ctx: &Ctx, view: &TransferView) -> Palette {
+    match view.path {
+        Path::Direct => ctx.palette,
+        Path::Relay => ctx.palette.with_ramp(Ramp::Relay),
+    }
 }
 
 fn path_spans(ctx: &Ctx, path: Path) -> Vec<Span<'static>> {
@@ -646,7 +654,7 @@ fn render_gauge_row(
     ]);
     let stats_width = stats.width() as u16;
     let gauge_width = width.saturating_sub(stats_width + 3);
-    GradientGauge::new(ratio, ctx.palette).render(Rect::new(x + 1, y, gauge_width, 1), buf);
+    GradientGauge::new(ratio, ramp(ctx, view)).render(Rect::new(x + 1, y, gauge_width, 1), buf);
     put(buf, x + 2 + gauge_width, y, stats_width, stats);
 }
 

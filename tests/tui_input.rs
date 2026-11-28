@@ -18,7 +18,7 @@ use ratatui::backend::TestBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use wormhole::ui::Event;
-use wormhole::ui::theme::Theme;
+use wormhole::ui::tui::widgets::{ColorDepth, Glyphs};
 use wormhole::ui::tui::{
     Channels, Console, Control, CopyTarget, MOUSE_OFF, MOUSE_ON, Outcome, Role, Suspender,
     TermWriter, TuiOptions, TuiState, UserInput, clipboard_command, drive_with_console,
@@ -113,20 +113,23 @@ impl Console for Scripted {
 const WIDTH: u16 = 60;
 /// The inline viewport starts on this screen row (under one line of earlier output).
 const TOP: u16 = 1;
+/// The viewport's height before the loop's first frame resizes it to the screen's own.
+const INITIAL_ROWS: u16 = 4;
 
 fn inline_terminal() -> Terminal<TestBackend> {
     let mut backend = TestBackend::with_lines(["$ wormhole-rs send report.pdf"]);
     backend.resize(WIDTH, 24);
     ratatui::backend::Backend::set_cursor_position(&mut backend, (0, TOP)).expect("backend");
     let options = TerminalOptions {
-        viewport: Viewport::Inline(live_height(false)),
+        viewport: Viewport::Inline(INITIAL_ROWS),
     };
     Terminal::with_options(backend, options).expect("test backend")
 }
 
 fn opts(role: Role) -> TuiOptions {
     TuiOptions {
-        color: false,
+        depth: ColorDepth::Mono,
+        glyphs: Glyphs::WIDE,
         ..TuiOptions::new(role)
     }
 }
@@ -146,7 +149,6 @@ where
     let (sender, mut events) = mpsc::unbounded_channel();
     let (control_sender, mut control) = mpsc::unbounded_channel::<Control>();
     let mut state = TuiState::new(opts, Instant::now());
-    let theme = Theme::new(false);
     let mut loop_console = console.clone();
     let channels = Channels {
         events: &mut events,
@@ -157,7 +159,6 @@ where
         channels,
         &mut loop_console,
         &mut state,
-        &theme,
         interrupt,
     );
     let playing = script(sender, Suspender::new(control_sender));
@@ -189,7 +190,7 @@ fn failed() -> Event {
 fn targets() -> (u16, u16, u16, u16) {
     let mut state = TuiState::new(opts(Role::Send), Instant::now());
     state.apply(code(), Instant::now());
-    let area = ratatui::layout::Rect::new(0, TOP, WIDTH, live_height(false));
+    let area = ratatui::layout::Rect::new(0, TOP, WIDTH, live_height(&state, WIDTH));
     let layout = wormhole::ui::tui::live_layout(&state, area);
     let badge = layout.code.expect("badge");
     let command = layout.command.expect("command");

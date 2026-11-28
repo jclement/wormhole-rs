@@ -1,0 +1,4 @@
+╭─┐ wormhole-rs ↑ send ┌──────────────────────────┐ 0:00 ┌─╮
+│ ⠙ mailbox ─ ○ peer ─ ○ transit ─ ○ transfer ─ ○ verify   │
+│ Connecting to relay.magic-wormhole.io:4000               │
+╰──────────────────────────────────────────────────────────╯

@@ -120,6 +120,9 @@ impl<'a> Panel<'a> {
 
 impl Widget for Panel<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        // A panel taller than the viewport (a short terminal) loses its bottom rows rather
+        // than indexing outside the buffer.
+        let area = area.intersection(buf.area);
         if area.width < 2 || area.height < 2 {
             return;
         }
