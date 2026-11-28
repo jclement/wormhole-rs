@@ -9,9 +9,12 @@
 //! cargo test --test transit_interop_python -- --ignored --nocapture
 //! ```
 
+mod process_support;
+
+use process_support::{Reaper, own_group};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use wormhole::transit::{
@@ -21,16 +24,6 @@ use wormhole::transit::{
 const PYTHON_WORMHOLE: &str = "magic-wormhole==0.25.0";
 const PYTHON_RELAY: &str = "magic-wormhole-transit-relay";
 const KEY: [u8; 32] = [0x5a; 32];
-
-/// Kills the child process when dropped, so a failing assertion cannot leak it.
-struct Reaper(Child);
-
-impl Drop for Reaper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -43,7 +36,7 @@ fn free_port() -> u16 {
 /// Starts upstream's transit relay on a free loopback port and waits until it accepts.
 fn start_python_relay() -> (Reaper, String) {
     let port = free_port();
-    let child = Command::new("uvx")
+    let child = own_group(&mut Command::new("uvx"))
         .args([
             "--from",
             PYTHON_RELAY,
@@ -82,7 +75,7 @@ impl PythonPeer {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/vectors/transit_interop.py"
         );
-        let mut child = Command::new("uvx")
+        let mut child = own_group(&mut Command::new("uvx"))
             .args([
                 "--from",
                 PYTHON_WORMHOLE,

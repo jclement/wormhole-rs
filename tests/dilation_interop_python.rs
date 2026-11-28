@@ -14,9 +14,12 @@
 //!
 //! Everything runs on 127.0.0.1; the public servers are never contacted.
 
+mod process_support;
+
+use process_support::{Reaper, own_group};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,16 +33,6 @@ const PYTHON_DILATE: &str = "magic-wormhole[dilate]==0.25.0";
 const PROMPT: Duration = Duration::from_secs(90);
 const LEADER_SIDE: &str = "ffffffffffffffff";
 const FOLLOWER_SIDE: &str = "0000000000000000";
-
-/// Kills the child process when dropped, so a failing assertion cannot leak it.
-struct Reaper(Child);
-
-impl Drop for Reaper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn free_port() -> u16 {
     TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -61,7 +54,7 @@ fn wait_for_port(port: u16, what: &str) {
 fn start_twistd(package: &str, plugin: &str, port_flag: &str) -> (Reaper, u16) {
     let port = free_port();
     let workdir = tempfile::tempdir().unwrap().keep();
-    let child = Command::new("uvx")
+    let child = own_group(&mut Command::new("uvx"))
         .current_dir(&workdir)
         .args(["--from", package, "twistd", "-n", "--pidfile=", plugin])
         .arg(format!("{port_flag}=tcp:{port}:interface=127.0.0.1"))
@@ -87,7 +80,7 @@ impl PythonPeer {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/vectors/dilation_interop.py"
         );
-        let mut child = Command::new("uvx")
+        let mut child = own_group(&mut Command::new("uvx"))
             .args([
                 "--with",
                 PYTHON_DILATE,
