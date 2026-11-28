@@ -28,7 +28,7 @@ use super::messages::{
     Answer, Offer, PeerMessage, TransitAck, answer_message, error_message, transit_message,
 };
 use super::temp::TempPath;
-use super::zipdir::{ExtractLimits, extract_zip};
+use super::zipdir::{ExtractLimits, extract_zip, is_windows_prefix};
 use super::{
     CancelToken, EventSink, NameplateLister, ProgressThrottle, Prompter, TransferConfig,
     TransferError, ask, cancelled_or, close_with, establish, hex_lower, report_welcome,
@@ -361,8 +361,35 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
 /// `\`. Empty, `.`, `..` and names with NUL are refused outright.
 pub fn last_component(name: &str) -> Option<String> {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let bad = last.is_empty() || last == "." || last == ".." || last.contains('\0');
-    (!bad).then(|| last.to_owned())
+    let bad = last.is_empty()
+        || last == "."
+        || last == ".."
+        || last.contains('\0')
+        // `C:payload` is drive-relative on Windows (finding 5); refused everywhere, as zip
+        // entries are, plus Windows' reserved device names and stream syntax there.
+        || is_windows_prefix(last)
+        || (cfg!(windows) && is_reserved_windows_name(last));
+    // Belt and braces: whatever this platform's parser makes of it, exactly one plain name.
+    let mut components = Path::new(last).components();
+    let single = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    (!bad && single).then(|| last.to_owned())
+}
+
+/// `CON`, `NUL`, `COM1`, ... (with any extension), and names ending in a dot or space, which
+/// Windows silently rewrites: a file created as `NUL.txt` goes nowhere.
+fn is_reserved_windows_name(name: &str) -> bool {
+    const RESERVED: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let numbered = (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.len() == 4
+        && stem.as_bytes()[3].is_ascii_digit();
+    RESERVED.contains(&stem.as_str()) || numbered || name.ends_with(['.', ' '])
 }
 
 /// Python's `_decide_destname`; returns the path and whether replacing an existing file
@@ -554,6 +581,41 @@ mod tests {
             output: output.map(PathBuf::from),
             only_text: false,
             cwd: cwd.to_owned(),
+        }
+    }
+
+    /// Finding 5: `C:payload` is a drive-relative path on Windows, not a file name; joining it
+    /// to the receive directory would escape to drive C's current directory. Refused on every
+    /// platform (as zip entries already are), so behaviour does not depend on the receiver.
+    #[test]
+    fn drive_prefixed_names_are_refused() {
+        for bad in ["C:payload", "c:", "Z:x.txt", "dir/C:payload", "..\\C:x"] {
+            assert_eq!(last_component(bad), None, "{bad:?}");
+        }
+        // A colon later in the name is an ordinary character off Windows.
+        if !cfg!(windows) {
+            assert_eq!(
+                last_component("notes: today").as_deref(),
+                Some("notes: today")
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_windows_names_are_recognised() {
+        for name in [
+            "CON",
+            "nul.txt",
+            "Com1",
+            "LPT9.log",
+            "aux ",
+            "trailing.",
+            "x ",
+        ] {
+            assert!(is_reserved_windows_name(name), "{name:?}");
+        }
+        for name in ["CONSOLE", "COM", "COMX", "nul_", "a.txt", "LPT10"] {
+            assert!(!is_reserved_windows_name(name), "{name:?}");
         }
     }
 

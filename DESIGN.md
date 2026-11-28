@@ -221,7 +221,10 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
 - A peer message may carry several keys; each is decoded independently (`error` first,
   then `transit`, then `offer`/`answer`), and unknown keys are ignored.
 - **Receiver safety**: the sender's name is cut to its last component (`/` and `\`), and
-  `""`, `.`, `..` are refused. Destination rules are Python's `_decide_destname`: an
+  `""`, `.`, `..` are refused, as is a drive prefix (`C:payload`, drive-relative on Windows;
+  refused on every platform, unlike Python on Unix) and, on Windows, any `:`, the reserved
+  device names (`CON`, `NUL.txt`, `COM1`, ...) and names ending in a dot or space. Files and
+  directory offers both go through this check (finding 5). Destination rules are Python's `_decide_destname`: an
   existing path is refused unless `-o` named an existing file (replaced only after the new
   data is complete and verified) or an existing directory (the transfer goes inside it);
   an existing directory is never replaced. Free space (`statvfs` via rustix) is checked

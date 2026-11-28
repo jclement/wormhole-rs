@@ -320,7 +320,7 @@ pub fn sanitize_entry_name(name: &str) -> Result<PathBuf, &'static str> {
 
 /// `C:`-style drive letters anywhere are refused on every platform (they would be
 /// prefixes on Windows); on Windows any `:` is refused (alternate data streams).
-fn is_windows_prefix(part: &str) -> bool {
+pub(crate) fn is_windows_prefix(part: &str) -> bool {
     let bytes = part.as_bytes();
     let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     drive || (cfg!(windows) && part.contains(':'))
