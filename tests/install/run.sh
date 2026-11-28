@@ -98,10 +98,12 @@ done
 base="http://127.0.0.1:$port"
 
 # --- fake cosign -------------------------------------------------------------------------
-mkdir -p "$work/cosign-good" "$work/cosign-bad"
+mkdir -p "$work/cosign-good" "$work/cosign-bad" "$work/cosign-broken"
 printf '#!/bin/sh\necho "$@" >"%s/cosign-args"\nexit 0\n' "$work" >"$work/cosign-good/cosign"
-printf '#!/bin/sh\nexit 1\n' >"$work/cosign-bad/cosign"
-chmod 755 "$work/cosign-good/cosign" "$work/cosign-bad/cosign"
+# shellcheck disable=SC2016 # $1 belongs to the fake cosign, not to this script
+printf '#!/bin/sh\n[ "$1" = version ] && exit 0\nexit 1\n' >"$work/cosign-bad/cosign"
+printf '#!/bin/sh\necho "No version is set for shim: cosign" >&2\nexit 1\n' >"$work/cosign-broken/cosign"
+chmod 755 "$work/cosign-good/cosign" "$work/cosign-bad/cosign" "$work/cosign-broken/cosign"
 
 # run NAME [env…] -- [args…]: runs install.sh with a fresh install dir $work/bin-NAME.
 run() {
@@ -194,6 +196,11 @@ if ! run cosign-bad PATH="$work/cosign-bad:$nocosign_path" sh "$script" &&
 	grep -q "valid signature" "$work/out" && [ ! -e "$work/bin-cosign-bad/wormhole-rs" ]; then
 	ok "cosign rejects: nothing installed"
 else bad "cosign rejects: nothing installed"; fi
+
+if run cosign-broken PATH="$work/cosign-broken:$nocosign_path" sh "$script" &&
+	grep -q "on PATH but does not run" "$work/out" && [ -x "$work/bin-cosign-broken/wormhole-rs" ]; then
+	ok "a cosign that does not run (unset mise shim) is skipped, not taken as a bad signature"
+else bad "a cosign that does not run is skipped"; fi
 
 # Replacing an existing binary, and the PATH hints.
 mkdir -p "$work/bin-replace"

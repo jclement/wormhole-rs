@@ -138,6 +138,12 @@ verify_signature() {
 		say "  signature: not checked (cosign is not installed; the SHA-256 check still applies)"
 		return 0
 	fi
+	# A version manager's shim can be on PATH with no version selected; that is "no cosign",
+	# not "bad signature".
+	if ! cosign version >/dev/null 2>&1; then
+		say "  signature: not checked ('cosign' is on PATH but does not run; the SHA-256 check still applies)"
+		return 0
+	fi
 	fetch "$BASE_URL/v$2/checksums.txt.sigstore.json" "$1/checksums.txt.sigstore.json" ||
 		die "could not download checksums.txt.sigstore.json"
 	cosign verify-blob \
