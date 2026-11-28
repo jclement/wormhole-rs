@@ -201,21 +201,6 @@ impl PendingWormhole {
     /// Waits for the peer indefinitely; wrap it in a timeout for a deadline. Dropping the
     /// future closes the connection.
     pub async fn establish(self) -> Result<Wormhole, WormholeError> {
-        match self.run_key_exchange().await {
-            Ok(confirmed) => Ok(confirmed),
-            Err((mut mailbox, nameplate, mailbox_id, err)) => {
-                let mood = match err {
-                    WormholeError::WrongCode => Mood::Scary,
-                    _ => Mood::Errory,
-                };
-                abandon(&mut mailbox, nameplate.as_deref(), &mailbox_id, mood).await;
-                Err(err)
-            }
-        }
-    }
-
-    /// The body of [`Self::establish`]; on failure hands back what cleanup needs.
-    async fn run_key_exchange(self) -> Result<Wormhole, KeyExchangeFailure> {
         let PendingWormhole {
             config,
             mut mailbox,
@@ -224,43 +209,14 @@ impl PendingWormhole {
             code,
             spake,
         } = self;
-        macro_rules! bail {
-            ($nameplate:expr, $err:expr) => {
-                return Err((mailbox, $nameplate, mailbox_id, $err))
-            };
-        }
-
-        // Peer messages may arrive before their pake (after a server-side replay they come
-        // in any order); keep them until the key exists, as upstream's `_order.py` does.
-        let mut early = Vec::new();
-        let pake = loop {
-            match mailbox.next_message().await {
-                Ok(message) if message.phase == "pake" => break message,
-                Ok(message) => early.push(message),
-                Err(err) => bail!(Some(nameplate), err),
+        let (key, early) = match await_pake(&mut mailbox, spake).await {
+            Ok(found) => found,
+            Err(err) => {
+                abandon(&mut mailbox, Some(&nameplate), &mailbox_id, mood_for(&err)).await;
+                return Err(err);
             }
         };
-        let key = match finish_pake(spake, &pake.body) {
-            Ok(key) => key,
-            Err(err) => bail!(Some(nameplate), err),
-        };
-
-        // Upstream releases the nameplate as soon as the peer is heard from, so the short
-        // number can be reused while a long transfer runs.
-        if let Err(err) = mailbox.release(&nameplate).await {
-            bail!(Some(nameplate), err);
-        }
-
         let side = mailbox.side().to_owned();
-        let version_body = json!({ "app_versions": config.app_versions }).to_string();
-        let sealed = crypto::seal(
-            &crypto::derive_phase_key(&key, &side, "version"),
-            version_body.as_bytes(),
-        );
-        if let Err(err) = mailbox.add("version", &sealed).await {
-            bail!(None, err);
-        }
-
         let mut wormhole = Wormhole {
             mailbox,
             mailbox_id,
@@ -269,20 +225,43 @@ impl PendingWormhole {
             key,
             peer_versions: Value::Null,
             next_tx_phase: 0,
-            next_rx_phase: 0,
-            received: BTreeMap::new(),
+            inbox: Inbox::default(),
             failed: None,
         };
-        match wormhole.await_version(early).await {
+        match wormhole
+            .confirm(&nameplate, &config.app_versions, early)
+            .await
+        {
             Ok(()) => Ok(wormhole),
-            Err(err) => Err((wormhole.mailbox, None, wormhole.mailbox_id, err)),
+            Err(err) => Err(wormhole.fail(err).await),
         }
     }
 }
 
-/// What a failed key exchange returns for cleanup: the connection, the nameplate if still
-/// held, the mailbox id, and the error.
-type KeyExchangeFailure = (MailboxClient, Option<String>, String, WormholeError);
+/// Waits for the peer's pake and completes SPAKE2. Peer messages may arrive before their
+/// pake (a mailbox replays in any order); they are returned to be handled once the key
+/// exists, as upstream's `_order.py` does.
+async fn await_pake(
+    mailbox: &mut MailboxClient,
+    spake: Spake2<Ed25519Group>,
+) -> Result<([u8; KEY_LENGTH], Vec<PeerMessage>), WormholeError> {
+    let mut early = Vec::new();
+    loop {
+        let message = mailbox.next_message().await?;
+        if message.phase == "pake" {
+            return Ok((finish_pake(spake, &message.body)?, early));
+        }
+        early.push(message);
+    }
+}
+
+/// The close mood for a failure: "scary" when a message failed to decrypt, else "errory".
+fn mood_for(err: &WormholeError) -> Mood {
+    match err {
+        WormholeError::WrongCode => Mood::Scary,
+        _ => Mood::Errory,
+    }
+}
 
 /// Completes SPAKE2 from the peer's `pake` body (`{"pake_v1": "<hex>"}`). Any malformed body
 /// counts as a wrong code, as upstream's `got_pake_bad` does: it is indistinguishable from an
@@ -330,9 +309,7 @@ pub struct Wormhole {
     key: [u8; KEY_LENGTH],
     peer_versions: Value,
     next_tx_phase: u64,
-    next_rx_phase: u64,
-    /// Decrypted application messages that arrived ahead of `next_rx_phase`.
-    received: BTreeMap<u64, Vec<u8>>,
+    inbox: Inbox,
     /// Set once the wormhole has failed (and been torn down); later calls repeat it.
     failed: Option<WormholeError>,
 }
@@ -391,14 +368,13 @@ impl Wormhole {
     pub async fn receive_json(&mut self) -> Result<Value, WormholeError> {
         self.check_usable()?;
         loop {
-            if let Some(plaintext) = self.received.remove(&self.next_rx_phase) {
-                self.next_rx_phase += 1;
+            if let Some(plaintext) = self.inbox.pop_next() {
                 return serde_json::from_slice(&plaintext).map_err(|err| {
                     WormholeError::Protocol(format!("peer message is not JSON: {err}"))
                 });
             }
             let message = self.mailbox.next_message().await?;
-            if let Err(err) = self.absorb(message) {
+            if let Err(err) = self.inbox.absorb(&self.key, message) {
                 return Err(self.fail(err).await);
             }
         }
@@ -445,6 +421,25 @@ impl Wormhole {
 
     // ---- internals ----
 
+    /// Key confirmation, after SPAKE2: release the nameplate, send our encrypted version,
+    /// and decrypt the peer's.
+    async fn confirm(
+        &mut self,
+        nameplate: &str,
+        app_versions: &Value,
+        early: Vec<PeerMessage>,
+    ) -> Result<(), WormholeError> {
+        // Upstream releases the nameplate as soon as the peer is heard from, so the short
+        // number can be reused while a long transfer runs.
+        self.mailbox.release(nameplate).await?;
+        let body = json!({ "app_versions": app_versions }).to_string();
+        let key = crypto::derive_phase_key(&self.key, &self.side, "version");
+        self.mailbox
+            .add("version", &crypto::seal(&key, body.as_bytes()))
+            .await?;
+        self.await_version(early).await
+    }
+
     /// Waits for the peer's "version" message, decrypting (and keeping) any application
     /// messages that come first. `early` holds messages that preceded the peer's pake.
     async fn await_version(&mut self, early: Vec<PeerMessage>) -> Result<(), WormholeError> {
@@ -455,10 +450,10 @@ impl Wormhole {
                 None => self.mailbox.next_message().await?,
             };
             if message.phase == "version" {
-                let plaintext = self.decrypt(&message)?;
+                let plaintext = decrypt(&self.key, &message)?;
                 return self.record_versions(&plaintext);
             }
-            self.absorb(message)?;
+            self.inbox.absorb(&self.key, message)?;
         }
     }
 
@@ -478,40 +473,10 @@ impl Wormhole {
         Ok(())
     }
 
-    /// Files one peer message: numeric phases are decrypted into the reorder buffer, others
-    /// (a late "version", future "dilate-N" phases) are ignored as upstream ignores
-    /// unrecognised phases.
-    fn absorb(&mut self, message: PeerMessage) -> Result<(), WormholeError> {
-        let Some(number) = parse_app_phase(&message.phase)? else {
-            return Ok(());
-        };
-        if number < self.next_rx_phase || self.received.contains_key(&number) {
-            return Ok(()); // a duplicate under a different spelling, e.g. "01"
-        }
-        if number - self.next_rx_phase >= MAX_PHASE_LOOKAHEAD {
-            return Err(WormholeError::Protocol(format!(
-                "peer phase {number} is too far ahead of {}",
-                self.next_rx_phase
-            )));
-        }
-        let plaintext = self.decrypt(&message)?;
-        self.received.insert(number, plaintext);
-        Ok(())
-    }
-
-    fn decrypt(&self, message: &PeerMessage) -> Result<Vec<u8>, WormholeError> {
-        let key = crypto::derive_phase_key(&self.key, &message.side, &message.phase);
-        crypto::open(&key, &message.body).map_err(|_| WormholeError::WrongCode)
-    }
-
     /// Tears the wormhole down after `err` (mood "scary" for a bad decryption, else
     /// "errory") and remembers the error for later calls.
     async fn fail(&mut self, err: WormholeError) -> WormholeError {
-        let mood = match err {
-            WormholeError::WrongCode => Mood::Scary,
-            _ => Mood::Errory,
-        };
-        abandon(&mut self.mailbox, None, &self.mailbox_id, mood).await;
+        abandon(&mut self.mailbox, None, &self.mailbox_id, mood_for(&err)).await;
         self.failed = Some(err.clone());
         err
     }
@@ -522,6 +487,59 @@ impl Wormhole {
             None => Ok(()),
         }
     }
+}
+
+// ---- Ordering ----
+
+/// The receive-side reorder buffer: decrypted application messages waiting for their turn,
+/// so the application sees phases 0, 1, 2, ... exactly once each, whatever order and however
+/// many times the mailbox delivers them.
+#[derive(Default)]
+struct Inbox {
+    /// The phase `receive_json` returns next.
+    next_phase: u64,
+    /// Decrypted messages for phases at or after `next_phase`.
+    waiting: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Inbox {
+    /// Files one peer message. Numeric phases are decrypted with `key` and buffered; other
+    /// phases (a late "version", future "dilate-N") are ignored, as upstream ignores
+    /// unrecognised phases. Fails with `WrongCode` if the message does not decrypt.
+    fn absorb(
+        &mut self,
+        key: &[u8; KEY_LENGTH],
+        message: PeerMessage,
+    ) -> Result<(), WormholeError> {
+        let Some(number) = parse_app_phase(&message.phase)? else {
+            return Ok(());
+        };
+        if number < self.next_phase || self.waiting.contains_key(&number) {
+            return Ok(()); // a duplicate under a different spelling, e.g. "01"
+        }
+        if number - self.next_phase >= MAX_PHASE_LOOKAHEAD {
+            return Err(WormholeError::Protocol(format!(
+                "peer phase {number} is too far ahead of {}",
+                self.next_phase
+            )));
+        }
+        let plaintext = decrypt(key, &message)?;
+        self.waiting.insert(number, plaintext);
+        Ok(())
+    }
+
+    /// The next in-order plaintext, if it has arrived.
+    fn pop_next(&mut self) -> Option<Vec<u8>> {
+        let plaintext = self.waiting.remove(&self.next_phase)?;
+        self.next_phase += 1;
+        Some(plaintext)
+    }
+}
+
+/// Decrypts a peer message with the phase key for its side and phase.
+fn decrypt(key: &[u8; KEY_LENGTH], message: &PeerMessage) -> Result<Vec<u8>, WormholeError> {
+    let phase_key = crypto::derive_phase_key(key, &message.side, &message.phase);
+    crypto::open(&phase_key, &message.body).map_err(|_| WormholeError::WrongCode)
 }
 
 /// `Some(n)` for an application phase (`^\d+$`, as upstream matches), `None` for any other
@@ -595,6 +613,53 @@ mod tests {
                 Err(WormholeError::WrongCode)
             ));
         }
+    }
+
+    fn sealed(key: &[u8; 32], side: &str, phase: &str, plaintext: &[u8]) -> PeerMessage {
+        let phase_key = crypto::derive_phase_key(key, side, phase);
+        PeerMessage {
+            side: side.into(),
+            phase: phase.into(),
+            body: crypto::seal(&phase_key, plaintext),
+        }
+    }
+
+    #[test]
+    fn inbox_reorders_and_deduplicates() {
+        let key = [3u8; 32];
+        let mut inbox = Inbox::default();
+        for phase in ["2", "0", "2", "version", "dilate-1", "01", "1", "0"] {
+            inbox
+                .absorb(&key, sealed(&key, "aa", phase, phase.as_bytes()))
+                .unwrap();
+        }
+        assert_eq!(inbox.pop_next().unwrap(), b"0");
+        assert_eq!(inbox.pop_next().unwrap(), b"01"); // first spelling of phase 1 wins
+        assert_eq!(inbox.pop_next().unwrap(), b"2");
+        assert_eq!(inbox.pop_next(), None);
+    }
+
+    #[test]
+    fn inbox_rejects_bad_ciphertext_and_runaway_phases() {
+        let key = [3u8; 32];
+        let mut inbox = Inbox::default();
+        let forged = sealed(&[4u8; 32], "aa", "0", b"x");
+        assert!(matches!(
+            inbox.absorb(&key, forged),
+            Err(WormholeError::WrongCode)
+        ));
+        let far = sealed(&key, "aa", &MAX_PHASE_LOOKAHEAD.to_string(), b"x");
+        assert!(matches!(
+            inbox.absorb(&key, far),
+            Err(WormholeError::Protocol(_))
+        ));
+        // Ignored phases are never decrypted, so garbage in them is harmless.
+        let junk = PeerMessage {
+            side: "aa".into(),
+            phase: "dilate-0".into(),
+            body: vec![1],
+        };
+        inbox.absorb(&key, junk).unwrap();
     }
 
     #[test]

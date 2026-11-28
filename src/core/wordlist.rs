@@ -28,7 +28,7 @@ pub enum WordList {
 impl WordList {
     /// The list used for the word at zero-based `position` after the nameplate.
     pub fn for_position(position: usize) -> WordList {
-        if position % 2 == 0 {
+        if position.is_multiple_of(2) {
             WordList::Odd
         } else {
             WordList::Even
