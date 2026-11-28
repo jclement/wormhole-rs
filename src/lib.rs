@@ -18,6 +18,9 @@ pub mod transfer;
 pub mod transit;
 pub mod ui;
 
+#[doc(hidden)]
+pub mod testing;
+
 /// The application id every compatible client uses; it scopes nameplates on the mailbox
 /// server and is the SPAKE2 identity. Changing it breaks interop with every other client.
 pub const APPID: &str = "lothar.com/wormhole/text-or-file-xfer";
