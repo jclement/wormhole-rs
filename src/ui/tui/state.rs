@@ -136,7 +136,9 @@ impl TuiState {
             Event::TransitConnected { path } => self.transit = Some(path),
             Event::Progress { done, total } => self.record_progress(done, total, now),
             Event::TextReceived(text) => self.received_text = Some(text),
-            Event::Done { saved_to, sha256 } => self.finish(Outcome::Done { saved_to, sha256 }, now),
+            Event::Done { saved_to, sha256 } => {
+                self.finish(Outcome::Done { saved_to, sha256 }, now)
+            }
             Event::Failed(message) => self.finish(Outcome::Failed(message), now),
         }
     }
@@ -172,7 +174,13 @@ impl TuiState {
         if self.is_text() {
             &[Step::Mailbox, Step::Peer, Step::Transfer]
         } else {
-            &[Step::Mailbox, Step::Peer, Step::Transit, Step::Transfer, Step::Verify]
+            &[
+                Step::Mailbox,
+                Step::Peer,
+                Step::Transit,
+                Step::Transfer,
+                Step::Verify,
+            ]
         }
     }
 
@@ -194,18 +202,28 @@ impl TuiState {
             return Some(Step::Transit);
         }
         let all_moved = self.progress.total > 0 && self.progress.done >= self.progress.total;
-        Some(if all_moved { Step::Verify } else { Step::Transfer })
+        Some(if all_moved {
+            Step::Verify
+        } else {
+            Step::Transfer
+        })
     }
 
     /// Time since the run started, frozen when it ends.
     pub fn elapsed(&self, now: Instant) -> Duration {
-        self.finished.unwrap_or(now).saturating_duration_since(self.started)
+        self.finished
+            .unwrap_or(now)
+            .saturating_duration_since(self.started)
     }
 
     /// The bulk transfer's duration (first progress event to finish), if it moved any bytes.
     pub fn transfer_duration(&self, now: Instant) -> Option<Duration> {
         let started = self.progress.started?;
-        Some(self.finished.unwrap_or(now).saturating_duration_since(started))
+        Some(
+            self.finished
+                .unwrap_or(now)
+                .saturating_duration_since(started),
+        )
     }
 
     /// The command the peer should type, e.g. `wormhole receive --verify 7-crossover-clockwork`.

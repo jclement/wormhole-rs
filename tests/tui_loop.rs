@@ -19,7 +19,9 @@ fn inline_terminal() -> Terminal<TestBackend> {
     let mut backend = TestBackend::with_lines(["$ wormhole-rs send report.pdf"]);
     backend.resize(WIDTH, SCREEN_ROWS);
     backend.set_cursor_position((0, 1)).expect("test backend");
-    let options = TerminalOptions { viewport: Viewport::Inline(live_height(false)) };
+    let options = TerminalOptions {
+        viewport: Viewport::Inline(live_height(false)),
+    };
     Terminal::with_options(backend, options).expect("test backend")
 }
 
@@ -27,7 +29,14 @@ fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
     let buf = terminal.backend().buffer();
     buf.content
         .chunks(usize::from(buf.area.width))
-        .map(|cells| cells.iter().map(|cell| cell.symbol()).collect::<String>().trim_end().to_string())
+        .map(|cells| {
+            cells
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
         .collect()
 }
 
@@ -47,7 +56,12 @@ async fn run_script(
         // Keep the sender alive for the whole run, so only the script or the interrupt ends it.
         std::mem::forget(sender);
     }
-    let opts = TuiOptions { role: Role::Send, verify: false, qr: false, color: false };
+    let opts = TuiOptions {
+        role: Role::Send,
+        verify: false,
+        qr: false,
+        color: false,
+    };
     let mut state = TuiState::new(opts, std::time::Instant::now());
     let theme = Theme::new(false);
     let interrupt = async move {
@@ -65,16 +79,32 @@ async fn run_script(
 
 fn file_send_script() -> Vec<Event> {
     vec![
-        Event::ConnectingMailbox { url: "ws://relay.magic-wormhole.io:4000/v1".into() },
+        Event::ConnectingMailbox {
+            url: "ws://relay.magic-wormhole.io:4000/v1".into(),
+        },
         Event::Code("7-crossover-clockwork".into()),
-        Event::KeyEstablished { verifier: "00".into() },
+        Event::KeyEstablished {
+            verifier: "00".into(),
+        },
         Event::Offer {
             direction: Direction::Sending,
-            kind: OfferKind::File { name: "report.pdf".into(), size: 2048 },
+            kind: OfferKind::File {
+                name: "report.pdf".into(),
+                size: 2048,
+            },
         },
-        Event::Progress { done: 1024, total: 2048 },
-        Event::Progress { done: 2048, total: 2048 },
-        Event::Done { saved_to: None, sha256: Some("ab".repeat(32)) },
+        Event::Progress {
+            done: 1024,
+            total: 2048,
+        },
+        Event::Progress {
+            done: 2048,
+            total: 2048,
+        },
+        Event::Done {
+            saved_to: None,
+            sha256: Some("ab".repeat(32)),
+        },
     ]
 }
 
@@ -83,12 +113,25 @@ async fn a_finished_run_leaves_the_summary_under_earlier_output_with_the_cursor_
     let (mut terminal, state) = run_script(file_send_script(), false, false).await;
     assert!(matches!(state.outcome, Some(Outcome::Done { .. })));
     let rows = screen(&terminal);
-    assert_eq!(rows[0], "$ wormhole-rs send report.pdf", "earlier output survives");
+    assert_eq!(
+        rows[0], "$ wormhole-rs send report.pdf",
+        "earlier output survives"
+    );
     assert_eq!(rows[1], "✓ Sent report.pdf · 2.0 KiB");
     assert!(rows[2].contains("sha256 abababab…abababab ✓"), "{rows:#?}");
-    assert!(rows[3..].iter().all(String::is_empty), "panel fully replaced: {rows:#?}");
-    let cursor = terminal.backend_mut().get_cursor_position().expect("cursor");
-    assert_eq!((cursor.x, cursor.y), (0, 3), "cursor parked on the row after the summary");
+    assert!(
+        rows[3..].iter().all(String::is_empty),
+        "panel fully replaced: {rows:#?}"
+    );
+    let cursor = terminal
+        .backend_mut()
+        .get_cursor_position()
+        .expect("cursor");
+    assert_eq!(
+        (cursor.x, cursor.y),
+        (0, 3),
+        "cursor parked on the row after the summary"
+    );
 }
 
 #[tokio::test]
@@ -98,10 +141,18 @@ async fn a_failure_is_summarised() {
         Event::Failed("The other side used a different code.".into()),
     ];
     let (terminal, state) = run_script(events, false, false).await;
-    assert_eq!(state.outcome, Some(Outcome::Failed("The other side used a different code.".into())));
+    assert_eq!(
+        state.outcome,
+        Some(Outcome::Failed(
+            "The other side used a different code.".into()
+        ))
+    );
     let rows = screen(&terminal);
     assert_eq!(rows[1], "✗ The other side used a different code.");
-    assert!(rows[2].starts_with("  stopped at peer after 0:0"), "{rows:#?}");
+    assert!(
+        rows[2].starts_with("  stopped at peer after 0:0"),
+        "{rows:#?}"
+    );
 }
 
 #[tokio::test]
@@ -109,7 +160,10 @@ async fn a_closed_channel_ends_the_run_as_abandoned() {
     let events = vec![Event::Code("7-crossover-clockwork".into())];
     let (terminal, state) = run_script(events, true, false).await;
     assert_eq!(state.outcome, Some(Outcome::Abandoned));
-    assert_eq!(screen(&terminal)[1], "✗ The transfer stopped without saying why.");
+    assert_eq!(
+        screen(&terminal)[1],
+        "✗ The transfer stopped without saying why."
+    );
 }
 
 #[tokio::test]

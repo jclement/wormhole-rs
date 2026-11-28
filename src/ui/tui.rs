@@ -74,7 +74,12 @@ pub struct TuiOptions {
 impl TuiOptions {
     /// Options for `role` with `--verify` and `--qr` off and colour as `NO_COLOR` dictates.
     pub fn new(role: Role) -> Self {
-        Self { role, verify: false, qr: false, color: Theme::from_env().color }
+        Self {
+            role,
+            verify: false,
+            qr: false,
+            color: Theme::from_env().color,
+        }
     }
 }
 
@@ -128,7 +133,14 @@ pub async fn run(mut events: Receiver<Event>, opts: TuiOptions) -> io::Result<Ou
     let theme = Theme::new(opts.color);
     let mut state = TuiState::new(opts.clone(), Instant::now());
     let mut session = Session::start(live_height(opts.qr))?;
-    drive(&mut session.terminal, &mut events, &mut state, &theme, ctrl_c()).await?;
+    drive(
+        &mut session.terminal,
+        &mut events,
+        &mut state,
+        &theme,
+        ctrl_c(),
+    )
+    .await?;
     session.close_cleanly();
     drop(session);
 
@@ -137,7 +149,9 @@ pub async fn run(mut events: Receiver<Event>, opts: TuiOptions) -> io::Result<Ou
         writeln!(stdout, "{}", text.strip_suffix('\n').unwrap_or(text))?;
         stdout.flush()?;
     }
-    state.outcome.ok_or_else(|| io::Error::other("TUI loop ended without an outcome"))
+    state
+        .outcome
+        .ok_or_else(|| io::Error::other("TUI loop ended without an outcome"))
 }
 
 /// Resolves on the first Ctrl-C. If the handler cannot be installed it never resolves: losing
@@ -253,10 +267,15 @@ struct Session {
 impl Session {
     fn start(height: u16) -> io::Result<Self> {
         let backend = CrosstermBackend::new(io::stdout());
-        let options = TerminalOptions { viewport: Viewport::Inline(height) };
+        let options = TerminalOptions {
+            viewport: Viewport::Inline(height),
+        };
         let terminal = Terminal::with_options(backend, options)?;
         TUI_ACTIVE.store(true, Ordering::SeqCst);
-        Ok(Self { terminal, clean: false })
+        Ok(Self {
+            terminal,
+            clean: false,
+        })
     }
 
     /// Records that [`drive`] finished and already parked the cursor under the summary.

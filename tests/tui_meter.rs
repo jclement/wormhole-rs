@@ -90,7 +90,11 @@ fn a_stalled_transfer_decays_towards_zero_after_the_grace_period() {
     meter.sample(t0, 0);
     meter.sample(t0 + ms(1_000), 1_000);
     let last = t0 + ms(1_000);
-    assert_eq!(meter.rate(last + STALL_GRACE), Some(1_000.0), "no decay within the grace");
+    assert_eq!(
+        meter.rate(last + STALL_GRACE),
+        Some(1_000.0),
+        "no decay within the grace"
+    );
     let later = last + STALL_GRACE + RATE_TIME_CONSTANT;
     let rate = meter.rate(later).expect("rate");
     assert!(close(rate, 1_000.0 * (-1.0f64).exp()), "{rate}");
@@ -104,7 +108,11 @@ fn a_stalled_transfer_decays_towards_zero_after_the_grace_period() {
 fn eta_is_remaining_bytes_over_rate() {
     assert_eq!(eta(250, 1_250, Some(100.0)), Some(Duration::from_secs(10)));
     assert_eq!(eta(1_250, 1_250, Some(100.0)), Some(Duration::ZERO));
-    assert_eq!(eta(2_000, 1_250, Some(100.0)), Some(Duration::ZERO), "overshoot clamps");
+    assert_eq!(
+        eta(2_000, 1_250, Some(100.0)),
+        Some(Duration::ZERO),
+        "overshoot clamps"
+    );
 }
 
 #[test]
@@ -114,8 +122,15 @@ fn eta_is_unknown_without_a_meaningful_rate_or_total() {
     assert_eq!(eta(0, 1_000, Some(0.5)), None);
     assert_eq!(eta(0, 1_000, Some(f64::NAN)), None);
     assert_eq!(eta(0, 0, Some(100.0)), None);
-    assert_eq!(eta(0, 1 << 40, Some(1.0)), Some(Duration::from_secs(1 << 40)));
-    assert_eq!(eta(0, u64::MAX, Some(1.0)), None, "beyond Duration's range: unknown, no panic");
+    assert_eq!(
+        eta(0, 1 << 40, Some(1.0)),
+        Some(Duration::from_secs(1 << 40))
+    );
+    assert_eq!(
+        eta(0, u64::MAX, Some(1.0)),
+        None,
+        "beyond Duration's range: unknown, no panic"
+    );
 }
 
 // ---- Formatting ----
@@ -174,18 +189,44 @@ fn tui_only_on_an_interactive_capable_terminal() {
         ..TuiEnvironment::default()
     };
     assert!(decide_tui(&tty));
-    assert!(decide_tui(&TuiEnvironment { term: None, ..tty.clone() }), "unset TERM is fine");
-    assert!(!decide_tui(&TuiEnvironment { stdout_is_tty: false, ..tty.clone() }));
-    assert!(!decide_tui(&TuiEnvironment { plain: true, ..tty.clone() }));
-    assert!(!decide_tui(&TuiEnvironment { hide_progress: true, ..tty.clone() }));
-    assert!(!decide_tui(&TuiEnvironment { ci: true, ..tty.clone() }));
-    assert!(!decide_tui(&TuiEnvironment { term: Some("dumb".into()), ..tty }));
+    assert!(
+        decide_tui(&TuiEnvironment {
+            term: None,
+            ..tty.clone()
+        }),
+        "unset TERM is fine"
+    );
+    assert!(!decide_tui(&TuiEnvironment {
+        stdout_is_tty: false,
+        ..tty.clone()
+    }));
+    assert!(!decide_tui(&TuiEnvironment {
+        plain: true,
+        ..tty.clone()
+    }));
+    assert!(!decide_tui(&TuiEnvironment {
+        hide_progress: true,
+        ..tty.clone()
+    }));
+    assert!(!decide_tui(&TuiEnvironment {
+        ci: true,
+        ..tty.clone()
+    }));
+    assert!(!decide_tui(&TuiEnvironment {
+        term: Some("dumb".into()),
+        ..tty
+    }));
 }
 
 // ---- Stage model ----
 
 fn send_opts() -> TuiOptions {
-    TuiOptions { role: Role::Send, verify: false, qr: false, color: false }
+    TuiOptions {
+        role: Role::Send,
+        verify: false,
+        qr: false,
+        color: false,
+    }
 }
 
 #[test]
@@ -196,25 +237,72 @@ fn steps_advance_with_the_events() {
         state.apply(event, t0);
         state.current_step()
     };
-    assert_eq!(step(Event::ConnectingMailbox { url: "ws://x/v1".into() }), Some(Step::Mailbox));
+    assert_eq!(
+        step(Event::ConnectingMailbox {
+            url: "ws://x/v1".into()
+        }),
+        Some(Step::Mailbox)
+    );
     assert_eq!(step(Event::Code("1-a-b".into())), Some(Step::Peer));
-    assert_eq!(step(Event::KeyEstablished { verifier: "ab".into() }), Some(Step::Transit));
-    let offer = OfferKind::File { name: "f".into(), size: 10 };
-    assert_eq!(step(Event::Offer { direction: Direction::Sending, kind: offer }), Some(Step::Transit));
-    let path = wormhole::ui::TransitPath::Relay { relay: "r:1".into() };
+    assert_eq!(
+        step(Event::KeyEstablished {
+            verifier: "ab".into()
+        }),
+        Some(Step::Transit)
+    );
+    let offer = OfferKind::File {
+        name: "f".into(),
+        size: 10,
+    };
+    assert_eq!(
+        step(Event::Offer {
+            direction: Direction::Sending,
+            kind: offer
+        }),
+        Some(Step::Transit)
+    );
+    let path = wormhole::ui::TransitPath::Relay {
+        relay: "r:1".into(),
+    };
     assert_eq!(step(Event::TransitConnected { path }), Some(Step::Transfer));
-    assert_eq!(step(Event::Progress { done: 5, total: 10 }), Some(Step::Transfer));
-    assert_eq!(step(Event::Progress { done: 10, total: 10 }), Some(Step::Verify));
-    assert_eq!(step(Event::Done { saved_to: None, sha256: Some("00".into()) }), None);
+    assert_eq!(
+        step(Event::Progress { done: 5, total: 10 }),
+        Some(Step::Transfer)
+    );
+    assert_eq!(
+        step(Event::Progress {
+            done: 10,
+            total: 10
+        }),
+        Some(Step::Verify)
+    );
+    assert_eq!(
+        step(Event::Done {
+            saved_to: None,
+            sha256: Some("00".into())
+        }),
+        None
+    );
 }
 
 #[test]
 fn text_transfers_skip_transit_and_verify() {
     let t0 = Instant::now();
     let mut state = TuiState::new(send_opts(), t0);
-    state.apply(Event::KeyEstablished { verifier: "ab".into() }, t0);
+    state.apply(
+        Event::KeyEstablished {
+            verifier: "ab".into(),
+        },
+        t0,
+    );
     let offer = OfferKind::Text { length: 3 };
-    state.apply(Event::Offer { direction: Direction::Sending, kind: offer }, t0);
+    state.apply(
+        Event::Offer {
+            direction: Direction::Sending,
+            kind: offer,
+        },
+        t0,
+    );
     assert_eq!(state.steps(), &[Step::Mailbox, Step::Peer, Step::Transfer]);
     assert_eq!(state.current_step(), Some(Step::Transfer));
 }
@@ -224,7 +312,13 @@ fn the_first_outcome_wins_and_freezes_the_clock() {
     let t0 = Instant::now();
     let mut state = TuiState::new(send_opts(), t0);
     state.apply(Event::Failed("nope".into()), t0 + ms(1_500));
-    state.apply(Event::Done { saved_to: None, sha256: None }, t0 + ms(2_000));
+    state.apply(
+        Event::Done {
+            saved_to: None,
+            sha256: None,
+        },
+        t0 + ms(2_000),
+    );
     state.finish(Outcome::Interrupted, t0 + ms(3_000));
     assert_eq!(state.outcome, Some(Outcome::Failed("nope".into())));
     assert_eq!(state.elapsed(t0 + ms(60_000)), ms(1_500));
@@ -233,13 +327,32 @@ fn the_first_outcome_wins_and_freezes_the_clock() {
 #[test]
 fn the_peer_command_mirrors_python() {
     let t0 = Instant::now();
-    let mut state = TuiState::new(TuiOptions { verify: true, ..send_opts() }, t0);
+    let mut state = TuiState::new(
+        TuiOptions {
+            verify: true,
+            ..send_opts()
+        },
+        t0,
+    );
     assert_eq!(state.peer_command(), None, "no code yet");
     state.apply(Event::Code("7-crossover-clockwork".into()), t0);
-    assert_eq!(state.peer_command().as_deref(), Some("wormhole receive --verify 7-crossover-clockwork"));
-    let mut receiver = TuiState::new(TuiOptions { role: Role::Receive, ..send_opts() }, t0);
+    assert_eq!(
+        state.peer_command().as_deref(),
+        Some("wormhole receive --verify 7-crossover-clockwork")
+    );
+    let mut receiver = TuiState::new(
+        TuiOptions {
+            role: Role::Receive,
+            ..send_opts()
+        },
+        t0,
+    );
     receiver.apply(Event::Code("7-crossover-clockwork".into()), t0);
-    assert_eq!(receiver.peer_command(), None, "the receiver has nobody to instruct");
+    assert_eq!(
+        receiver.peer_command(),
+        None,
+        "the receiver has nobody to instruct"
+    );
 }
 
 // ---- QR ----

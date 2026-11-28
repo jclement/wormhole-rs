@@ -33,7 +33,11 @@ impl Default for RateMeter {
 impl RateMeter {
     /// A meter with the given smoothing time constant and no samples yet.
     pub fn new(time_constant: Duration) -> Self {
-        Self { time_constant, last: None, rate: None }
+        Self {
+            time_constant,
+            last: None,
+            rate: None,
+        }
     }
 
     /// Records that `done` bytes (cumulative) had moved at `now`. Samples that go backwards in

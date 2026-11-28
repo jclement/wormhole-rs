@@ -58,7 +58,11 @@ const RELAY_GLYPH: &str = "↻";
 
 /// The inline viewport height the live panel needs for these options.
 pub fn live_height(qr: bool) -> u16 {
-    let inner = if qr { TEXT_ROWS.max(QR_ROWS) } else { TEXT_ROWS };
+    let inner = if qr {
+        TEXT_ROWS.max(QR_ROWS)
+    } else {
+        TEXT_ROWS
+    };
     inner + 2
 }
 
@@ -124,8 +128,15 @@ impl LiveView<'_> {
         if inner.width < qr_width + 2 + MIN_TEXT_WIDTH {
             return (inner, None);
         }
-        let text = Rect { width: inner.width - qr_width - 2, ..inner };
-        let qr = Rect { x: inner.right() - qr_width, width: qr_width, ..inner };
+        let text = Rect {
+            width: inner.width - qr_width - 2,
+            ..inner
+        };
+        let qr = Rect {
+            x: inner.right() - qr_width,
+            width: qr_width,
+            ..inner
+        };
         (text, Some(qr))
     }
 
@@ -163,12 +174,25 @@ impl LiveView<'_> {
             buf.set_line(area.x, area.y + 1, &waiting, area.width);
             return;
         };
-        let style = if self.state.key_confirmed { theme.code_used } else { theme.code };
-        let pad = if code.chars().count() + PAD * 2 <= usize::from(area.width) { PAD } else { 0 };
+        let style = if self.state.key_confirmed {
+            theme.code_used
+        } else {
+            theme.code
+        };
+        let pad = if code.chars().count() + PAD * 2 <= usize::from(area.width) {
+            PAD
+        } else {
+            0
+        };
         let text = format!("{}{code}{}", " ".repeat(pad), " ".repeat(pad));
         let width = (text.chars().count() as u16).min(area.width);
         for row in 0..3u16.min(area.height) {
-            let slab = Rect { x: area.x, y: area.y + row, width, height: 1 };
+            let slab = Rect {
+                x: area.x,
+                y: area.y + row,
+                width,
+                height: 1,
+            };
             buf.set_style(slab, style);
         }
         if area.height > 1 {
@@ -400,7 +424,9 @@ impl Widget for SummaryView<'_> {
         };
         // Lines are already broken at phrase boundaries; this only catches a single phrase
         // wider than the terminal (a long path or file name).
-        Paragraph::new(lines).wrap(Wrap { trim: false }).render(area, buf);
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .render(area, buf);
     }
 }
 
@@ -429,7 +455,10 @@ impl SummaryView<'_> {
         if let Some(duration) = state.transfer_duration(self.now) {
             details.push(vec![Span::styled(format_duration(duration), theme.text)]);
             if let Some(speed) = average_speed(state.progress.done, duration) {
-                details.push(vec![Span::styled(format!("{} avg", format_rate(speed)), theme.text)]);
+                details.push(vec![Span::styled(
+                    format!("{} avg", format_rate(speed)),
+                    theme.text,
+                )]);
             }
         }
         if state.transit.is_some() {
@@ -442,11 +471,21 @@ impl SummaryView<'_> {
                 Span::styled(" ✓", theme.ok),
             ]);
         }
-        lines.extend(wrap_segments(details, Span::styled(" · ", theme.dim), width, "  "));
+        lines.extend(wrap_segments(
+            details,
+            Span::styled(" · ", theme.dim),
+            width,
+            "  ",
+        ));
         if let Some(path) = saved_to {
             let path = Span::styled(printable(&path.display().to_string()), theme.strong);
             let label = vec![Span::styled("saved to", theme.dim)];
-            lines.extend(wrap_segments(vec![label, vec![path]], Span::raw(" "), width, "  "));
+            lines.extend(wrap_segments(
+                vec![label, vec![path]],
+                Span::raw(" "),
+                width,
+                "  ",
+            ));
         }
         lines
     }
@@ -490,14 +529,23 @@ fn verifier_lines(verifier: &str, width: usize, theme: &Theme) -> [Line<'static>
     const LABEL: &str = "Verifier ";
     let label = Span::styled(LABEL, theme.dim);
     if LABEL.len() + verifier.chars().count() <= width || !verifier.is_ascii() {
-        return [Line::from(vec![label, Span::styled(verifier.to_string(), theme.strong)]), Line::default()];
+        return [
+            Line::from(vec![
+                label,
+                Span::styled(verifier.to_string(), theme.strong),
+            ]),
+            Line::default(),
+        ];
     }
     let (first, second) = verifier.split_at(verifier.len().div_ceil(2));
     let first = Span::styled(first.to_string(), theme.strong);
     let second = Span::styled(second.to_string(), theme.strong);
     if LABEL.len() + first.width() <= width {
         let indent = Span::raw(" ".repeat(LABEL.len()));
-        return [Line::from(vec![label, first]), Line::from(vec![indent, second])];
+        return [
+            Line::from(vec![label, first]),
+            Line::from(vec![indent, second]),
+        ];
     }
     [Line::from(first), Line::from(second)]
 }
@@ -536,7 +584,12 @@ fn describe_offer(kind: &OfferKind, theme: &Theme) -> Vec<Span<'static>> {
             dot(),
             Span::styled(format_bytes(*size), theme.text),
         ],
-        OfferKind::Directory { name, total_bytes, file_count, .. } => vec![
+        OfferKind::Directory {
+            name,
+            total_bytes,
+            file_count,
+            ..
+        } => vec![
             Span::styled(format!("{}/", printable(name)), theme.strong),
             dot(),
             Span::styled(plural(*file_count, "file"), theme.text),
@@ -564,11 +617,17 @@ fn offer_size(offer: Option<&OfferKind>) -> u64 {
 /// characters, and an escape sequence in a cell would be written straight to the terminal;
 /// replace them before display. Newlines go too: every row here is a single line.
 fn printable(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { '\u{fffd}' } else { c }).collect()
+    text.chars()
+        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .collect()
 }
 
 fn plural(count: u64, noun: &str) -> String {
-    if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
 }
 
 /// The host and port of a mailbox URL, for the status line: `relay.magic-wormhole.io:4000`.

@@ -207,9 +207,53 @@ the harness asserts on it.
 ## ui
 
 `transfer` reports progress through `ui::Event` on a channel; it never prints. The CLI picks
-`tui` when stdout is a TTY and `--plain`/`NO_COLOR`/`CI` is not set, otherwise `plain`.
-The TUI shows the code (large, copyable), connection state (mailbox → key → direct/relay
-transit), a progress gauge with throughput and ETA, and the verified sha256 at the end.
+the TUI with `ui::tui::should_use_tui(plain, hide_progress)`: stdout is a terminal, no
+`--plain`/`--hide-progress`, `CI` unset, `TERM` not `dumb`. Otherwise it uses `plain`.
+**`NO_COLOR` does not select plain**: it keeps the TUI and drops its colour (styles keep only
+bold/dim/reverse, so the code slab is reverse video).
+
+### TUI (`src/ui/tui.rs`, `src/ui/tui/`, `src/ui/theme.rs`)
+
+```rust
+let opts = TuiOptions { verify, qr, ..TuiOptions::new(Role::Send) }; // colour from NO_COLOR
+let outcome: Outcome = ui::tui::run(events /* mpsc::Receiver<Event> */, opts).await?;
+// Outcome::{Done, Failed(msg), Interrupted, Abandoned}; on Interrupted abort the transfer, exit 130
+```
+
+- **Inline viewport, never the alternate screen**, so what it leaves stays in scrollback.
+  While running it draws a rounded panel: the code as a three-row slab (spaces as padding,
+  so a triple-click copies just the code), `On the other computer: wormhole receive [--verify]
+  <code>` (sender, Python's wording), a stepper `mailbox ─ peer ─ transit ─ transfer ─ verified`
+  with a spinner on the active step (text transfers skip transit and verified), a status line
+  (what it is waiting for, then `⚡ direct ip:port` or `↻ relay host:port`), the offer, a gauge,
+  and `done / total · speed · ETA`. The elapsed clock sits in the border.
+- **Finish**: the panel is replaced by a 2–4 line summary (what, size, time, average speed,
+  path, short sha256 marked ✓, saved-to path; failures in red with the human message and the
+  step it stopped at), and the cursor is parked on the next row. A received text message is
+  printed to stdout *after* teardown, unclipped.
+- **Speed** is an EWMA with a 2 s time constant weighted by sample spacing
+  (`alpha = 1 - e^(-dt/tau)`); after 1 s without progress it decays, so a stall stops claiming
+  its last speed. ETA = remaining / speed, unknown below 1 B/s.
+- **`--qr`**: Python's payload (`wormhole-transfer:<code>`, ECC M, one-module quiet zone) in
+  half-block characters beside the panel when there is room (≥ ~72 columns); white-on-black
+  in colour so it scans on light terminals. Rendered with `qrcodegen` (Nayuki's encoder:
+  one file, no dependencies) — the reason for that dependency.
+- **Narrow terminals**: below 40 columns the border goes; long hints, the stepper, the
+  verifier and the summary each have a shorter fallback rather than clipping mid-word.
+  Resizes are picked up on the next frame (≤ 100 ms; ratatui re-measures on every draw).
+- **Terminal hygiene**: no raw mode, so the only state to restore is the hidden cursor and its
+  row. A drop guard restores on every return path; a panic hook does it on panic (release
+  builds abort on panic, so destructors would not run). Ctrl-C is caught via tokio's signal
+  handler and becomes `Outcome::Interrupted` after the summary is drawn.
+- **Untrusted text** (file names, relay hints, MOTD) has control characters replaced before it
+  reaches a cell, so a hostile file name cannot emit escape sequences through the panel.
+- **Tests**: `tests/tui_render.rs` renders every stage into a ratatui buffer at 30/40/80/120
+  columns and compares with `tests/golden/*.txt` (`UPDATE_GOLDEN=1` to regenerate, then review
+  the diff), and checks the `NO_COLOR` theme yields identical text with no colour;
+  `tests/tui_loop.rs` runs the event loop on an inline `TestBackend`; `tests/tui_meter.rs`
+  covers the speed/ETA maths, formatting and the TUI-or-plain decision.
+  `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
+  transfers through the real TUI with no network.
 
 ## dilation (phase 2)
 
@@ -251,6 +295,10 @@ wormhole-william does not support it.
    out (upstream's `ifconfig` scraping fails in slim containers) and without `unsafe` in our
    code; `socket2` was already in the tree via tokio and is needed for an IPv6-only listener
    (`IPV6_V6ONLY`).
+7. **`qrcodegen` for `--qr`** (2026-11-27): a single-file, dependency-free QR encoder; the TUI
+   draws it itself with half-blocks rather than pulling a terminal-rendering QR crate.
+8. **TUI in an inline viewport, `NO_COLOR` keeps the TUI** (2026-11-27): the result must stay in
+   scrollback like ordinary output, and `NO_COLOR` is about colour, not about layout.
 
 ## Known limitations
 

@@ -59,7 +59,11 @@ pub struct Theme {
 impl Theme {
     /// The theme for this run: the colour palette, or modifiers only when `color` is false.
     pub fn new(color: bool) -> Self {
-        if color { Self::colored() } else { Self::plain() }
+        if color {
+            Self::colored()
+        } else {
+            Self::plain()
+        }
     }
 
     /// The theme the environment asks for: colour unless `NO_COLOR` is set to anything
