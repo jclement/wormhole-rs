@@ -445,9 +445,13 @@ impl MailboxClient {
         }
     }
 
+    /// Waits for the server's `welcome`, skipping anything else, within one
+    /// [`RESPONSE_TIMEOUT`] for the whole wait: a server chattering unrelated messages must
+    /// not keep restarting the clock (finding 18).
     async fn await_welcome(&mut self) -> Result<Welcome, WormholeError> {
+        let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         loop {
-            let message = tokio::time::timeout(RESPONSE_TIMEOUT, self.recv())
+            let message = tokio::time::timeout_at(deadline, self.recv())
                 .await
                 .map_err(|_| WormholeError::Io("timed out waiting for server welcome".into()))??;
             if let ServerMessage::Welcome { welcome } = message {
@@ -826,6 +830,33 @@ mod tests {
         }
         client.shutdown().await;
         server.abort();
+    }
+
+    /// Finding 18: irrelevant server chatter must not keep restarting the welcome timeout.
+    #[tokio::test(start_paused = true)]
+    async fn welcome_wait_has_one_deadline() {
+        let (in_tx, in_rx) = mpsc::channel(4);
+        let mut client = detached_client("me");
+        client.inbound = in_rx;
+        let chatter = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                let item = Inbound {
+                    result: Ok(ServerMessage::Unknown),
+                    _budget: None,
+                };
+                if in_tx.send(item).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(300), client.await_welcome())
+            .await
+            .expect("welcome wait never timed out");
+        assert!(matches!(result, Err(WormholeError::Io(_))), "{result:?}");
+        assert!(started.elapsed() <= RESPONSE_TIMEOUT + Duration::from_secs(1));
+        chatter.abort();
     }
 
     #[tokio::test]

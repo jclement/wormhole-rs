@@ -56,6 +56,8 @@ snow = { version = "0.10", default-features = false, features = ["default-resolv
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
+# paused-clock tests for timeouts (start_paused)
+tokio = { version = "1", features = ["test-util"] }
 proptest = "1"
 tempfile = "3"
 
