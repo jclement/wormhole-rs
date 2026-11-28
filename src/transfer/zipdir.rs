@@ -396,7 +396,13 @@ pub fn extract_zip(
         let mut entry = archive
             .by_index(index)
             .map_err(|err| ZipDirError::Zip(err.to_string()))?;
-        let raw_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        // The library's decoding honours the zip's UTF-8 flag (CP437 when it is clear, as
+        // legacy zippers write); lossy UTF-8 of the raw bytes mangled and collided those
+        // names (finding 15). The safety checks below apply to the decoded name.
+        let raw_name = entry
+            .name()
+            .map_err(|err| ZipDirError::Zip(format!("undecodable entry name: {err}")))?
+            .into_owned();
         let unsafe_entry = |reason| ZipDirError::Unsafe {
             name: raw_name.clone(),
             reason,
@@ -809,6 +815,78 @@ mod tests {
             1,
             "only the zip is left"
         );
+    }
+
+    /// A stored (uncompressed) zip whose names are raw bytes with the UTF-8 flag clear, as
+    /// older zippers write CP437. The zip crate's writer always sets the flag, so this is by
+    /// hand: local headers, central directory, end record.
+    fn legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 == 1 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            let (crc, size, name_len) = (crc32(data), data.len() as u32, name.len() as u16);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags=0, stored, time, date
+            for field in [crc, size, size] {
+                out.extend_from_slice(&field.to_le_bytes());
+            }
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for field in [crc, size, size] {
+                central.extend_from_slice(&field.to_le_bytes());
+            }
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&[0; 8]); // extra, comment, disk, internal attrs
+            central.extend_from_slice(&0u32.to_le_bytes()); // external attrs: no Unix mode
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let central_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        let count = entries.len() as u16;
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Finding 15: names without the UTF-8 flag are CP437 and must be decoded as such, not
+    /// as lossy UTF-8 (which turns é into U+FFFD and makes distinct names collide).
+    #[test]
+    fn cp437_names_are_decoded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("legacy.zip");
+        // 0x82 is é and 0x8a is è in CP437.
+        fs::write(
+            &zip_path,
+            legacy_zip(&[(b"caf\x82.txt", b"e acute"), (b"caf\x8a.txt", b"e grave")]),
+        )
+        .unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        assert_eq!(fs::read(out.path().join("café.txt")).unwrap(), b"e acute");
+        assert_eq!(fs::read(out.path().join("cafè.txt")).unwrap(), b"e grave");
     }
 
     #[test]
