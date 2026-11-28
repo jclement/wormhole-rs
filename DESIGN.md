@@ -228,6 +228,12 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   against `filesize` (or `numbytes + zipsize`). Exactly `filesize` bytes are accepted; more
   is an error. Everything is written under a temporary name in the destination directory
   and renamed into place only after verification, so errors and Ctrl-C leave nothing.
+  Publication never clobbers unless overwriting was chosen: the kernel's no-replace rename
+  (`renameat2(RENAME_NOREPLACE)` / macOS `renamex_np(RENAME_EXCL)`, via rustix) decides
+  atomically; elsewhere files are hard-linked into place (atomic too) and unlinked from the
+  temp name. **Still racy**: a directory on a Unix other than Linux/macOS, or on a filesystem
+  without no-replace rename, is checked then renamed (on Windows the rename itself refuses to
+  replace anything for a directory).
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
   soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear;
