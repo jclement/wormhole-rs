@@ -81,7 +81,9 @@ pub struct DilationConfig {
     /// Upper bound for one connection's handshake.
     pub handshake_timeout: Duration,
     /// Unacknowledged outbound bytes (all subchannels together) before writes wait. Bounds
-    /// the replay queue, which must survive a reconnection.
+    /// the replay queue, which must survive a reconnection: every queued record counts at
+    /// its encoded size plus 64 bytes. OPEN and CLOSE may go a quarter past it; a peer that
+    /// stops acknowledging beyond that ends dilation (finding r2#2).
     pub send_window: usize,
     /// Buffered inbound bytes in any one subchannel before we stop reading the connection
     /// (upstream pauses the whole connection when any subchannel is full, and so do we).

@@ -27,7 +27,7 @@ use super::budget::Charge;
 use super::manager::Command;
 use super::noise::NOISE_MAX_PAYLOAD;
 use super::record::DATA_HEADER_LEN;
-use super::reliable::Window;
+use super::reliable::{Window, data_cost};
 
 /// The largest DATA payload we send: one record then fits one Noise message.
 pub const MAX_DATA_CHUNK: usize = NOISE_MAX_PAYLOAD - DATA_HEADER_LEN;
@@ -218,20 +218,23 @@ impl AsyncWrite for Subchannel {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let want = buf.len().min(MAX_DATA_CHUNK);
-        let granted = match ready!(this.window.poll_reserve(cx, want)) {
+        // The window counts what the replay queue will hold, record overhead included.
+        let overhead = data_cost(0);
+        let want = data_cost(buf.len().min(MAX_DATA_CHUNK));
+        let granted = match ready!(this.window.poll_reserve(cx, data_cost(1), want)) {
             Ok(granted) => granted,
             Err(()) => return Poll::Ready(Err(Self::broken("dilation has stopped"))),
         };
+        let payload = granted - overhead;
         let command = Command::Data {
             scid: this.scid,
-            data: buf[..granted].to_vec(),
+            data: buf[..payload].to_vec(),
         };
         if this.commands.send(command).is_err() {
             this.window.release(granted);
             return Poll::Ready(Err(Self::broken("dilation has stopped")));
         }
-        Poll::Ready(Ok(granted))
+        Poll::Ready(Ok(payload))
     }
 
     /// Bytes are queued for reliable delivery as soon as `poll_write` accepts them; there is

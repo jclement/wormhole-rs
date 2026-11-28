@@ -149,7 +149,8 @@ impl Record {
         }
     }
 
-    fn encoded_len(&self) -> usize {
+    /// The length of [`Record::encode`]'s output.
+    pub fn encoded_len(&self) -> usize {
         match self {
             Record::Kcm => 1,
             Record::Ping(_) | Record::Pong(_) | Record::Ack { .. } => 5,

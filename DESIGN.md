@@ -445,8 +445,12 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   KCM on it, and drops the connector (closing every other attempt and listener). The
   follower takes the connection on which the leader's KCM arrives.
 - **L3, the selected connection**: a reader task (records → bounded queue → manager) and a
-  writer task (in-order batches; within a batch only the last ACK is sent, since an ACK
-  retires everything up to its number). Keepalive: the **leader** pings on connect and
+  writer task. The writer's sequenced input (OPEN/DATA/CLOSE, in order) is bounded by the
+  replay budget below; PING, PONG and ACK never queue up: they sit in one slot each, filled
+  by the manager and coalesced *before* anything is queued (the latest PING/PONG id, the
+  highest ACK, since an ACK retires everything up to its number), and the writer sends the
+  slots first. So a peer that sends PINGs while never reading makes us hold at most one
+  PONG (finding r2#2). Keepalive: the **leader** pings on connect and
   every `ping_interval` (30 s) and drops a connection that has delivered **no record** for
   two intervals; PING is answered with PONG. (Python's leader re-pings on every PONG and
   counts only PONGs; ours is the documented 30/60 s rule. Neither side sends unprovoked
@@ -476,9 +480,16 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   the leader starts its new connector only after `reconnecting`). Subchannels never
   notice, except as a pause. If the mailbox connection is lost, the current connection
   carries on; the next reconnection then fails dilation.
-- **Flow control**: writes reserve room in a shared **send window** (4 MiB of unACKed DATA
-  across all subchannels) and wait when it is full, which also bounds the replay queue
-  through a disconnection (Python's queue is unbounded). Reads drain per-subchannel
+- **Flow control**: writes reserve room in a shared **send window** (4 MiB of unACKed
+  records across all subchannels) and wait when it is full, which also bounds the replay
+  queue through a disconnection (Python's queue is unbounded). The window is the **replay
+  budget** and counts every queued record at its encoded size plus 64 bytes of overhead
+  (finding r2#2): DATA is reserved by its writer; OPEN and CLOSE, which the manager queues
+  and cannot make wait, may pass the window by a headroom (a quarter of it, at least
+  16 KiB), holding DATA back until ACKs arrive. Running out of headroom means the peer has
+  stopped acknowledging: a local `open()` fails (try later), and a CLOSE ends dilation
+  (`the peer is not acknowledging our records`). That stops a peer that keeps opening
+  subchannels we refuse or close and never ACKs our CLOSEs. Reads drain per-subchannel
   buffers; when any buffer passes `receive_buffer` (1 MiB) the manager stops reading the
   connection until it drains to half — upstream's "pause everything if any subchannel is
   full". Consequence, as in Python: an unaccepted or unread subchannel stalls the others

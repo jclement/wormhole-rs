@@ -17,6 +17,8 @@ use crate::transit::hints::Hint;
 
 /// Generous bound for anything that should happen promptly on localhost.
 pub const PROMPT: Duration = Duration::from_secs(20);
+/// The raw peer's socket receive buffer.
+const PEER_RECEIVE_BUFFER: u32 = 16 << 10;
 
 /// The hand-driven peer: the follower end of the victim's selected connection.
 pub struct RawPeer {
@@ -84,9 +86,12 @@ async fn follow(wormhole: &mut Wormhole) -> L2Connection {
         side,
         timeout: PROMPT,
     };
-    let stream = tokio::net::TcpStream::connect((target.hostname.as_str(), target.port))
-        .await
-        .unwrap();
+    // A small, fixed receive buffer (no autotuning), so a test that stops reading finds
+    // out quickly how much the victim queues behind a blocked socket.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(PEER_RECEIVE_BUFFER).unwrap();
+    let address = format!("{}:{}", target.hostname, target.port);
+    let stream = socket.connect(address.parse().unwrap()).await.unwrap();
     connection::establish(stream, &params, false, "raw peer".into())
         .await
         .unwrap()
@@ -244,4 +249,77 @@ async fn long_subprotocol_names_are_refused() {
         refused.is_ok(),
         "a 300-byte name was kept waiting for a listener"
     );
+}
+
+// ---- r2#2: control traffic and the replay queue ----
+
+use super::manager::{Command, Inspection};
+
+async fn inspect(victim: &Dilated) -> Inspection {
+    victim
+        .request(|reply| Command::Inspect { reply })
+        .await
+        .unwrap()
+}
+
+/// Finding r2#2: a peer that never reads but keeps sending PINGs used to make us queue a
+/// PONG (and an ACK) per record without limit behind a blocked socket. Answers now wait in
+/// coalescing slots: at most one PONG, one PING and one ACK at a time.
+#[tokio::test]
+async fn pings_from_a_peer_that_never_reads_do_not_pile_up() {
+    let (victim, mut peer) = victim_and_peer(DilationConfig::default()).await;
+    // ~15 MB of PONGs: far more than the victim's send buffer can take.
+    for n in 0u32..600_000 {
+        let ping = Record::Ping(n.to_be_bytes());
+        tokio::time::timeout(PROMPT, peer.connection.writer.send(&ping))
+            .await
+            .expect("the victim stopped reading")
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await; // let it process them all
+    let seen = inspect(&victim).await;
+    assert!(seen.writer_backlog <= 64, "{seen:?}");
+}
+
+/// Finding r2#2: refused opens are answered with a sequenced CLOSE that stays queued for
+/// replay until ACKed. A peer that keeps opening, closing and never ACKing used to grow
+/// that queue without limit while the subchannel count stayed small. OPEN/CLOSE now count
+/// against the replay budget, and a peer that runs it out ends dilation.
+#[tokio::test]
+async fn refused_opens_that_are_never_acked_are_bounded() {
+    let config = DilationConfig {
+        send_window: 64 << 10,
+        ..DilationConfig::default()
+    };
+    let (victim, mut peer) = victim_and_peer(config).await;
+    let mut seqnum = 0;
+    let mut send = async |record: Record| {
+        peer.connection.writer.send(&record).await.unwrap();
+    };
+    for n in 0..256u32 {
+        send(open(seqnum, 2 + 2 * n, "nobody")).await; // fill the pending-open table
+        seqnum += 1;
+    }
+    for n in 256..3000u32 {
+        let scid = 2 + 2 * n;
+        send(open(seqnum, scid, "nobody")).await; // refused: CLOSE back
+        send(Record::Close {
+            seqnum: seqnum + 1,
+            scid,
+        })
+        .await; // retires the entry; their CLOSE is never ACKed
+        seqnum += 2;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stopped = victim.status().borrow().stopped.clone();
+    match stopped {
+        Some(reason) => assert!(reason.contains("acknowledg"), "{reason}"),
+        None => {
+            let seen = inspect(&victim).await;
+            panic!(
+                "still running with {} records kept for replay",
+                seen.replay_records
+            );
+        }
+    }
 }
