@@ -453,7 +453,9 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
 - **L5, subchannels**: `Dilated::open(name)` (after the first connection) allocates an id
   (leader odd from 1, follower even from 2, step 2) and queues OPEN; the peer's OPEN goes
   to `Dilated::listen(name)`'s `SubchannelListener`, or waits (≤ 256 across names) until a
-  listener for that name appears. A `Subchannel` is `AsyncRead + AsyncWrite` with
+  listener for that name appears. Beyond that an OPEN is refused: CLOSE straight back, and
+  any DATA the peer still sends on it is discarded (no handle could ever read it, so
+  buffering it would pause every subchannel; finding r2#3). A `Subchannel` is `AsyncRead + AsyncWrite` with
   upstream's **half-close** semantics: `shutdown()`/drop sends CLOSE and reading continues;
   the peer's CLOSE is EOF and writing may continue; the entry is gone when both CLOSEs have
   crossed. Python's non-half-closeable protocols answer a CLOSE with CLOSE at once. DATA

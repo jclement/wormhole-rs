@@ -449,3 +449,34 @@ async fn leader_keepalive_replaces_a_silently_dead_connection() {
     let loss = leader.status().borrow().last_loss.clone();
     assert_eq!(loss.as_deref(), Some("no traffic for two ping intervals"));
 }
+
+/// Finding r2#3: an OPEN refused because too many opens are already waiting must not leave
+/// an orphan that buffers data nobody can read. Data on the refused channel (sent before
+/// its sender saw the refusal) used to fill its buffer and pause the whole connection, so
+/// an unrelated subchannel never got through.
+#[tokio::test]
+async fn refused_open_cannot_stall_other_subchannels() {
+    const PENDING_CAP: usize = 256; // the manager's MAX_PENDING_OPENS
+    let small = DilationConfig {
+        receive_buffer: 4 * 1024,
+        ..config()
+    };
+    let (_server, a, b) = dilated_pair(small.clone(), small).await;
+    let mut waiting = Vec::new();
+    for _ in 0..PENDING_CAP {
+        waiting.push(b.open("nobody-listens").await.unwrap());
+    }
+    // The peer refuses this one, but our half-close side may still write.
+    let mut refused = b.open("nobody-listens").await.unwrap();
+    refused.write_all(&pattern(64 * 1024, 7)).await.unwrap();
+
+    serve_echo(&a, "echo").await;
+    let data = pattern(100_000, 3);
+    let back = tokio::time::timeout(Duration::from_secs(10), async {
+        round_trip(b.open("echo").await.unwrap(), data.clone()).await
+    })
+    .await
+    .expect("an unrelated subchannel stalled behind the refused one");
+    assert_eq!(back, data);
+    drop(waiting);
+}

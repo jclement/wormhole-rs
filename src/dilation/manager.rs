@@ -588,13 +588,28 @@ impl Manager {
         }
         let pending: usize = self.pending_opens.values().map(VecDeque::len).sum();
         if pending >= MAX_PENDING_OPENS {
-            let _ = self.local_close(scid); // refuse: CLOSE right back
+            self.refuse(scid);
             return;
         }
         self.pending_opens
             .entry(subprotocol)
             .or_default()
             .push_back(scid);
+    }
+
+    /// Refuses the peer's subchannel `scid`: CLOSE right back, and no consumer for its
+    /// data. CLOSE is only a half-close, so the peer may keep sending DATA (some is often
+    /// already in flight); with no handle that could ever drain it, buffering it would
+    /// fill the buffer and pause every other subchannel for good (finding r2#3). Python's
+    /// `inbound.py` drops a refused entry the same way. The entry stays only so the
+    /// closing handshake can finish.
+    fn refuse(&mut self, scid: u32) {
+        if let Some(entry) = self.subchannels.get_mut(&scid) {
+            entry.handle_alive = false;
+            entry.shared.discard();
+        }
+        self.full.remove(&scid);
+        let _ = self.local_close(scid);
     }
 
     /// Hands an inbound subchannel to its listener (whose existence the caller checked).
