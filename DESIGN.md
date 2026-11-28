@@ -237,6 +237,10 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
   soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear.
+  Directories are bounded separately, since `numfiles` legitimately excludes them (finding
+  10): at most 100 000 directories (explicit or implied by entry paths) and 128 path
+  components per entry, and a central directory with more entries than files + directories
+  allow is refused before anything is created.
   **Staging is private from the first instant** (findings 4, 16): the staging directory is
   0700 and every directory/file in it is created 0700/0600 through `transfer/beneath.rs`,
   relative to an open directory handle with `O_NOFOLLOW`, so a symlink swapped into the

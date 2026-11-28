@@ -305,10 +305,7 @@ fn plan_bulk(offer: &Offer, options: &ReceiveOptions) -> Result<BulkPlan, (&'sta
                 total_bytes: *numbytes,
                 file_count: *numfiles,
             };
-            let limits = ExtractLimits {
-                max_files: *numfiles,
-                max_bytes: *numbytes,
-            };
+            let limits = ExtractLimits::for_offer(*numfiles, *numbytes);
             (
                 dirname,
                 kind,

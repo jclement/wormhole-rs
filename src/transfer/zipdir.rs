@@ -47,7 +47,7 @@ pub enum ZipDirError {
     #[error("unsafe entry {name:?} in the received zip: {reason}")]
     Unsafe { name: String, reason: &'static str },
     #[error(
-        "the received zip holds more than the {limit} {what} the sender offered; refusing to unpack it"
+        "the received zip holds more than {limit} {what} (what the sender offered, or our own limit); refusing to unpack it"
     )]
     OverLimit { what: &'static str, limit: u64 },
 }
@@ -204,11 +204,42 @@ fn arcname(relative: &Path) -> String {
 
 // ---- Receiving ----
 
-/// The limits the offer promised; extraction stops the moment either is exceeded.
+/// Most directories (explicit entries plus implied parents) one received zip may create.
+/// The offer says nothing about directories (`numfiles` counts regular files only), so this
+/// is our own bound on metadata and inodes (finding 10); generous for real trees.
+pub const MAX_DIRECTORIES: u64 = 100_000;
+
+/// Deepest path (in components) a zip entry may have. Real trees are a few dozen deep;
+/// beyond PATH_MAX-ish depths every entry multiplies directory work.
+pub const MAX_PATH_DEPTH: usize = 128;
+
+/// What extraction may do: the offer's promises plus our own metadata bounds. Extraction
+/// stops the moment any is exceeded.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtractLimits {
+    /// Regular files (the offer's `numfiles`).
     pub max_files: u64,
+    /// Decompressed bytes (the offer's `numbytes`).
     pub max_bytes: u64,
+    /// Directories created, explicit or implied ([`MAX_DIRECTORIES`]).
+    pub max_dirs: u64,
+}
+
+impl ExtractLimits {
+    /// The limits for an offer of `numfiles` files totalling `numbytes`.
+    pub fn for_offer(numfiles: u64, numbytes: u64) -> Self {
+        ExtractLimits {
+            max_files: numfiles,
+            max_bytes: numbytes,
+            max_dirs: MAX_DIRECTORIES,
+        }
+    }
+
+    /// Entries a well-formed zip within these limits can have: one per file and directory.
+    /// Checked as soon as the central directory is read, before anything is created.
+    fn max_entries(&self) -> u64 {
+        self.max_files.saturating_add(self.max_dirs)
+    }
 }
 
 /// Turns a zip entry name into a safe relative path, or explains why it is not one.
@@ -324,6 +355,14 @@ pub fn extract_zip(
     let file = File::open(zip_path).map_err(io_err("opening the received zip"))?;
     let mut archive = ZipArchive::new(io::BufReader::new(file))
         .map_err(|err| ZipDirError::Zip(err.to_string()))?;
+    // The central directory is already in memory (bounded by the zip's size, which the
+    // free-space check covered); refuse an over-long one before touching the disk.
+    if archive.len() as u64 > limits.max_entries() {
+        return Err(ZipDirError::OverLimit {
+            what: "entries",
+            limit: limits.max_entries(),
+        });
+    }
     let temp = TempPath::create_dir(parent, stem).map_err(io_err(format!(
         "creating a directory in {}",
         parent.display()
@@ -347,18 +386,32 @@ pub fn extract_zip(
             reason,
         };
         let relative = sanitize_entry_name(&raw_name).map_err(unsafe_entry)?;
+        if relative.components().count() > MAX_PATH_DEPTH {
+            return Err(unsafe_entry("path is too deep"));
+        }
         let mode = entry.unix_mode();
         let kind = mode.map(|mode| mode & S_IFMT).unwrap_or(0);
         if entry.is_symlink() || !(kind == 0 || kind == S_IFREG || kind == S_IFDIR) {
             return Err(unsafe_entry("symlink, device, FIFO or socket"));
         }
+        let is_dir = entry.is_dir() || kind == S_IFDIR;
         extracted.note_parents(&relative);
-        if entry.is_dir() || kind == S_IFDIR {
+        if is_dir {
+            extracted.dir_modes.insert(relative.clone(), mode);
+        }
+        // Every distinct directory is in dir_modes, so this bounds directory creation
+        // (explicit and implied) before any of it happens.
+        if extracted.dir_modes.len() as u64 > limits.max_dirs {
+            return Err(ZipDirError::OverLimit {
+                what: "directories",
+                limit: limits.max_dirs,
+            });
+        }
+        if is_dir {
             extracted
                 .root
                 .create_dir_all(&relative)
                 .map_err(io_err(format!("creating {raw_name:?}")))?;
-            extracted.dir_modes.insert(relative, mode);
             continue;
         }
         files += 1;
@@ -450,6 +503,7 @@ mod tests {
     const ROOMY: ExtractLimits = ExtractLimits {
         max_files: 100,
         max_bytes: 1 << 20,
+        max_dirs: 100,
     };
 
     #[test]
@@ -542,10 +596,7 @@ mod tests {
         );
 
         let out = tempfile::tempdir().unwrap();
-        let limits = ExtractLimits {
-            max_files: built.file_count,
-            max_bytes: built.total_bytes,
-        };
+        let limits = ExtractLimits::for_offer(built.file_count, built.total_bytes);
         let extracted = extract_zip(built.temp.path(), out.path(), "tree", limits).unwrap();
         let dest = out.path().join("tree");
         extracted.publish(&dest).unwrap();
@@ -638,10 +689,7 @@ mod tests {
         let zip_path = tmp.path().join("bomb.zip");
         let zeros = vec![0u8; 2 << 20];
         write_zip(&zip_path, &[("zeros", &zeros)]);
-        let limits = ExtractLimits {
-            max_files: 1,
-            max_bytes: 1 << 20,
-        };
+        let limits = ExtractLimits::for_offer(1, 1 << 20);
         let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
         assert!(
             matches!(err, ZipDirError::OverLimit { what: "bytes", .. }),
@@ -649,14 +697,77 @@ mod tests {
         );
 
         write_zip(&zip_path, &[("a", b"1"), ("b", b"2"), ("c", b"3")]);
-        let limits = ExtractLimits {
-            max_files: 2,
-            max_bytes: 100,
-        };
+        let limits = ExtractLimits::for_offer(2, 100);
         let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
         assert!(
             matches!(err, ZipDirError::OverLimit { what: "files", .. }),
             "{err}"
+        );
+    }
+
+    /// Finding 10: a zip of nothing but directories, offered as 0 files and 0 bytes, must
+    /// still hit limits: directory count, path depth, and entry count.
+    #[test]
+    fn directory_only_archives_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("dirs.zip");
+        let zero = ExtractLimits::for_offer(0, 0);
+        // Deeper than any real tree; created happily before the fix.
+        let deep = format!("{}/", vec!["d"; MAX_PATH_DEPTH + 1].join("/"));
+        write_zip(&zip_path, &[(deep.as_str(), b"")]);
+        let err = extract_zip(&zip_path, tmp.path(), "d", zero).unwrap_err();
+        assert!(matches!(err, ZipDirError::Unsafe { .. }), "{err}");
+
+        // Many directories against a small directory budget.
+        let names: Vec<String> = (0..50).map(|n| format!("dir{n}/")).collect();
+        let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b""[..])).collect();
+        write_zip(&zip_path, &entries);
+        let small = ExtractLimits {
+            max_files: 100,
+            max_dirs: 20,
+            ..zero
+        };
+        let err = extract_zip(&zip_path, tmp.path(), "d", small).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZipDirError::OverLimit {
+                    what: "directories",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        // Implicit parents count too.
+        write_zip(
+            &zip_path,
+            &[("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/", b"")],
+        );
+        let err = extract_zip(&zip_path, tmp.path(), "d", small).unwrap_err();
+        assert!(matches!(err, ZipDirError::OverLimit { .. }), "{err}");
+
+        // Too many entries is refused before anything is created.
+        let tiny = ExtractLimits {
+            max_files: 0,
+            max_dirs: 10,
+            ..zero
+        };
+        write_zip(&zip_path, &entries);
+        let err = extract_zip(&zip_path, tmp.path(), "d", tiny).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ZipDirError::OverLimit {
+                    what: "entries",
+                    ..
+                }
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            1,
+            "only the zip is left"
         );
     }
 
