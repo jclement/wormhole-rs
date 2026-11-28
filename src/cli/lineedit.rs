@@ -72,12 +72,23 @@ impl Drop for RawMode {
     }
 }
 
-/// Reads a line on the terminal (prompt and echo on stderr). Returns the line and whether
-/// Tab was used, or `None` on Ctrl-C, or Ctrl-D on an empty line.
+/// How a [`read_line`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LineOutcome {
+    /// Enter: the line, and whether Tab was used.
+    Line(String, bool),
+    /// Ctrl-C. In raw mode that is a key press, not SIGINT, so the caller must treat it as
+    /// the user's cancellation itself (finding 17).
+    Interrupted,
+    /// Ctrl-D on an empty line: no input.
+    Eof,
+}
+
+/// Reads a line on the terminal (prompt and echo on stderr).
 pub fn read_line(
     prompt: &str,
     mut complete: impl FnMut(&str) -> Vec<String>,
-) -> io::Result<Option<(String, bool)>> {
+) -> io::Result<LineOutcome> {
     let mut err = io::stderr();
     let _raw = RawMode::enable()?;
     let mut line = String::new();
@@ -93,11 +104,15 @@ pub fn read_line(
         match key_action(key, &line) {
             Key::Submit => {
                 execute!(err, Print("\r\n"))?;
-                return Ok(Some((line, used_tab)));
+                return Ok(LineOutcome::Line(line, used_tab));
             }
-            Key::Abort => {
+            Key::Interrupt => {
                 execute!(err, Print("^C\r\n"))?;
-                return Ok(None);
+                return Ok(LineOutcome::Interrupted);
+            }
+            Key::Eof => {
+                execute!(err, Print("\r\n"))?;
+                return Ok(LineOutcome::Eof);
             }
             Key::Edit(new_line) => line = new_line,
             Key::Tab => {
@@ -116,7 +131,8 @@ pub fn read_line(
 
 enum Key {
     Submit,
-    Abort,
+    Interrupt,
+    Eof,
     Tab,
     Edit(String),
     Ignore,
@@ -127,8 +143,8 @@ fn key_action(key: KeyEvent, line: &str) -> Key {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::Enter => Key::Submit,
-        KeyCode::Char('c') if ctrl => Key::Abort,
-        KeyCode::Char('d') if ctrl && line.is_empty() => Key::Abort,
+        KeyCode::Char('c') if ctrl => Key::Interrupt,
+        KeyCode::Char('d') if ctrl && line.is_empty() => Key::Eof,
         KeyCode::Char('u') if ctrl => Key::Edit(String::new()),
         KeyCode::Char('w') if ctrl => {
             let trimmed = line.trim_end_matches('-');
@@ -215,11 +231,11 @@ mod tests {
         );
         assert!(matches!(
             key_action(press(KeyCode::Char('c'), ctrl), "4"),
-            Key::Abort
+            Key::Interrupt
         ));
         assert!(matches!(
             key_action(press(KeyCode::Char('d'), ctrl), ""),
-            Key::Abort
+            Key::Eof
         ));
         assert!(matches!(
             key_action(press(KeyCode::Char('d'), ctrl), "4"),

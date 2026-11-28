@@ -121,6 +121,11 @@ async fn prompt_for_code<P: Prompter>(
     loop {
         tokio::select! {
             code = &mut input => {
+                // A prompter that saw Ctrl-C (a key press in raw mode) fires the token and
+                // returns no code: that is a cancellation, not a missing code (finding 17).
+                if cancel.is_cancelled() {
+                    return Err(TransferError::Cancelled);
+                }
                 return code
                     .map(|code| code.trim().to_owned())
                     .filter(|code| !code.is_empty())

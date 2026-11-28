@@ -399,3 +399,99 @@ async fn ctrl_c_while_waiting_closes_the_mailbox() {
     );
     assert_eq!(servers.mailbox.mailbox_count(wormhole::APPID), 0);
 }
+
+/// Review finding 17, end to end on a real terminal: Ctrl-C typed at the code prompt (raw
+/// mode, so a key and not SIGINT) exits 130, not 1 with "no code was entered". `script(1)`
+/// provides the pseudo-terminal, so no PTY crate or unsafe code is needed.
+#[cfg(unix)]
+#[test]
+fn ctrl_c_at_the_code_prompt_exits_130() {
+    if Command::new("script").arg("--version").output().is_err()
+        && !Path::new("/usr/bin/script").exists()
+    {
+        eprintln!("script(1) not available; skipping");
+        return;
+    }
+    // The runtime must outlive the test: the servers' tasks run on it.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let servers = runtime.block_on(async { Servers::start().await });
+    let dir = tempfile::tempdir().unwrap();
+    // `script` copies its window size from its own stdin, a pipe here, so the pty would be
+    // 0x0; set a real size inside it before starting the client.
+    let inner = format!(
+        "stty rows 24 cols 100 && exec '{BIN}' --relay-url '{}' --transit-helper '{}' receive",
+        servers.mailbox.url(),
+        servers.relay.url()
+    );
+    let mut command = Command::new("script");
+    if cfg!(target_os = "macos") {
+        command.args(["-q", "/dev/null", "sh", "-c", &inner]);
+    } else {
+        // util-linux: -e returns the child's exit status, -c takes one command string.
+        command.args(["-qefc", &inner, "/dev/null"]);
+    }
+    let mut child = command
+        .current_dir(dir.path())
+        .env_remove("WORMHOLE_RELAY_URL")
+        .env_remove("WORMHOLE_TRANSIT_HELPER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn script");
+    let mut terminal = child.stdout.take().unwrap();
+    let stdin = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take().unwrap()));
+    let keyboard = std::sync::Arc::clone(&stdin);
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut told = false;
+        let mut answered = 0;
+        while let Ok(n) = terminal.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            all.extend_from_slice(&buf[..n]);
+            // Play the terminal: answer cursor-position queries (the TUI's inline viewport
+            // asks), or it gives up waiting.
+            let queries = String::from_utf8_lossy(&all).matches("\x1b[6n").count();
+            while answered < queries {
+                let mut keys = keyboard.lock().unwrap();
+                let _ = keys.write_all(b"\x1b[1;1R");
+                let _ = keys.flush();
+                answered += 1;
+            }
+            if !told && String::from_utf8_lossy(&all).contains("Enter receive wormhole code") {
+                told = true;
+                let _ = seen_tx.send(());
+            }
+        }
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    if seen_rx.recv_timeout(Duration::from_secs(20)).is_err() {
+        let _ = child.kill();
+        panic!(
+            "the code prompt never appeared; terminal output: {:?}",
+            reader.join().unwrap()
+        );
+    }
+    thread::sleep(Duration::from_millis(200)); // let the editor enter raw mode
+    {
+        let mut keys = stdin.lock().unwrap();
+        keys.write_all(b"\x03").unwrap();
+        keys.flush().unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "did not exit after Ctrl-C");
+        thread::sleep(Duration::from_millis(20));
+    };
+    drop(stdin);
+    let output = reader.join().unwrap();
+    assert_eq!(status.code(), Some(130), "terminal output: {output:?}");
+    assert!(!output.contains("no code was entered"), "{output:?}");
+}

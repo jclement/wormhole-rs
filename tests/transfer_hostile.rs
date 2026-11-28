@@ -637,3 +637,46 @@ async fn unknown_offer_is_answered_with_an_error() {
         "{received:?}"
     );
 }
+
+/// A prompter whose user presses Ctrl-C at the code prompt: in raw mode that is a key, not
+/// a signal, so the prompter fires the cancel handle itself and returns no code.
+struct InterruptedAtPrompt(wormhole::transfer::CancelHandle);
+
+impl wormhole::transfer::Prompter for InterruptedAtPrompt {
+    async fn confirm_verifier(&self, _verifier: &str) -> bool {
+        false
+    }
+    async fn accept_offer(&self, _offer: &wormhole::ui::OfferKind) -> bool {
+        false
+    }
+    async fn input_code(
+        &self,
+        _lister: wormhole::transfer::NameplateLister,
+        _len: usize,
+    ) -> Option<String> {
+        self.0.cancel();
+        None
+    }
+}
+
+/// Review finding 17: Ctrl-C at the code prompt is a cancellation (exit 130), never the
+/// usage error "no code was entered" (exit 1). Repeated because, before the fix, which of
+/// the two won was a coin toss inside a `select!`.
+#[tokio::test]
+async fn ctrl_c_at_the_code_prompt_is_cancelled() {
+    let servers = Servers::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = servers.config();
+    for _ in 0..20 {
+        let (handle, cancel) = CancelToken::new();
+        let (rtx, _rrx) = events();
+        let mut opts = recv_opts(dir.path(), String::new());
+        opts.code = CodeSource::Prompt { code_length: 2 };
+        let prompter = InterruptedAtPrompt(handle);
+        let received = within(receive(&config, &opts, &rtx, &prompter, &cancel)).await;
+        assert!(
+            matches!(received, Err(TransferError::Cancelled)),
+            "{received:?}"
+        );
+    }
+}

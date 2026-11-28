@@ -299,7 +299,10 @@ transit path line exactly: `Sending (->relay:tcp:host:port)..` / `Sending (<-ip:
 `Receiving (...)..`, because the harness asserts on it. Exit codes: 0 success, 1 failure,
 2 usage error (clap), 130 cancelled. The receive-code prompt has tab completion (nameplates
 fetched from the server on each Tab before the first `-`, then wordlist words) from a
-small crossterm line editor in `src/cli/lineedit.rs`.
+small crossterm line editor in `src/cli/lineedit.rs`. That editor runs in raw mode, where
+Ctrl-C is a key, not SIGINT, so it reports Ctrl-C separately from Ctrl-D and the terminal
+prompter fires the CLI's cancel handle: exit 130, like Ctrl-C anywhere else (finding 17;
+`tests/cli_transfer.rs` checks it on a real pty via `script(1)`).
 
 ## ui
 
