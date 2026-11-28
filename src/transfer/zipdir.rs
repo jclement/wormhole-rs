@@ -77,8 +77,8 @@ pub fn build_zip(dir: &Path, temp_dir: &Path) -> Result<BuiltZip, ZipDirError> {
     let (temp, file) = TempPath::create_file(temp_dir, "wormhole-dir.zip")
         .map_err(io_err("creating a temporary zip file"))?;
     let mut entries = Vec::new();
-    let mut seen_dirs = HashSet::new();
-    collect_entries(dir, Path::new(""), &mut entries, &mut seen_dirs)?;
+    let mut ancestors = HashSet::new();
+    collect_entries(dir, Path::new(""), &mut entries, &mut ancestors)?;
 
     let mut writer = ZipWriter::new(io::BufWriter::new(file));
     let mut total_bytes = 0u64;
@@ -130,27 +130,43 @@ struct WalkEntry {
 }
 
 /// Depth-first walk in name order (deterministic zips), following symlinks like Python's
-/// `walk(followlinks=True)`. A symlink loop is cut at the second visit of a directory.
+/// `walk(followlinks=True)`. `ancestors` holds the canonical directories on the current
+/// path: a symlink back to one of them is a loop and is cut, but a second name for a
+/// directory elsewhere (`alias -> real`) is walked again, as Python does (finding 11).
 fn collect_entries(
     root: &Path,
     relative: &Path,
     out: &mut Vec<WalkEntry>,
-    seen_dirs: &mut HashSet<PathBuf>,
+    ancestors: &mut HashSet<PathBuf>,
 ) -> Result<(), ZipDirError> {
     let here = root.join(relative);
     let canonical =
         fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
-    if !seen_dirs.insert(canonical) {
+    if !ancestors.insert(canonical.clone()) {
         return Ok(());
     }
-    let mut names: Vec<_> = fs::read_dir(&here)
+    let walked = collect_children(root, relative, &here, out, ancestors);
+    ancestors.remove(&canonical);
+    walked
+}
+
+/// The body of [`collect_entries`] for one directory: its empty-directory entry, files, and
+/// subdirectories.
+fn collect_children(
+    root: &Path,
+    relative: &Path,
+    here: &Path,
+    out: &mut Vec<WalkEntry>,
+    ancestors: &mut HashSet<PathBuf>,
+) -> Result<(), ZipDirError> {
+    let mut names: Vec<_> = fs::read_dir(here)
         .map_err(io_err(format!("listing {}", here.display())))?
         .map(|entry| entry.map(|e| e.file_name()))
         .collect::<Result<_, _>>()
         .map_err(io_err(format!("listing {}", here.display())))?;
     names.sort();
     if names.is_empty() && !relative.as_os_str().is_empty() {
-        let meta = fs::metadata(&here).map_err(io_err(format!("reading {}", here.display())))?;
+        let meta = fs::metadata(here).map_err(io_err(format!("reading {}", here.display())))?;
         out.push(WalkEntry {
             relative: relative.to_owned(),
             is_dir: true,
@@ -164,7 +180,7 @@ fn collect_entries(
         // metadata() follows symlinks, as upstream does.
         let meta = fs::metadata(&full).map_err(io_err(format!("reading {}", full.display())))?;
         if meta.is_dir() {
-            collect_entries(root, &child, out, seen_dirs)?;
+            collect_entries(root, &child, out, ancestors)?;
         } else if meta.is_file() {
             out.push(WalkEntry {
                 relative: child,
@@ -623,6 +639,30 @@ mod tests {
         let mut archive = ZipArchive::new(File::open(built.temp.path()).unwrap()).unwrap();
         let entry = archive.by_name("secret/").unwrap();
         assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o700);
+    }
+
+    /// Finding 11: two names for one directory are both sent (as Python's followlinks walk
+    /// does); only a genuine loop back to an ancestor is cut.
+    #[cfg(unix)]
+    #[test]
+    fn directory_aliases_are_all_sent() {
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("tree");
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/file"), b"x").unwrap();
+        // "alias" sorts before "real", so a global visited set skipped "real" entirely.
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("real/up")).unwrap(); // a real loop
+        let tmp = tempfile::tempdir().unwrap();
+        let built = build_zip(&root, tmp.path()).unwrap();
+        let archive = ZipArchive::new(File::open(built.temp.path()).unwrap()).unwrap();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|name| name.unwrap().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["alias/file", "real/file"]);
+        assert_eq!(built.file_count, 2);
     }
 
     #[cfg(unix)]
