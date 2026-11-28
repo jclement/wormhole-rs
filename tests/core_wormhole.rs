@@ -551,3 +551,23 @@ async fn unreachable_server_is_an_io_error() {
         Wormhole::create(WormholeConfig::new(format!("ws://127.0.0.1:{port}/v1")), 2).await;
     assert!(matches!(result, Err(WormholeError::Io(_))));
 }
+
+/// Regression: v0.1.0 had no rustls crypto provider compiled in, so any `wss://` mailbox URL
+/// aborted the process ("Could not automatically determine the process-level CryptoProvider").
+/// Against a listener that closes straight away, connecting must now fail cleanly.
+#[tokio::test]
+async fn wss_urls_fail_cleanly_instead_of_panicking() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            drop(socket);
+        }
+    });
+    let url = format!("wss://127.0.0.1:{port}/v1");
+    let result = MailboxClient::connect(&url, "appid", &random_side()).await;
+    assert!(
+        result.is_err(),
+        "a TLS handshake with a closed socket cannot succeed"
+    );
+}

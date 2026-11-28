@@ -55,7 +55,9 @@ pub fn extract_binary(
     } else if asset_name.ends_with(".tar.gz") {
         extract_from_tar_gz(archive, binary_name, limit)?
     } else {
-        return Err(ArchiveError::Corrupt(format!("unknown archive type {asset_name}")));
+        return Err(ArchiveError::Corrupt(format!(
+            "unknown archive type {asset_name}"
+        )));
     };
     check_executable(&binary, binary_name, os)?;
     Ok(binary)
@@ -121,7 +123,11 @@ impl TarHeader {
         // ustar keeps long paths' directories in a separate prefix field
         let path = if &header[257..262] == b"ustar" {
             let prefix = nul_terminated(&header[345..500]);
-            if prefix.is_empty() { name } else { format!("{prefix}/{name}") }
+            if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            }
         } else {
             name
         };
@@ -141,7 +147,13 @@ fn verify_tar_checksum(header: &[u8]) -> Result<(), ArchiveError> {
     let sum: usize = header
         .iter()
         .enumerate()
-        .map(|(i, &b)| if (148..156).contains(&i) { 32 } else { usize::from(b) })
+        .map(|(i, &b)| {
+            if (148..156).contains(&i) {
+                32
+            } else {
+                usize::from(b)
+            }
+        })
         .sum();
     if sum != stored {
         return Err(ArchiveError::Corrupt("tar header checksum mismatch".into()));
@@ -212,7 +224,10 @@ fn check_executable(binary: &[u8], name: &str, os: &str) -> Result<(), ArchiveEr
     ];
     let (ok, kind) = match os {
         "linux" => (binary.starts_with(b"\x7fELF"), "Linux (ELF)"),
-        "darwin" => (MACHO.iter().any(|m| binary.starts_with(m)), "macOS (Mach-O)"),
+        "darwin" => (
+            MACHO.iter().any(|m| binary.starts_with(m)),
+            "macOS (Mach-O)",
+        ),
         "windows" => (binary.starts_with(b"MZ"), "Windows (PE)"),
         _ => (false, "known"),
     };
@@ -272,7 +287,11 @@ pub(crate) mod tests {
 
     #[test]
     fn finds_the_binary_among_goreleaser_files() {
-        let archive = tar_gz(&[("LICENSE", b"MIT"), ("README.md", b"# hi"), ("wormhole-rs", ELF)]);
+        let archive = tar_gz(&[
+            ("LICENSE", b"MIT"),
+            ("README.md", b"# hi"),
+            ("wormhole-rs", ELF),
+        ]);
         let got = extract_binary(&archive, "x.tar.gz", "wormhole-rs", "linux", 1024).unwrap();
         assert_eq!(got, ELF);
         let archive = tar_gz(&[("dir/wormhole-rs", ELF)]);
@@ -297,15 +316,27 @@ pub(crate) mod tests {
             extract_binary(archive, "x.tar.gz", "wormhole-rs", "linux", limit)
         };
         let missing = tar_gz(&[("wormhole-rs-other", ELF)]);
-        assert!(matches!(extract(&missing, 1024), Err(ArchiveError::NoBinary(_))));
+        assert!(matches!(
+            extract(&missing, 1024),
+            Err(ArchiveError::NoBinary(_))
+        ));
         let dup = tar_gz(&[("wormhole-rs", ELF), ("x/wormhole-rs", ELF)]);
-        assert!(matches!(extract(&dup, 1024), Err(ArchiveError::Duplicate(_))));
+        assert!(matches!(
+            extract(&dup, 1024),
+            Err(ArchiveError::Duplicate(_))
+        ));
         let big = tar_gz(&[("wormhole-rs", ELF)]);
         assert!(matches!(extract(&big, 4), Err(ArchiveError::TooLarge(4))));
         let macho = tar_gz(&[("wormhole-rs", b"\xcf\xfa\xed\xfe mach-o")]);
-        assert!(matches!(extract(&macho, 1024), Err(ArchiveError::NotExecutable(..))));
+        assert!(matches!(
+            extract(&macho, 1024),
+            Err(ArchiveError::NotExecutable(..))
+        ));
         assert!(extract_binary(&macho, "x.tar.gz", "wormhole-rs", "darwin", 1024).is_ok());
-        assert!(matches!(extract(b"not gzip", 1024), Err(ArchiveError::Corrupt(_))));
+        assert!(matches!(
+            extract(b"not gzip", 1024),
+            Err(ArchiveError::Corrupt(_))
+        ));
     }
 
     #[test]
@@ -313,15 +344,24 @@ pub(crate) mod tests {
         // a size field claiming more data than the archive holds
         let mut tar = tar_header("wormhole-rs", 1 << 20, b'0').to_vec();
         tar.extend_from_slice(&[0u8; TAR_BLOCK]);
-        assert!(matches!(find_in_tar(&tar, "wormhole-rs", 1 << 30), Err(ArchiveError::Corrupt(_))));
+        assert!(matches!(
+            find_in_tar(&tar, "wormhole-rs", 1 << 30),
+            Err(ArchiveError::Corrupt(_))
+        ));
         // a flipped byte breaks the header checksum
         let mut tar = tar_header("wormhole-rs", 0, b'0').to_vec();
         tar[0] ^= 1;
         tar.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
-        assert!(matches!(find_in_tar(&tar, "wormhole-rs", 1024), Err(ArchiveError::Corrupt(_))));
+        assert!(matches!(
+            find_in_tar(&tar, "wormhole-rs", 1024),
+            Err(ArchiveError::Corrupt(_))
+        ));
         // a symlink with the binary's name is not the binary
         let mut tar = tar_header("wormhole-rs", 0, b'2').to_vec();
         tar.extend_from_slice(&[0u8; TAR_BLOCK * 2]);
-        assert!(matches!(find_in_tar(&tar, "wormhole-rs", 1024), Err(ArchiveError::NoBinary(_))));
+        assert!(matches!(
+            find_in_tar(&tar, "wormhole-rs", 1024),
+            Err(ArchiveError::NoBinary(_))
+        ));
     }
 }

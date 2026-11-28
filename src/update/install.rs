@@ -101,7 +101,8 @@ pub fn replace_binary(target: &Path, contents: &[u8]) -> io::Result<()> {
         file_name.to_string_lossy(),
         std::process::id()
     ));
-    let result = write_new_file(&temp, target, contents).and_then(|()| swap_into_place(&temp, target));
+    let result =
+        write_new_file(&temp, target, contents).and_then(|()| swap_into_place(&temp, target));
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
@@ -170,23 +171,34 @@ mod tests {
             "/home/me/.linuxbrew/bin/wormhole-rs",
         ] {
             assert!(is_homebrew_path(Path::new(path)), "{path}");
-            assert!(matches!(classify(Path::new(path), false), InstallKind::Homebrew(_)));
+            assert!(matches!(
+                classify(Path::new(path), false),
+                InstallKind::Homebrew(_)
+            ));
         }
-        for path in ["/usr/local/bin/wormhole-rs", "/home/me/cellar-door/wormhole-rs"] {
+        for path in [
+            "/usr/local/bin/wormhole-rs",
+            "/home/me/cellar-door/wormhole-rs",
+        ] {
             assert!(!is_homebrew_path(Path::new(path)), "{path}");
         }
     }
 
     #[test]
     fn mise_paths_are_recognised() {
-        let default =
-            Path::new("/home/me/.local/share/mise/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs");
+        let default = Path::new(
+            "/home/me/.local/share/mise/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs",
+        );
         assert!(is_mise_path_with(default, None));
         assert!(matches!(classify(default, false), InstallKind::Mise(_)));
-        let custom = Path::new("/data/tools/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs");
+        let custom =
+            Path::new("/data/tools/installs/github-jclement-wormhole-rs/0.1.0/wormhole-rs");
         assert!(!is_mise_path_with(custom, None));
         assert!(is_mise_path_with(custom, Some(Path::new("/data/tools"))));
-        assert!(!is_mise_path_with(Path::new("/home/me/bin/wormhole-rs"), None));
+        assert!(!is_mise_path_with(
+            Path::new("/home/me/bin/wormhole-rs"),
+            None
+        ));
         assert!(!is_mise_path_with(Path::new("/srv/mise/wormhole-rs"), None));
     }
 
@@ -194,7 +206,10 @@ mod tests {
     fn containers_win_and_other_paths_are_standalone() {
         let path = Path::new("/usr/local/bin/wormhole-rs");
         assert_eq!(classify(path, true), InstallKind::Container);
-        assert_eq!(classify(path, false), InstallKind::Standalone(path.to_owned()));
+        assert_eq!(
+            classify(path, false),
+            InstallKind::Standalone(path.to_owned())
+        );
     }
 
     #[test]

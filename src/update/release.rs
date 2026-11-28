@@ -58,7 +58,11 @@ impl Platform {
 
     /// The archive extension GoReleaser uses here.
     pub fn archive_extension(&self) -> &'static str {
-        if self.os == "windows" { "zip" } else { "tar.gz" }
+        if self.os == "windows" {
+            "zip"
+        } else {
+            "tar.gz"
+        }
     }
 
     /// The executable's name inside the archive.
@@ -134,7 +138,11 @@ impl Release {
             return Err(format!("{} is a draft or pre-release", raw.tag_name));
         }
         if raw.assets.len() > MAX_ASSETS {
-            return Err(format!("{} lists {} assets", raw.tag_name, raw.assets.len()));
+            return Err(format!(
+                "{} lists {} assets",
+                raw.tag_name,
+                raw.assets.len()
+            ));
         }
         let version = Version::parse(&raw.tag_name)
             .ok_or_else(|| format!("tag {:?} is not a version", raw.tag_name))?;
@@ -223,10 +231,17 @@ mod tests {
             let platform = Platform::from_target(os, arch).unwrap();
             assert_eq!(platform.asset_name("1.2.3"), want);
         }
-        for (os, arch) in [("windows", "aarch64"), ("freebsd", "x86_64"), ("linux", "riscv64")] {
+        for (os, arch) in [
+            ("windows", "aarch64"),
+            ("freebsd", "x86_64"),
+            ("linux", "riscv64"),
+        ] {
             assert!(Platform::from_target(os, arch).is_none(), "{os}/{arch}");
         }
-        assert!(Platform::current().is_some(), "this host should be a release target");
+        assert!(
+            Platform::current().is_some(),
+            "this host should be a release target"
+        );
     }
 
     #[test]
@@ -245,9 +260,20 @@ mod tests {
     fn checksum_files_must_be_well_formed_and_unambiguous() {
         let other = LINE.replace('7', "8");
         let twice = format!("{LINE}  a\n{other}  a\n");
-        assert_eq!(checksum_for(&twice, "a"), Err(ChecksumError::Ambiguous("a".into())));
-        for bad in ["xyz  a\n", "abcd\n", &format!("{LINE}  a  b\n"), &format!("{}  a\n", &LINE[1..])] {
-            assert!(matches!(checksum_for(bad, "a"), Err(ChecksumError::Malformed(1))), "{bad}");
+        assert_eq!(
+            checksum_for(&twice, "a"),
+            Err(ChecksumError::Ambiguous("a".into()))
+        );
+        for bad in [
+            "xyz  a\n",
+            "abcd\n",
+            &format!("{LINE}  a  b\n"),
+            &format!("{}  a\n", &LINE[1..]),
+        ] {
+            assert!(
+                matches!(checksum_for(bad, "a"), Err(ChecksumError::Malformed(1))),
+                "{bad}"
+            );
         }
     }
 
@@ -256,8 +282,14 @@ mod tests {
         let json = br#"{"tag_name":"v0.2.0","html_url":"https://x/r","assets":[
             {"name":"checksums.txt","browser_download_url":"https://x/c","size":1}]}"#;
         let release = Release::from_github_json(json).unwrap();
-        assert_eq!((release.tag.as_str(), release.version_text.as_str()), ("v0.2.0", "0.2.0"));
-        assert_eq!(release.asset(CHECKSUMS_ASSET).map(|a| a.url.as_str()), Some("https://x/c"));
+        assert_eq!(
+            (release.tag.as_str(), release.version_text.as_str()),
+            ("v0.2.0", "0.2.0")
+        );
+        assert_eq!(
+            release.asset(CHECKSUMS_ASSET).map(|a| a.url.as_str()),
+            Some("https://x/c")
+        );
         let pre = br#"{"tag_name":"v0.3.0-rc.1","prerelease":true,"assets":[]}"#;
         assert!(Release::from_github_json(pre).is_err());
         assert!(Release::from_github_json(br#"{"tag_name":"latest","assets":[]}"#).is_err());

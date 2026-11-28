@@ -168,7 +168,9 @@ impl HttpClient {
             source,
         };
         if !target.tls {
-            return exchange(tcp, &request, limit).await.map_err(|e| e.at(target));
+            return exchange(tcp, &request, limit)
+                .await
+                .map_err(|e| e.at(target));
         }
         let name = ServerName::try_from(target.host.clone())
             .map_err(|_| HttpError::BadUrl(target.host.clone()))?;
@@ -222,10 +224,7 @@ impl Target {
             Some(port) if port != default_port => format!("{}:{port}", authority.host()),
             _ => authority.host().to_owned(),
         };
-        let path = uri
-            .path_and_query()
-            .map_or("/", |p| p.as_str())
-            .to_owned();
+        let path = uri.path_and_query().map_or("/", |p| p.as_str()).to_owned();
         let path = if path.is_empty() { "/".into() } else { path };
         Ok(Self {
             tls,
@@ -330,14 +329,19 @@ async fn read_head<S: AsyncRead + Unpin>(
         }
         let read = stream.read(&mut chunk).await?;
         if read == 0 {
-            return Err(HttpError::Malformed("connection closed before the headers ended".into()).into());
+            return Err(
+                HttpError::Malformed("connection closed before the headers ended".into()).into(),
+            );
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
 }
 
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+    buffer
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
 }
 
 /// The parts of a response head we act on.
@@ -375,8 +379,13 @@ fn parse_head(bytes: &[u8]) -> Result<Head, HttpError> {
             let length = value
                 .parse()
                 .map_err(|_| HttpError::Malformed(format!("bad Content-Length {value:?}")))?;
-            if head.content_length.is_some_and(|previous| previous != length) {
-                return Err(HttpError::Malformed("conflicting Content-Length headers".into()));
+            if head
+                .content_length
+                .is_some_and(|previous| previous != length)
+            {
+                return Err(HttpError::Malformed(
+                    "conflicting Content-Length headers".into(),
+                ));
             }
             head.content_length = Some(length);
         } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
@@ -400,7 +409,9 @@ async fn read_exact_length<R: AsyncRead + Unpin>(
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            ExchangeError::Http(HttpError::Malformed("body shorter than Content-Length".into()))
+            ExchangeError::Http(HttpError::Malformed(
+                "body shorter than Content-Length".into(),
+            ))
         } else {
             ExchangeError::Io(err)
         }
@@ -453,7 +464,10 @@ async fn read_chunked<R: AsyncBufReadExt + Unpin>(
 async fn read_line<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Result<String, ExchangeError> {
     let mut line = Vec::new();
     let cap = MAX_CHUNK_LINE as u64 + 2;
-    (&mut *reader).take(cap).read_until(b'\n', &mut line).await?;
+    (&mut *reader)
+        .take(cap)
+        .read_until(b'\n', &mut line)
+        .await?;
     let Some(stripped) = line.strip_suffix(b"\r\n") else {
         return Err(HttpError::Malformed("unterminated or over-long chunk line".into()).into());
     };
@@ -491,7 +505,10 @@ mod tests {
     #[test]
     fn redirects_resolve_absolute_and_root_relative_only() {
         let t = Target::parse("https://github.com/a/b", false).unwrap();
-        assert_eq!(t.resolve("https://cdn.example/x").unwrap(), "https://cdn.example/x");
+        assert_eq!(
+            t.resolve("https://cdn.example/x").unwrap(),
+            "https://cdn.example/x"
+        );
         assert_eq!(t.resolve("/c/d").unwrap(), "https://github.com/c/d");
         assert!(t.resolve("relative/path").is_err());
         assert!(t.resolve("//evil.example/x").is_err());
@@ -518,6 +535,9 @@ mod tests {
         assert!(parse_head(head).is_err());
         let head = b"HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\n";
         let parsed = parse_head(head).unwrap();
-        assert_eq!((parsed.status, parsed.location.as_deref()), (302, Some("/x")));
+        assert_eq!(
+            (parsed.status, parsed.location.as_deref()),
+            (302, Some("/x"))
+        );
     }
 }

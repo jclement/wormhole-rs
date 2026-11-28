@@ -8,6 +8,7 @@
 
 mod lineedit;
 mod render;
+mod update;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -71,6 +72,18 @@ enum Command {
     /// Facilitate sending/receiving SSH public keys
     #[command(subcommand)]
     Ssh(SshCommand),
+    /// Update wormhole-rs to the latest release (checksum-verified)
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+struct UpdateArgs {
+    /// only report whether a newer release exists
+    #[arg(long)]
+    check: bool,
+    /// reinstall even when already on the latest release (never downgrades)
+    #[arg(long)]
+    force: bool,
 }
 
 /// Options `send` and `receive` share (upstream's `CommonArgs`).
@@ -165,7 +178,14 @@ enum SshCommand {
 
 /// Parses the command line, runs it, and returns the process exit code.
 pub fn main() -> i32 {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) if err.kind() == clap::error::ErrorKind::DisplayVersion => {
+            print_version();
+            return 0;
+        }
+        Err(err) => err.exit(),
+    };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -182,7 +202,21 @@ pub fn main() -> i32 {
     code
 }
 
+/// `--version`, with the update notice when the cache knows of a newer release (on a
+/// terminal, not in `--plain` mode; see `update::version_line`).
+fn print_version() {
+    let base = format!("wormhole-rs {VERSION}");
+    let plain = std::env::args().any(|arg| arg == "--plain");
+    println!(
+        "{}",
+        update::version_line(&base, io::stdout().is_terminal(), plain)
+    );
+}
+
 async fn run(cli: Cli) -> i32 {
+    if let Command::Update(args) = &cli.command {
+        return update::run_update(args.check, args.force).await;
+    }
     let (handle, cancel) = CancelToken::new();
     let prompt_cancel = handle.clone();
     tokio::spawn(async move {
@@ -197,11 +231,25 @@ async fn run(cli: Cli) -> i32 {
         }
     });
     let renderer = make_renderer(&cli, &cancel);
+    // The update notice rides along with TUI runs only (a terminal, never --plain or a pipe),
+    // and is shown only if its background check is done by the time the summary is.
+    let notice = (renderer.tui().is_some()
+        && wormhole::update::notice::notice_allowed_here(
+            wormhole::update::CURRENT_VERSION,
+            true,
+            cli.plain,
+        ))
+    .then(update::NoticeCheck::start);
     let result = dispatch(cli, &renderer, &cancel, prompt_cancel).await;
     if let Err(err) = &result {
         renderer.emit(Event::Failed(describe_error(err)));
     }
     let outcome = renderer.finish().await;
+    if outcome.is_some()
+        && let Some(text) = notice.and_then(update::NoticeCheck::take)
+    {
+        eprintln!("{text}");
+    }
     exit_code(&result, outcome.as_ref())
 }
 
@@ -226,7 +274,7 @@ fn make_renderer(cli: &Cli, cancel: &CancelToken) -> Renderer {
     let tui_role = match &cli.command {
         Command::Send(args) => Some((Role::Send, &args.common)),
         Command::Receive(args) => Some((Role::Receive, &args.common)),
-        Command::Ssh(_) => None,
+        Command::Ssh(_) | Command::Update(_) => None,
     };
     if let Some((role, common)) = tui_role
         && tui::should_use_tui(cli.plain, common.hide_progress)
@@ -251,7 +299,9 @@ fn make_plain_renderer(cli: &Cli) -> PlainRenderer {
         }
         Command::Receive(args) => (PlainRole::Receive, Some(&args.common), false),
         Command::Ssh(SshCommand::Invite { .. }) => (PlainRole::SshInvite, None, false),
-        Command::Ssh(SshCommand::Accept { .. }) => (PlainRole::SshAccept, None, false),
+        Command::Ssh(SshCommand::Accept { .. }) | Command::Update(_) => {
+            (PlainRole::SshAccept, None, false)
+        }
     };
     PlainRenderer::new(PlainOptions {
         role,
@@ -287,7 +337,7 @@ async fn dispatch(
         Command::Send(SendArgs { common, .. }) | Command::Receive(ReceiveArgs { common, .. }) => {
             !common.no_listen
         }
-        Command::Ssh(_) => true,
+        Command::Ssh(_) | Command::Update(_) => true,
     };
     let mut transit = TransitConfig::default()
         .with_relay(&cli.transit_helper)
@@ -311,6 +361,8 @@ async fn dispatch(
             run_receive(&config, args, cwd, renderer, &prompter, cancel).await
         }
         Command::Ssh(command) => run_ssh(&config, command, cancel, renderer).await,
+        // handled in `run` before any renderer exists
+        Command::Update(_) => Ok(()),
     }
 }
 
@@ -650,6 +702,19 @@ mod tests {
         ));
         let cli = parse(&["recieve", "1-a-b"]);
         assert!(matches!(cli.command, Command::Receive(_)));
+    }
+
+    #[test]
+    fn update_flags_parse() {
+        let Command::Update(args) = parse(&["wormhole-rs", "update", "--check", "--force"]).command
+        else {
+            panic!("expected update");
+        };
+        assert!(args.check && args.force);
+        let Command::Update(args) = parse(&["wormhole-rs", "update"]).command else {
+            panic!("expected update");
+        };
+        assert!(!args.check && !args.force);
     }
 
     #[test]

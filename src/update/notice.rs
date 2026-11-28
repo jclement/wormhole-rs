@@ -46,7 +46,12 @@ pub fn disabled_by(value: Option<&str>) -> bool {
 
 /// Whether a notice (and the background check feeding it) is allowed at all: a release
 /// build, not disabled by [`DISABLE_ENV`], writing to a terminal, not in `--plain` mode.
-pub fn notice_allowed(current_version: &str, env_value: Option<&str>, terminal: bool, plain: bool) -> bool {
+pub fn notice_allowed(
+    current_version: &str,
+    env_value: Option<&str>,
+    terminal: bool,
+    plain: bool,
+) -> bool {
     terminal && !plain && !disabled_by(env_value) && super::version::is_release(current_version)
 }
 
@@ -140,14 +145,20 @@ mod tests {
         assert!(notice_allowed("0.1.0", Some("0"), true, false));
         assert!(notice_allowed("0.1.0", Some(""), true, false));
         assert!(!notice_allowed("0.1.0", None, true, true), "--plain");
-        assert!(!notice_allowed("0.1.0", None, false, false), "not a terminal");
+        assert!(
+            !notice_allowed("0.1.0", None, false, false),
+            "not a terminal"
+        );
         assert!(!notice_allowed("0.0.0-dev", None, true, false), "dev build");
     }
 
     #[test]
     fn checks_at_most_once_a_day() {
         let day = CHECK_INTERVAL.as_secs();
-        let record = CheckRecord { checked_at: 1_000_000, latest: None };
+        let record = CheckRecord {
+            checked_at: 1_000_000,
+            latest: None,
+        };
         assert!(is_due(None, 5));
         assert!(!is_due(Some(&record), 1_000_000));
         assert!(!is_due(Some(&record), 1_000_000 + day - 1));
@@ -169,9 +180,18 @@ mod tests {
     #[test]
     fn cache_dir_follows_xdg() {
         let p = |s: &str| Some(PathBuf::from(s));
-        assert_eq!(cache_dir_from(p("/x/cache"), p("/home/me"), None), p("/x/cache"));
-        assert_eq!(cache_dir_from(p("relative"), p("/home/me"), None), p("/home/me/.cache"));
-        assert_eq!(cache_dir_from(None, None, p("C:\\Users\\me\\AppData\\Local")).is_some(), cfg!(windows));
+        assert_eq!(
+            cache_dir_from(p("/x/cache"), p("/home/me"), None),
+            p("/x/cache")
+        );
+        assert_eq!(
+            cache_dir_from(p("relative"), p("/home/me"), None),
+            p("/home/me/.cache")
+        );
+        assert_eq!(
+            cache_dir_from(None, None, p("C:\\Users\\me\\AppData\\Local")).is_some(),
+            cfg!(windows)
+        );
         assert_eq!(cache_dir_from(None, None, None), None);
     }
 
@@ -180,7 +200,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sub").join("update-check.json");
         assert_eq!(read_record(&path), None);
-        let record = CheckRecord { checked_at: 42, latest: Some("v0.2.0".into()) };
+        let record = CheckRecord {
+            checked_at: 42,
+            latest: Some("v0.2.0".into()),
+        };
         write_record(&path, &record).unwrap();
         assert_eq!(read_record(&path), Some(record));
         std::fs::write(&path, b"{not json").unwrap();

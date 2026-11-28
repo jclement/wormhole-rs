@@ -56,7 +56,10 @@ impl Version {
         }
         let pre = match pre {
             None => Vec::new(),
-            Some(pre) => pre.split('.').map(parse_identifier).collect::<Option<_>>()?,
+            Some(pre) => pre
+                .split('.')
+                .map(parse_identifier)
+                .collect::<Option<_>>()?,
         };
         Some(Self {
             major,
@@ -175,8 +178,19 @@ mod tests {
     #[test]
     fn rejects_garbage() {
         for bad in [
-            "", "v", "1", "1.2", "1.2.3.4", "1..3", "a.b.c", "1.2.x", "1.2.3-", "1.2.3-rc..1",
-            "1.2.3-r c", " 1.2.3", "-1.2.3",
+            "",
+            "v",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1..3",
+            "a.b.c",
+            "1.2.x",
+            "1.2.3-",
+            "1.2.3-rc..1",
+            "1.2.3-r c",
+            " 1.2.3",
+            "-1.2.3",
         ] {
             assert!(Version::parse(bad).is_none(), "{bad:?} should not parse");
         }

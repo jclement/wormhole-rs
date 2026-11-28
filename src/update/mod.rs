@@ -194,7 +194,11 @@ pub fn plan(current_version: &str, latest: &Release, force: bool) -> Result<Plan
 pub async fn fetch_latest(config: &UpdateConfig) -> Result<Release, UpdateError> {
     let json = config
         .client
-        .get(&config.latest_url, "application/vnd.github+json", config.limits.release_json)
+        .get(
+            &config.latest_url,
+            "application/vnd.github+json",
+            config.limits.release_json,
+        )
         .await
         .map_err(|source| UpdateError::Http {
             what: "asking GitHub for the latest release".into(),
@@ -237,7 +241,13 @@ pub async fn download_verified(
         .asset(CHECKSUMS_ASSET)
         .ok_or_else(|| UpdateError::MissingAsset(CHECKSUMS_ASSET.into()))?;
 
-    let checksums = download(config, &checksums_asset.url, CHECKSUMS_ASSET, config.limits.checksums).await?;
+    let checksums = download(
+        config,
+        &checksums_asset.url,
+        CHECKSUMS_ASSET,
+        config.limits.checksums,
+    )
+    .await?;
     let checksums = String::from_utf8(checksums)
         .map_err(|_| UpdateError::BadRelease("checksums.txt is not text".into()))?;
     let expected = release::checksum_for(&checksums, &asset_name)?;
@@ -304,7 +314,11 @@ pub async fn refresh_notice_cache(
     if !notice::is_due(previous.as_ref(), now) {
         return previous.and_then(|r| r.latest);
     }
-    let request = client.get(latest_url, "application/vnd.github+json", Limits::default().release_json);
+    let request = client.get(
+        latest_url,
+        "application/vnd.github+json",
+        Limits::default().release_json,
+    );
     let fetched = match tokio::time::timeout(NOTICE_CHECK_TIMEOUT, request).await {
         Ok(Ok(json)) => Release::from_github_json(&json).ok().map(|r| r.tag),
         _ => None,
@@ -329,14 +343,39 @@ mod tests {
 
     #[test]
     fn plans_upgrade_reinstall_and_never_downgrade() {
-        assert_eq!(plan("0.1.0", &release("v0.2.0"), false).unwrap(), Plan::Upgrade);
-        assert_eq!(plan("0.1.0", &release("v0.2.0"), true).unwrap(), Plan::Upgrade);
-        assert_eq!(plan("0.2.0", &release("v0.2.0"), false).unwrap(), Plan::UpToDate);
-        assert_eq!(plan("0.2.0", &release("v0.2.0"), true).unwrap(), Plan::Reinstall);
-        assert_eq!(plan("0.3.0", &release("v0.2.0"), false).unwrap(), Plan::Ahead);
-        assert_eq!(plan("0.3.0", &release("v0.2.0"), true).unwrap(), Plan::Ahead, "no downgrade");
-        assert_eq!(plan("0.2.0-rc.1", &release("v0.2.0"), false).unwrap(), Plan::Upgrade);
-        assert!(matches!(plan("0.0.0-dev", &release("v0.2.0"), true), Err(UpdateError::DevBuild(_))));
+        assert_eq!(
+            plan("0.1.0", &release("v0.2.0"), false).unwrap(),
+            Plan::Upgrade
+        );
+        assert_eq!(
+            plan("0.1.0", &release("v0.2.0"), true).unwrap(),
+            Plan::Upgrade
+        );
+        assert_eq!(
+            plan("0.2.0", &release("v0.2.0"), false).unwrap(),
+            Plan::UpToDate
+        );
+        assert_eq!(
+            plan("0.2.0", &release("v0.2.0"), true).unwrap(),
+            Plan::Reinstall
+        );
+        assert_eq!(
+            plan("0.3.0", &release("v0.2.0"), false).unwrap(),
+            Plan::Ahead
+        );
+        assert_eq!(
+            plan("0.3.0", &release("v0.2.0"), true).unwrap(),
+            Plan::Ahead,
+            "no downgrade"
+        );
+        assert_eq!(
+            plan("0.2.0-rc.1", &release("v0.2.0"), false).unwrap(),
+            Plan::Upgrade
+        );
+        assert!(matches!(
+            plan("0.0.0-dev", &release("v0.2.0"), true),
+            Err(UpdateError::DevBuild(_))
+        ));
     }
 
     #[test]

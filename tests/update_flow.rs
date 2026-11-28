@@ -51,11 +51,16 @@ fn tar_header(name: &str, size: usize) -> [u8; 512] {
 /// A GoReleaser-shaped archive (LICENSE, README.md, the binary) for this platform.
 fn archive(binary: &[u8]) -> Vec<u8> {
     let p = platform();
-    let files: [(&str, &[u8]); 3] = [("LICENSE", b"MIT"), ("README.md", b"# hi"), (p.binary_name(), binary)];
+    let files: [(&str, &[u8]); 3] = [
+        ("LICENSE", b"MIT"),
+        ("README.md", b"# hi"),
+        (p.binary_name(), binary),
+    ];
     if p.os == "windows" {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         for (name, contents) in files {
-            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
             zip.write_all(contents).unwrap();
         }
         return zip.finish().unwrap().into_inner();
@@ -91,7 +96,12 @@ impl FakeRelease {
             hex::encode(Sha256::digest(&archive)),
             "00".repeat(32)
         );
-        Self { tag: tag.into(), archive, checksums, include_platform_asset: true }
+        Self {
+            tag: tag.into(),
+            archive,
+            checksums,
+            include_platform_asset: true,
+        }
     }
 }
 
@@ -103,10 +113,22 @@ fn asset_name(tag: &str) -> String {
 async fn serve(release: &FakeRelease) -> (HttpTestServer, UpdateConfig) {
     let name = asset_name(&release.tag);
     let server = HttpTestServer::start(HashMap::new()).await.unwrap();
-    server.route("/cdn/checksums", Route::Body(release.checksums.clone().into_bytes()));
-    server.route("/cdn/archive", Route::Chunked(release.archive.clone(), 4096));
-    server.route("/download/checksums.txt", Route::Redirect("/cdn/checksums".into()));
-    server.route(&format!("/download/{name}"), Route::Redirect(server.url("/cdn/archive")));
+    server.route(
+        "/cdn/checksums",
+        Route::Body(release.checksums.clone().into_bytes()),
+    );
+    server.route(
+        "/cdn/archive",
+        Route::Chunked(release.archive.clone(), 4096),
+    );
+    server.route(
+        "/download/checksums.txt",
+        Route::Redirect("/cdn/checksums".into()),
+    );
+    server.route(
+        &format!("/download/{name}"),
+        Route::Redirect(server.url("/cdn/archive")),
+    );
     let mut assets = vec![format!(
         r#"{{"name":"checksums.txt","browser_download_url":"{}","size":1}}"#,
         server.url("/download/checksums.txt")
@@ -163,8 +185,14 @@ async fn happy_path_installs_the_verified_binary() {
     let seen = server.seen();
     let paths: Vec<_> = seen.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths[0], "/latest");
-    assert!(paths.contains(&"/cdn/archive"), "followed the redirect: {paths:?}");
-    assert!(seen.iter().all(|r| r.user_agent.as_deref() == Some(UA)), "only our User-Agent");
+    assert!(
+        paths.contains(&"/cdn/archive"),
+        "followed the redirect: {paths:?}"
+    );
+    assert!(
+        seen.iter().all(|r| r.user_agent.as_deref() == Some(UA)),
+        "only our User-Agent"
+    );
 }
 
 #[tokio::test]
@@ -207,12 +235,30 @@ async fn oversized_downloads_are_refused() {
     config.limits.archive = release.archive.len() - 1;
     let err = run_update(&config, &target).await.unwrap_err();
     assert!(
-        matches!(err, UpdateError::Http { source: HttpError::TooLarge(_), .. }),
+        matches!(
+            err,
+            UpdateError::Http {
+                source: HttpError::TooLarge(_),
+                ..
+            }
+        ),
         "chunked archive over the limit: {err}"
     );
-    config.limits = Limits { release_json: 16, ..Limits::default() };
+    config.limits = Limits {
+        release_json: 16,
+        ..Limits::default()
+    };
     let err = run_update(&config, &target).await.unwrap_err();
-    assert!(matches!(err, UpdateError::Http { source: HttpError::TooLarge(16), .. }), "{err}");
+    assert!(
+        matches!(
+            err,
+            UpdateError::Http {
+                source: HttpError::TooLarge(16),
+                ..
+            }
+        ),
+        "{err}"
+    );
     assert_eq!(std::fs::read(&target).unwrap(), b"old binary");
 }
 
@@ -226,29 +272,53 @@ async fn up_to_date_and_ahead_install_nothing() {
         assert_eq!(run_update(&config, &target).await.unwrap(), want);
     }
     assert_eq!(std::fs::read(&target).unwrap(), b"old binary");
-    assert!(server.seen().iter().all(|r| r.path == "/latest"), "no downloads");
+    assert!(
+        server.seen().iter().all(|r| r.path == "/latest"),
+        "no downloads"
+    );
 }
 
 #[tokio::test]
 async fn http_client_limits_redirects_and_bodies() {
     let mut routes = HashMap::new();
     routes.insert("/loop".to_owned(), Route::Redirect("/loop".into()));
-    routes.insert("/missing-length".to_owned(), Route::UntilClose(vec![b'x'; 100]));
+    routes.insert(
+        "/missing-length".to_owned(),
+        Route::UntilClose(vec![b'x'; 100]),
+    );
     routes.insert("/gone".to_owned(), Route::Status(404));
     let server = HttpTestServer::start(routes).await.unwrap();
     let client = HttpClient::new(UA).unwrap().allowing_plain_http();
-    let err = client.get(&server.url("/loop"), "*/*", 1000).await.unwrap_err();
-    assert!(matches!(err, HttpError::TooManyRedirects(MAX_REDIRECTS)), "{err}");
+    let err = client
+        .get(&server.url("/loop"), "*/*", 1000)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, HttpError::TooManyRedirects(MAX_REDIRECTS)),
+        "{err}"
+    );
     assert_eq!(server.seen().len(), MAX_REDIRECTS + 1);
-    let body = client.get(&server.url("/missing-length"), "*/*", 100).await.unwrap();
+    let body = client
+        .get(&server.url("/missing-length"), "*/*", 100)
+        .await
+        .unwrap();
     assert_eq!(body.len(), 100);
-    let err = client.get(&server.url("/missing-length"), "*/*", 99).await.unwrap_err();
+    let err = client
+        .get(&server.url("/missing-length"), "*/*", 99)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HttpError::TooLarge(99)), "{err}");
-    let err = client.get(&server.url("/gone"), "*/*", 99).await.unwrap_err();
+    let err = client
+        .get(&server.url("/gone"), "*/*", 99)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HttpError::Status(404)), "{err}");
     // the production client refuses plain HTTP outright
     let strict = HttpClient::new(UA).unwrap();
-    let err = strict.get(&server.url("/gone"), "*/*", 99).await.unwrap_err();
+    let err = strict
+        .get(&server.url("/gone"), "*/*", 99)
+        .await
+        .unwrap_err();
     assert!(matches!(err, HttpError::Insecure(_)), "{err}");
 }
 
@@ -278,7 +348,11 @@ async fn the_notice_checks_at_most_once_a_day() {
     assert_eq!(latest.as_deref(), Some("v0.2.0"));
     assert_eq!(server.seen().len(), 2);
     let record = notice::read_record(&cache).unwrap();
-    assert_eq!(record.checked_at, 1_000_000 + day, "a failed check still counts");
+    assert_eq!(
+        record.checked_at,
+        1_000_000 + day,
+        "a failed check still counts"
+    );
     assert_eq!(
         notice::notice_text("0.1.0", latest.as_deref().unwrap()).as_deref(),
         Some("v0.1.0 (v0.2.0 available — wormhole-rs update)")
@@ -287,9 +361,10 @@ async fn the_notice_checks_at_most_once_a_day() {
 
 #[test]
 fn asset_names_match_the_real_v0_1_0_release() {
-    let listed: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(Path::new(FIXTURES).join("release-assets.json")).unwrap())
-            .unwrap();
+    let listed: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(Path::new(FIXTURES).join("release-assets.json")).unwrap(),
+    )
+    .unwrap();
     let names: Vec<&str> = listed["assets"]
         .as_array()
         .unwrap()
@@ -310,17 +385,25 @@ fn asset_names_match_the_real_v0_1_0_release() {
         .map(|(os, arch)| Platform::from_target(os, arch).unwrap().asset_name("0.1.0"))
         .collect();
     for name in &expected {
-        assert!(names.contains(&name.as_str()), "{name} not in the v0.1.0 release: {names:?}");
+        assert!(
+            names.contains(&name.as_str()),
+            "{name} not in the v0.1.0 release: {names:?}"
+        );
         checksum_for(&checksums, name).unwrap_or_else(|e| panic!("{e}"));
     }
     // and every archive in the release is one we know how to pick
     expected.push("checksums.txt".into());
     expected.push("checksums.txt.sigstore.json".into());
     for name in names {
-        assert!(expected.iter().any(|e| e == name), "unmapped release asset {name}");
+        assert!(
+            expected.iter().any(|e| e == name),
+            "unmapped release asset {name}"
+        );
     }
     let tag = listed["tagName"].as_str().unwrap();
-    let release = Release::from_github_json(format!(r#"{{"tag_name":"{tag}","assets":[]}}"#).as_bytes()).unwrap();
+    let release =
+        Release::from_github_json(format!(r#"{{"tag_name":"{tag}","assets":[]}}"#).as_bytes())
+            .unwrap();
     assert_eq!(release.version_text, "0.1.0");
 }
 
@@ -333,6 +416,10 @@ async fn live_check_against_github() {
     let latest = update::fetch_latest(&config).await.unwrap();
     assert!(latest.version >= wormhole::update::version::Version::parse("0.1.0").unwrap());
     let name = platform().asset_name(&latest.version_text);
-    assert!(latest.asset(&name).is_some(), "{name} missing from {}", latest.tag);
+    assert!(
+        latest.asset(&name).is_some(),
+        "{name} missing from {}",
+        latest.tag
+    );
     assert!(latest.asset("checksums.txt").is_some());
 }
