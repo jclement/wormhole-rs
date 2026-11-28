@@ -50,6 +50,23 @@ pub enum ZipDirError {
         "the received zip holds more than {limit} {what} (what the sender offered, or our own limit); refusing to unpack it"
     )]
     OverLimit { what: &'static str, limit: u64 },
+    /// The caller's stop check fired (Ctrl-C) while archive work was running.
+    #[error("cancelled")]
+    Cancelled,
+}
+
+/// Asked between entries and between 64 KiB chunks of archive work; `true` stops it with
+/// [`ZipDirError::Cancelled`] (finding 9). Blocking work on a `spawn_blocking` thread cannot
+/// be dropped like a future, so it has to look for cancellation itself.
+pub type StopCheck<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// Fails with [`ZipDirError::Cancelled`] once `stop` says so.
+fn check(stop: StopCheck) -> Result<(), ZipDirError> {
+    if stop() {
+        Err(ZipDirError::Cancelled)
+    } else {
+        Ok(())
+    }
 }
 
 fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> ZipDirError {
@@ -72,8 +89,9 @@ pub struct BuiltZip {
     pub file_count: u64,
 }
 
-/// Zips `dir` into a temporary file in `temp_dir`. Blocking; run it off the async runtime.
-pub fn build_zip(dir: &Path, temp_dir: &Path) -> Result<BuiltZip, ZipDirError> {
+/// Zips `dir` into a temporary file in `temp_dir`, checking `stop` as it goes (the temp file
+/// is removed if it fires). Blocking; run it off the async runtime.
+pub fn build_zip(dir: &Path, temp_dir: &Path, stop: StopCheck) -> Result<BuiltZip, ZipDirError> {
     let (temp, file) = TempPath::create_file(temp_dir, "wormhole-dir.zip")
         .map_err(io_err("creating a temporary zip file"))?;
     let mut entries = Vec::new();
@@ -84,6 +102,7 @@ pub fn build_zip(dir: &Path, temp_dir: &Path) -> Result<BuiltZip, ZipDirError> {
     let mut total_bytes = 0u64;
     let mut file_count = 0u64;
     for entry in &entries {
+        check(stop)?;
         let arcname = arcname(&entry.relative);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
@@ -101,8 +120,16 @@ pub fn build_zip(dir: &Path, temp_dir: &Path) -> Result<BuiltZip, ZipDirError> {
         let source = dir.join(&entry.relative);
         let mut input =
             File::open(&source).map_err(io_err(format!("reading {}", source.display())))?;
-        let copied = io::copy(&mut input, &mut writer)
-            .map_err(io_err(format!("zipping {}", source.display())))?;
+        let copied =
+            copy_limited(&mut input, &mut writer, u64::MAX, stop).map_err(|err| match err {
+                CopyError::Io(source_err) => ZipDirError::Io {
+                    context: format!("zipping {}", source.display()),
+                    source: source_err,
+                },
+                CopyError::Cancelled => ZipDirError::Cancelled,
+                CopyError::OverLimit => unreachable!("an unlimited copy has no limit to exceed"),
+            });
+        let copied = u64::MAX - copied?;
         total_bytes = total_bytes.saturating_add(copied);
         file_count += 1;
     }
@@ -367,6 +394,7 @@ pub fn extract_zip(
     parent: &Path,
     stem: &str,
     limits: ExtractLimits,
+    stop: StopCheck,
 ) -> Result<Extracted, ZipDirError> {
     let file = File::open(zip_path).map_err(io_err("opening the received zip"))?;
     let mut archive = ZipArchive::new(io::BufReader::new(file))
@@ -393,6 +421,7 @@ pub fn extract_zip(
     let mut files = 0u64;
     let mut bytes_left = limits.max_bytes;
     for index in 0..archive.len() {
+        check(stop)?;
         let mut entry = archive
             .by_index(index)
             .map_err(|err| ZipDirError::Zip(err.to_string()))?;
@@ -447,16 +476,18 @@ pub fn extract_zip(
             .root
             .create_file(&relative)
             .map_err(io_err(format!("writing {raw_name:?}")))?;
-        bytes_left = copy_limited(&mut entry, &mut out, bytes_left).map_err(|err| match err {
-            CopyError::Io(source) => ZipDirError::Io {
-                context: format!("unpacking {raw_name:?}"),
-                source,
-            },
-            CopyError::OverLimit => ZipDirError::OverLimit {
-                what: "bytes",
-                limit: limits.max_bytes,
-            },
-        })?;
+        bytes_left =
+            copy_limited(&mut entry, &mut out, bytes_left, stop).map_err(|err| match err {
+                CopyError::Io(source) => ZipDirError::Io {
+                    context: format!("unpacking {raw_name:?}"),
+                    source,
+                },
+                CopyError::Cancelled => ZipDirError::Cancelled,
+                CopyError::OverLimit => ZipDirError::OverLimit {
+                    what: "bytes",
+                    limit: limits.max_bytes,
+                },
+            })?;
         if let Some(mode) = mode {
             extracted.file_modes.push((relative, mode));
         }
@@ -479,17 +510,23 @@ impl Extracted {
 enum CopyError {
     Io(io::Error),
     OverLimit,
+    Cancelled,
 }
 
-/// Copies `reader` to `writer`, failing as soon as more than `budget` bytes come out. The
-/// count is of bytes actually produced by the decompressor, never the header's claim.
+/// Copies `reader` to `writer`, failing as soon as more than `budget` bytes come out, and
+/// checking `stop` before every 64 KiB chunk. Returns the unused budget. The count is of
+/// bytes actually produced (by the decompressor, when unpacking), never a header's claim.
 fn copy_limited(
     reader: &mut impl Read,
     writer: &mut impl Write,
     mut budget: u64,
+    stop: StopCheck,
 ) -> Result<u64, CopyError> {
     let mut buf = vec![0u8; 64 * 1024];
     loop {
+        if stop() {
+            return Err(CopyError::Cancelled);
+        }
         let n = reader.read(&mut buf).map_err(CopyError::Io)?;
         if n == 0 {
             return Ok(budget);
@@ -507,6 +544,47 @@ fn copy_limited(
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    /// A stop check that never fires.
+    fn never() -> bool {
+        false
+    }
+
+    /// Finding 9: both directions of archive work stop promptly when asked, and clean up.
+    #[test]
+    fn archive_work_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        for n in 0..20 {
+            fs::write(root.join(format!("f{n}")), vec![n as u8; 200_000]).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let checks = AtomicUsize::new(0);
+        let checks = &checks;
+        let after = |limit: usize| move || checks.fetch_add(1, Ordering::SeqCst) >= limit;
+        let err = build_zip(&root, tmp.path(), &after(10)).unwrap_err();
+        assert!(matches!(err, ZipDirError::Cancelled), "{err}");
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "temp zip removed"
+        );
+
+        let built = build_zip(&root, tmp.path(), &never).unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let limits = ExtractLimits::for_offer(built.file_count, built.total_bytes);
+        checks.store(0, Ordering::SeqCst); // reset the shared counter
+        let err =
+            extract_zip(built.temp.path(), out.path(), "tree", limits, &after(10)).unwrap_err();
+        assert!(matches!(err, ZipDirError::Cancelled), "{err}");
+        assert_eq!(
+            fs::read_dir(out.path()).unwrap().count(),
+            0,
+            "staging removed"
+        );
+    }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut zip = ZipWriter::new(File::create(path).unwrap());
@@ -609,7 +687,7 @@ mod tests {
         fs::write(root.join("ünïcode.txt"), b"u\n").unwrap();
 
         let tmp = tempfile::tempdir().unwrap();
-        let built = build_zip(&root, tmp.path()).unwrap();
+        let built = build_zip(&root, tmp.path(), &never).unwrap();
         assert_eq!(built.file_count, 5);
         assert_eq!(built.total_bytes, 6 + 30_000 + 5 + 7 + 2);
         assert_eq!(
@@ -619,7 +697,7 @@ mod tests {
 
         let out = tempfile::tempdir().unwrap();
         let limits = ExtractLimits::for_offer(built.file_count, built.total_bytes);
-        let extracted = extract_zip(built.temp.path(), out.path(), "tree", limits).unwrap();
+        let extracted = extract_zip(built.temp.path(), out.path(), "tree", limits, &never).unwrap();
         let dest = out.path().join("tree");
         extracted.publish(&dest).unwrap();
         assert_eq!(fs::read(dest.join("sub/deeper/c.txt")).unwrap(), b"deep\n");
@@ -641,7 +719,7 @@ mod tests {
         fs::create_dir_all(root.join("secret")).unwrap();
         fs::set_permissions(root.join("secret"), fs::Permissions::from_mode(0o700)).unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let built = build_zip(&root, tmp.path()).unwrap();
+        let built = build_zip(&root, tmp.path(), &never).unwrap();
         let mut archive = ZipArchive::new(File::open(built.temp.path()).unwrap()).unwrap();
         let entry = archive.by_name("secret/").unwrap();
         assert_eq!(entry.unix_mode().unwrap() & 0o777, 0o700);
@@ -660,7 +738,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
         std::os::unix::fs::symlink(&root, root.join("real/up")).unwrap(); // a real loop
         let tmp = tempfile::tempdir().unwrap();
-        let built = build_zip(&root, tmp.path()).unwrap();
+        let built = build_zip(&root, tmp.path(), &never).unwrap();
         let archive = ZipArchive::new(File::open(built.temp.path()).unwrap()).unwrap();
         let mut names: Vec<String> = archive
             .file_names()
@@ -681,7 +759,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real/file.txt"), root.join("link.txt")).unwrap();
         std::os::unix::fs::symlink(&root, root.join("real/loop")).unwrap();
         let tmp = tempfile::tempdir().unwrap();
-        let built = build_zip(&root, tmp.path()).unwrap();
+        let built = build_zip(&root, tmp.path(), &never).unwrap();
         assert_eq!(
             built.file_count, 2,
             "link.txt is sent as a file; the loop is cut"
@@ -696,7 +774,7 @@ mod tests {
             write_zip(&zip_path, &[("fine.txt", b"ok"), (evil, b"pwned")]);
             let out = tmp.path().join("out");
             fs::create_dir(&out).unwrap();
-            let err = extract_zip(&zip_path, &out, "d", ROOMY).unwrap_err();
+            let err = extract_zip(&zip_path, &out, "d", ROOMY, &never).unwrap_err();
             assert!(matches!(err, ZipDirError::Unsafe { .. }), "{evil}: {err}");
             assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "temp dir removed");
             assert!(!tmp.path().join("evil.txt").exists());
@@ -711,7 +789,7 @@ mod tests {
         zip.add_symlink("link", "/etc/passwd", SimpleFileOptions::default())
             .unwrap();
         zip.finish().unwrap();
-        let err = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap_err();
         assert!(matches!(err, ZipDirError::Unsafe { .. }), "{err}");
     }
 
@@ -725,7 +803,7 @@ mod tests {
         let options = SimpleFileOptions::default().external_attributes(0o020644 << 16);
         zip.start_file("dev", options).unwrap();
         zip.finish().unwrap();
-        let err = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap_err();
         assert!(matches!(err, ZipDirError::Unsafe { .. }), "{err}");
     }
 
@@ -736,7 +814,7 @@ mod tests {
         let zeros = vec![0u8; 2 << 20];
         write_zip(&zip_path, &[("zeros", &zeros)]);
         let limits = ExtractLimits::for_offer(1, 1 << 20);
-        let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", limits, &never).unwrap_err();
         assert!(
             matches!(err, ZipDirError::OverLimit { what: "bytes", .. }),
             "{err}"
@@ -744,7 +822,7 @@ mod tests {
 
         write_zip(&zip_path, &[("a", b"1"), ("b", b"2"), ("c", b"3")]);
         let limits = ExtractLimits::for_offer(2, 100);
-        let err = extract_zip(&zip_path, tmp.path(), "d", limits).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", limits, &never).unwrap_err();
         assert!(
             matches!(err, ZipDirError::OverLimit { what: "files", .. }),
             "{err}"
@@ -761,7 +839,7 @@ mod tests {
         // Deeper than any real tree; created happily before the fix.
         let deep = format!("{}/", vec!["d"; MAX_PATH_DEPTH + 1].join("/"));
         write_zip(&zip_path, &[(deep.as_str(), b"")]);
-        let err = extract_zip(&zip_path, tmp.path(), "d", zero).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", zero, &never).unwrap_err();
         assert!(matches!(err, ZipDirError::Unsafe { .. }), "{err}");
 
         // Many directories against a small directory budget.
@@ -773,7 +851,7 @@ mod tests {
             max_dirs: 20,
             ..zero
         };
-        let err = extract_zip(&zip_path, tmp.path(), "d", small).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", small, &never).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -789,7 +867,7 @@ mod tests {
             &zip_path,
             &[("a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/", b"")],
         );
-        let err = extract_zip(&zip_path, tmp.path(), "d", small).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", small, &never).unwrap_err();
         assert!(matches!(err, ZipDirError::OverLimit { .. }), "{err}");
 
         // Too many entries is refused before anything is created.
@@ -799,7 +877,7 @@ mod tests {
             ..zero
         };
         write_zip(&zip_path, &entries);
-        let err = extract_zip(&zip_path, tmp.path(), "d", tiny).unwrap_err();
+        let err = extract_zip(&zip_path, tmp.path(), "d", tiny, &never).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -884,7 +962,7 @@ mod tests {
             legacy_zip(&[(b"caf\x82.txt", b"e acute"), (b"caf\x8a.txt", b"e grave")]),
         )
         .unwrap();
-        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
         assert_eq!(fs::read(out.path().join("café.txt")).unwrap(), b"e acute");
         assert_eq!(fs::read(out.path().join("cafè.txt")).unwrap(), b"e grave");
     }
@@ -895,7 +973,7 @@ mod tests {
         let zip_path = tmp.path().join("dup.zip");
         // The zip crate refuses duplicate names when writing, so differ only by "./".
         write_zip(&zip_path, &[("a.txt", b"first"), ("./a.txt", b"second")]);
-        assert!(extract_zip(&zip_path, tmp.path(), "d", ROOMY).is_err());
+        assert!(extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).is_err());
     }
 
     #[test]
@@ -904,7 +982,7 @@ mod tests {
         let zip_path = tmp.path().join("junk.zip");
         fs::write(&zip_path, b"PK\x03\x04 this is not really a zip").unwrap();
         assert!(matches!(
-            extract_zip(&zip_path, tmp.path(), "d", ROOMY),
+            extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never),
             Err(ZipDirError::Zip(_))
         ));
     }
@@ -920,7 +998,7 @@ mod tests {
         zip.start_file("suid", suid).unwrap();
         zip.write_all(b"x").unwrap();
         zip.finish().unwrap();
-        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
         let dest = tmp.path().join("published");
         out.publish(&dest).unwrap();
         let mode = fs::metadata(dest.join("suid"))
@@ -954,7 +1032,7 @@ mod tests {
         .unwrap();
         zip.write_all(b"secret").unwrap();
         zip.finish().unwrap();
-        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
         let staging = out.path().to_owned();
         assert_eq!(mode_of(&staging), 0o700);
         for dir in ["pub", "implicit", "implicit/deep"] {
@@ -982,7 +1060,7 @@ mod tests {
         zip.start_file("locked/inner/x", with(0o664)).unwrap();
         zip.write_all(b"x").unwrap();
         zip.finish().unwrap();
-        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY).unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
         let dest = tmp.path().join("tree");
         out.publish(&dest).unwrap();
         let plain = tmp.path().join("plain-mkdir");

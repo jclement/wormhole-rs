@@ -272,6 +272,68 @@ async fn cancel_mid_transfer_leaves_no_partial_file() {
     );
 }
 
+/// Review finding 9: Ctrl-C once every byte has arrived, while the zip is being unpacked,
+/// must not publish the directory (and must not wait for the unpack to finish first).
+#[tokio::test]
+async fn cancel_while_unpacking_publishes_nothing() {
+    let servers = Servers::start().await;
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let tree = src.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    for n in 0..200 {
+        fs::write(tree.join(format!("f{n}")), pattern(20_000, n as u8)).unwrap();
+    }
+    let config = servers.config();
+    let (stx, mut srx) = events();
+    let (rtx, mut rrx) = events();
+    let never = CancelToken::never();
+    let (handle, cancel) = CancelToken::new();
+    let options = send_opts(src.path());
+    let yes = Scripted::accepting();
+    let sender = send(
+        &config,
+        SendWhat::Path("tree".into()),
+        &options,
+        &stx,
+        &yes,
+        &never,
+    );
+    let recv = async {
+        let opts = recv_opts(dst.path(), next_code(&mut srx).await);
+        receive(&config, &opts, &rtx, &yes, &cancel).await
+    };
+    let watcher = async {
+        while let Some(event) = rrx.recv().await {
+            if matches!(event, Event::Progress { done, total } if total > 0 && done == total) {
+                break;
+            }
+        }
+        // Cancel once unpacking has begun: its staging directory (".tree.<random>.part",
+        // a directory, unlike the downloaded zip) exists.
+        let staging_exists = || {
+            fs::read_dir(dst.path()).unwrap().any(|entry| {
+                let entry = entry.unwrap();
+                entry.file_name().to_string_lossy().starts_with(".tree.")
+                    && entry.file_type().unwrap().is_dir()
+            })
+        };
+        while !staging_exists() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        handle.cancel();
+    };
+    let (_sent, received, ()) = within(async { tokio::join!(sender, recv, watcher) }).await;
+    assert!(
+        matches!(received, Err(TransferError::Cancelled)),
+        "{received:?}"
+    );
+    assert!(
+        listing(dst.path()).is_empty(),
+        "published or left behind after Ctrl-C: {:?}",
+        listing(dst.path())
+    );
+}
+
 /// A receiver that does everything right except report a wrong sha256.
 async fn lying_receiver(config: TransferConfig, code: String, ack: TransitAck) {
     let mut w = Wormhole::join(

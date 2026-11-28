@@ -24,7 +24,7 @@ use super::messages::{
 use super::zipdir::{BuiltZip, build_zip};
 use super::{
     CancelToken, EventSink, ProgressThrottle, Prompter, RECORD_SIZE, TransferConfig, TransferError,
-    ask, close_with, establish, hex_lower, report_welcome, transit_event,
+    ask, cancelled_or, close_with, establish, hex_lower, report_welcome, transit_event,
 };
 use crate::core::Wormhole;
 use crate::transit::{RecordPipe, Transit, TransitKey, TransitMessage, TransitRole};
@@ -68,7 +68,7 @@ pub async fn send<P: Prompter>(
     prompter: &P,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
-    let payload = prepare(what, &options.cwd, events).await?;
+    let payload = prepare(what, &options.cwd, events, cancel).await?;
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });
@@ -127,6 +127,7 @@ async fn prepare(
     what: SendWhat,
     cwd: &Path,
     events: &dyn EventSink,
+    cancel: &CancelToken,
 ) -> Result<Payload, TransferError> {
     let (payload, kind) = match what {
         SendWhat::Text(text) => {
@@ -136,7 +137,7 @@ async fn prepare(
             };
             (Payload::Text(text), kind)
         }
-        SendWhat::Path(path) => prepare_path(&path, cwd).await?,
+        SendWhat::Path(path) => prepare_path(&path, cwd, cancel).await?,
     };
     events.emit(Event::Offer {
         direction: Direction::Sending,
@@ -145,7 +146,11 @@ async fn prepare(
     Ok(payload)
 }
 
-async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), TransferError> {
+async fn prepare_path(
+    path: &Path,
+    cwd: &Path,
+    cancel: &CancelToken,
+) -> Result<(Payload, OfferKind), TransferError> {
     let joined = cwd.join(path);
     let name = offered_name(&joined).ok_or_else(|| {
         TransferError::Usage(format!(
@@ -180,9 +185,15 @@ async fn prepare_path(path: &Path, cwd: &Path) -> Result<(Payload, OfferKind), T
     if meta.is_dir() {
         let temp_dir = std::env::temp_dir();
         let source = joined.clone();
-        let zip = tokio::task::spawn_blocking(move || build_zip(&source, &temp_dir))
-            .await
-            .map_err(|err| TransferError::Protocol(format!("zip task failed: {err}")))??;
+        // The zip work checks the token itself (a blocking task cannot be dropped), and we
+        // wait for it so its temp file is cleaned up before we return (finding 9).
+        let token = cancel.clone();
+        let zip = tokio::task::spawn_blocking(move || {
+            build_zip(&source, &temp_dir, &|| token.is_cancelled())
+        })
+        .await
+        .map_err(|err| TransferError::Protocol(format!("zip task failed: {err}")))?
+        .map_err(cancelled_or)?;
         let offer = Offer::Directory {
             mode: DIRECTORY_MODE.into(),
             dirname: name.clone(),

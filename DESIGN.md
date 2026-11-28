@@ -267,7 +267,10 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
 - Cancellation: transfers race every wait against a `CancelToken`. Before the key is
   established, cancelling closes the mailbox with mood `lonely` (via
   `PendingWormhole::establish_until`, which watches the token through PAKE *and* key
-  confirmation); after it, `errory`. A second Ctrl-C exits at once.
+  confirmation); after it, `errory`. A second Ctrl-C exits at once. Zipping and unzipping
+  run on blocking threads that cannot be dropped, so they poll the token between entries and
+  64 KiB chunks, clean up their temp files, and are awaited; the receiver checks the token
+  again before publishing, so Ctrl-C during unpacking never leaves a directory behind.
 
 ## CLI contract
 

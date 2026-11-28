@@ -31,7 +31,8 @@ use super::temp::TempPath;
 use super::zipdir::{ExtractLimits, extract_zip};
 use super::{
     CancelToken, EventSink, NameplateLister, ProgressThrottle, Prompter, TransferConfig,
-    TransferError, ask, close_with, establish, hex_lower, report_welcome, transit_event,
+    TransferError, ask, cancelled_or, close_with, establish, hex_lower, report_welcome,
+    transit_event,
 };
 use crate::core::{Rendezvous, Wormhole};
 use crate::transit::{RecordPipe, Transit, TransitError, TransitKey, TransitRole};
@@ -458,12 +459,22 @@ async fn receive_bulk(
         Some(limits) => {
             let zip_path = temp.path().to_owned();
             let (unzip_parent, unzip_stem) = (parent.clone(), stem.clone());
+            // The unpack checks the token itself (a blocking task cannot be dropped); we wait
+            // for it so its staging is removed, and check again before publishing, so Ctrl-C
+            // during or after unpacking never leaves a new directory behind (finding 9).
+            let token = cancel.clone();
             let unpacked = tokio::task::spawn_blocking(move || {
-                extract_zip(&zip_path, &unzip_parent, &unzip_stem, limits)
+                extract_zip(&zip_path, &unzip_parent, &unzip_stem, limits, &|| {
+                    token.is_cancelled()
+                })
             })
             .await
-            .map_err(|err| TransferError::Protocol(format!("unzip task failed: {err}")))??;
+            .map_err(|err| TransferError::Protocol(format!("unzip task failed: {err}")))?
+            .map_err(cancelled_or)?;
             drop(temp);
+            if cancel.is_cancelled() {
+                return Err(TransferError::Cancelled);
+            }
             unpacked
                 .publish(&plan.destination)
                 .map_err(TransferError::io(format!(

@@ -81,6 +81,15 @@ pub enum TransferError {
     Usage(String),
 }
 
+/// Maps a zip error to a transfer error, turning a stop-check cancellation into
+/// [`TransferError::Cancelled`] (exit 130) rather than a zip failure.
+pub(crate) fn cancelled_or(err: zipdir::ZipDirError) -> TransferError {
+    match err {
+        zipdir::ZipDirError::Cancelled => TransferError::Cancelled,
+        other => TransferError::Zip(other),
+    }
+}
+
 impl TransferError {
     /// An `Io` error constructor for `map_err`, with what we were doing as context.
     pub fn io(context: impl Into<String>) -> impl FnOnce(std::io::Error) -> Self {
