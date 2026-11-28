@@ -469,7 +469,8 @@ checksums, and `tests/update_flow.rs` checks every mapped target against it.
 `--version` on a terminal, only for release builds, never with `WORMHOLE_NO_UPDATE_CHECK` set.
 The cache `$XDG_CACHE_HOME/wormhole-rs/update-check.json` (else `~/.cache/…`, Windows
 `%LOCALAPPDATA%`) records `checked_at` and the latest tag; a network check runs at most once per
-24 h, failures included, in a background task with a 10 s timeout. When the transfer's summary
+24 h, failures included, in a background task with a 10 s timeout. The attempt is written to
+the cache before the request goes out, so a check aborted when the transfer ends counts too. When the transfer's summary
 is drawn, the notice line (`v0.1.0 (v0.2.0 available — wormhole-rs update)`) is printed to stderr
 under it if the check has finished or the cache already knew; an unfinished check is aborted,
 never awaited. `--version` reads the cache only, so it never waits on the network; `update`

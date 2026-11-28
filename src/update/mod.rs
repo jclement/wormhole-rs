@@ -301,9 +301,16 @@ pub fn install_binary(verified: &VerifiedBinary, target: &Path) -> Result<(), Up
 }
 
 /// The background check behind the notice: if a check is due, asks GitHub for the latest
-/// tag (within [`NOTICE_CHECK_TIMEOUT`]) and records the answer — or the failure, keeping
-/// the previous tag — in the cache. Returns the latest tag known afterwards. Never errors:
-/// a notice that cannot be computed is simply not shown.
+/// tag (within [`NOTICE_CHECK_TIMEOUT`]) and records the answer in the cache. Returns the
+/// latest tag known afterwards. Never errors: a notice that cannot be computed is simply not
+/// shown.
+///
+/// The attempt is recorded *before* the request goes out, keeping the previously known tag
+/// (finding r3#3): the CLI aborts a check still running when the transfer ends, and an
+/// attempt that never got to write its timestamp would leave the next run due again, so
+/// every short transfer during a GitHub outage would make a request. Only a success
+/// rewrites the record afterwards. Two processes starting at the same instant can still
+/// both check; serialising that would need a file lock, which a once-a-day hint is not worth.
 pub async fn refresh_notice_cache(
     client: &HttpClient,
     latest_url: &str,
@@ -314,6 +321,12 @@ pub async fn refresh_notice_cache(
     if !notice::is_due(previous.as_ref(), now) {
         return previous.and_then(|r| r.latest);
     }
+    let known = previous.and_then(|r| r.latest);
+    let claim = notice::CheckRecord {
+        checked_at: now,
+        latest: known.clone(),
+    };
+    let _ = notice::write_record(cache, &claim);
     let request = client.get(
         latest_url,
         "application/vnd.github+json",
@@ -323,13 +336,15 @@ pub async fn refresh_notice_cache(
         Ok(Ok(json)) => Release::from_github_json(&json).ok().map(|r| r.tag),
         _ => None,
     };
-    let latest = fetched.or_else(|| previous.and_then(|r| r.latest));
+    let Some(tag) = fetched else {
+        return known;
+    };
     let record = notice::CheckRecord {
         checked_at: now,
-        latest: latest.clone(),
+        latest: Some(tag.clone()),
     };
     let _ = notice::write_record(cache, &record);
-    latest
+    Some(tag)
 }
 
 #[cfg(test)]

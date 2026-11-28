@@ -423,3 +423,67 @@ async fn live_check_against_github() {
     );
     assert!(latest.asset("checksums.txt").is_some());
 }
+
+/// r3#3: a check that is aborted mid-request (the transfer ended first; `NoticeCheck::take`
+/// drops it) must still count against the daily throttle, or every short transfer while
+/// GitHub is slow makes another request.
+#[tokio::test]
+async fn an_aborted_notice_check_still_counts_against_the_throttle() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // accepts connections and never answers, like an unreachable-but-routable GitHub
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/latest", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+
+    let client = HttpClient::new(UA).unwrap().allowing_plain_http();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("wormhole-rs").join("update-check.json");
+    notice::write_record(
+        &cache,
+        &notice::CheckRecord {
+            checked_at: 1,
+            latest: Some("v0.1.5".into()),
+        },
+    )
+    .unwrap();
+    let now = 1_000_000;
+
+    let check = {
+        let (client, url, cache) = (client.clone(), url.clone(), cache.clone());
+        tokio::spawn(async move { refresh_notice_cache(&client, &url, &cache, now).await })
+    };
+    for _ in 0..200 {
+        if connections.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "the request started");
+    check.abort();
+    let _ = check.await;
+
+    let record = notice::read_record(&cache).expect("the attempt was recorded");
+    assert_eq!(record.checked_at, now);
+    assert_eq!(
+        record.latest.as_deref(),
+        Some("v0.1.5"),
+        "the known tag is kept"
+    );
+    let latest = refresh_notice_cache(&client, &url, &cache, now + 60).await;
+    assert_eq!(latest.as_deref(), Some("v0.1.5"));
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        1,
+        "no second request within 24h"
+    );
+}
