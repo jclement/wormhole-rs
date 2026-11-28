@@ -260,8 +260,12 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
 - `--only-text`: upstream parses it but ignores it; we refuse file/directory offers with
   `transfer rejected`, as its help text promises.
 - `wormhole ssh invite|accept` (appid `lothar.com/wormhole/ssh-add`): the inviter allocates
-  and receives a text offer holding the key line, answers `message_ack`, and appends it to
-  `~/.ssh/authorized_keys` (dir 0700, file 0600, `O_APPEND`). Unlike upstream we refuse a
+  and receives a text offer holding the key line, appends it to `~/.ssh/authorized_keys`
+  (dir 0700, file 0600, `O_APPEND`), and only then answers `message_ack`. **Deviations from
+  Python** (findings 13, 14): Python acks first and installs after closing, so an install
+  failure still tells the accepter "Key sent."; we install first and send an `error` if it
+  fails. And if the file's last line lacks a newline we add one before the key (Python glues
+  the key onto that line); the check and the append share one handle under an advisory lock. Unlike upstream we refuse a
   key that is not one printable line starting with an SSH key type and a base64 blob (no
   smuggled second line or `command=` option), telling the accepter with an `error`.
   `-u USER` resolves the home from `/etc/passwd` (only the current user on systems whose
