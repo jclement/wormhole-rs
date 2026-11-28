@@ -53,7 +53,7 @@ const INBOUND_QUEUE: usize = 1024;
 const MAX_DISTINCT_PHASES: usize = 100_000;
 
 /// The `client_version` we report in `bind`; the server only logs it.
-const CLIENT_VERSION: (&str, &str) = ("rust", env!("CARGO_PKG_VERSION"));
+const CLIENT_VERSION: (&str, &str) = ("rust", env!("WORMHOLE_VERSION"));
 
 // ---- Wire types: client → server ----
 

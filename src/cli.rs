@@ -30,7 +30,7 @@ use render::{CliPrompter, Renderer, TuiRenderer};
 
 /// `--version` output: the version and a tagline.
 const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
+    env!("WORMHOLE_VERSION"),
     " — get things from one computer to another, safely (magic-wormhole compatible)"
 );
 

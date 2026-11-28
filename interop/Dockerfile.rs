@@ -2,6 +2,7 @@
 FROM rust:1.100-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY build.rs ./
 COPY src ./src
 RUN cargo build --release --locked && cp target/release/wormhole-rs /wormhole-rs
 FROM debian:bookworm-slim

@@ -15,6 +15,7 @@ builds:
     builder: rust
     binary: wormhole-rs
     flags: ["--release", "--locked"]
+    env: ["WORMHOLE_VERSION={{ .Version }}"]
     targets:
       - x86_64-unknown-linux-musl
       - aarch64-unknown-linux-musl
@@ -27,6 +28,7 @@ builds:
     command: build
     binary: wormhole-rs
     flags: ["--release", "--locked"]
+    env: ["WORMHOLE_VERSION={{ .Version }}"]
     targets:
       - x86_64-apple-darwin
       - aarch64-apple-darwin
