@@ -675,6 +675,40 @@ mod tests {
         }
     }
 
+    /// A client with no socket behind it, for exercising the peer-message filter.
+    fn detached_client(side: &str) -> MailboxClient {
+        let (_in_tx, in_rx) = mpsc::channel(1);
+        MailboxClient {
+            side: side.to_owned(),
+            welcome: Welcome::default(),
+            outbound: None,
+            inbound: in_rx,
+            task: tokio::spawn(async {}),
+            their_side: None,
+            processed: HashSet::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_drops_echoes_third_sides_and_repeats() {
+        let mut client = detached_client("me");
+        let mut accept = |side: &str, phase: &str, body: &str| {
+            client
+                .accept(side.into(), phase.into(), body)
+                .map(|kept| kept.map(|m| (m.side, m.phase, m.body)))
+        };
+        assert_eq!(accept("me", "pake", "00").unwrap(), None); // our own echo
+        assert_eq!(
+            accept("peer", "pake", "0aff").unwrap(),
+            Some(("peer".into(), "pake".into(), vec![0x0a, 0xff]))
+        );
+        assert_eq!(accept("intruder", "version", "00").unwrap(), None); // third side
+        assert_eq!(accept("peer", "pake", "0aff").unwrap(), None); // repeat
+        assert!(accept("peer", "0", "zz").is_err()); // not hex
+        assert!(accept("peer", "1", "").unwrap().is_some());
+    }
+
     #[test]
     fn sides_are_ten_hex_digits() {
         let side = random_side();

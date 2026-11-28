@@ -64,35 +64,65 @@ alternation order from upstream `src/wormhole/_wordlist.py` exactly (tab complet
 `--code-length` must behave like Python's). The **whole code string, as UTF-8**, is the SPAKE2
 password.
 
-### Mailbox server protocol (websocket, JSON text frames)
-Every client→server message carries `"type"` and a random `"id"` (the server replies `ack`).
+### Mailbox server protocol (websocket, JSON frames)
+Every client→server message carries `"type"` and a random `"id"` (2 random bytes in hex, as
+upstream; the server copies it into its `ack`).
 Client→server: `bind {appid, side, client_version: ["rust", "<ver>"]}`, `list`, `allocate`,
 `claim {nameplate}`, `release {nameplate}`, `open {mailbox}`, `add {phase, body}` (body is hex),
 `close {mailbox, mood}`, `ping {ping}`.
-Server→client: `welcome {welcome: {motd?, error?, permission-required?}}`, `ack`, `nameplates`,
-`allocated {nameplate}`, `claimed {mailbox}`, `released`, `message {side, phase, body, id}`,
-`closed`, `pong`, `error {error, orig}`.
+Server→client: `welcome {welcome: {motd?, error?, current_cli_version?, your-address?}}`, `ack`,
+`nameplates {nameplates: [{id}]}`, `allocated {nameplate}`, `claimed {mailbox}`, `released`,
+`message {side, phase, body, id}`, `closed`, `pong`, `error {error, orig}`. Every server message
+also carries `server_tx` (and replies `server_rx`); unknown keys and unknown types are ignored.
+The upstream doc says frames are binary, but the Python server actually sends **text** frames;
+we send text and accept both.
 `side` is a random 5-byte hex string per wormhole. **Every message we `add` is echoed back to
-us**: ignore messages whose `side` is our own. A `welcome.error` is fatal; show `motd`.
-`permission-required` (hashcash) should be supported if upstream's server can demand it.
+us**: ignore messages whose `side` is our own; the first foreign side is "the peer" and any
+other side is ignored; each phase is processed at most once (upstream `_mailbox.py`).
+A `welcome.error` is fatal; show `motd`. `error` replies (e.g. `crowded` for a third claimant)
+are fatal too.
+**Hashcash / `permission-required` does not exist upstream** (checked: neither
+magic-wormhole nor magic-wormhole-mailbox-server mentions it); the welcome key is parsed and
+recorded only, so a future server can be supported without breaking older ones.
+
+Websocket keepalive matters: the Python server pings every 60 s and drops a client that has not
+answered for 600 s, and a file transfer can leave the wormhole idle far longer. So the client
+runs one background task per connection that owns the socket (answers pings, sends its own every
+30 s, like upstream's client); dropping the client ends the task.
 
 ### Key exchange and phase encryption
 - SPAKE2 **symmetric** mode over Ed25519, identity = APPID bytes, password = code bytes
-  (`spake2::Spake2::<Ed25519Group>::start_symmetric`).
+  (`spake2::Spake2::<Ed25519Group>::start_symmetric`). Python NFC-normalises the code first;
+  generated codes are ASCII, so this only matters for hand-typed non-ASCII codes, which we pass
+  through unnormalised.
 - Phase `"pake"`: body = UTF-8 JSON `{"pake_v1": "<hex spake2 message>"}` (then hex for `add`).
 - Shared key `K` = SPAKE2 output (32 bytes).
 - `derive_key(K, purpose, len)` = HKDF-SHA256(ikm=K, salt=None, info=purpose).
 - `derive_phase_key(side, phase)` = `derive_key(K, b"wormhole:phase:" + sha256(side) + sha256(phase), 32)`
   where `side` is the **sender's** side of that message.
 - Encrypted body = `nonce(24 random bytes) || XSalsa20-Poly1305(phase_key, nonce, plaintext)`.
-- Phase `"version"`: encrypted `{"app_versions": {...}}`. Successful decryption of the peer's
-  version message is key confirmation; failure ⇒ `WrongCode` ("scary" mood), never a retry.
+- Phase `"version"`: encrypted `{"app_versions": {...}}` (Python adds `can-dilate` and
+  `dilation-abilities` only when dilation is enabled; the CLI sends `{"app_versions": {}}`).
+  Successful decryption of the peer's version message is key confirmation; failure ⇒
+  `WrongCode` ("scary" mood), never a retry. A malformed `pake` body is also `WrongCode`
+  (upstream's `got_pake_bad`).
+- Verifier = `derive_key(K, b"wormhole:verifier", 32)`; `wormhole --verify` prints its hex as
+  `Verifier <hex>.`
 - App messages use phases `"0"`, `"1"`, … per side; deliver strictly in order, de-duplicate.
 
 ### Lifecycle
 Sender: bind → allocate → claim → open → add pake → (show code) … Receiver: bind → (list for
-completion) → claim → open → add pake. After the key is confirmed, **release the nameplate**
-(so it can be reused) but keep the mailbox open until close.
+completion) → claim → open → add pake. As soon as the peer's `pake` arrives (upstream releases on
+the first peer message), **release the nameplate** (so it can be reused) but keep the mailbox
+open until close.
+
+The Rust API is staged so the code can be shown before the wait:
+`Wormhole::connect(cfg) → Rendezvous` (`list_nameplates`, `allocate_code(len)`, `use_code(code)`)
+`→ PendingWormhole` (`code()`, `welcome()`, `establish()`) `→ Wormhole`. `Wormhole::create` and
+`Wormhole::join` are the one-call shortcuts. Waiting for the peer has no built-in deadline (a
+human may be slow); callers wrap futures in `tokio::time::timeout`, and every future is
+cancel-safe: dropping any stage closes the socket and ends its task. Server replies are bounded
+by a 30 s timeout. There is no reconnection: a lost mailbox connection is an `Io` error.
 
 ## transit — bulk data
 
@@ -155,6 +185,9 @@ wormhole-william does not support it.
 3. **Interop** (`mise run test:interop`, docker): the Python mailbox server and transit relay,
    and the Python and wormhole-william clients, sending each way across rs↔py and rs↔go, for
    text, file, directory, relay-only, and wrong code. CI runs it on every push.
+   Before that harness existed, `tests/core_interop_python.rs` (ignored; needs
+   `WORMHOLE_PY_VENV`, see its header) proves the core layer against a real local Python mailbox
+   server and the Python CLI: text both ways, matching verifier, wrong code.
 
 ## Key decisions
 
