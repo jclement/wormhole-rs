@@ -12,6 +12,8 @@
 //! - [`transfer`]: the file-transfer application protocol (text / file / directory offers,
 //!   answers, the final sha256 ack) and `wormhole ssh`. Uses core + transit.
 //! - [`ui`]: progress reporting: the ratatui TUI and a plain fallback for pipes/CI.
+//! - [`update`]: `wormhole-rs update` and the "newer version available" notice
+//!   (GitHub releases, checksum-verified; independent of the layers above).
 //!
 //! `main.rs`/`cli.rs` wire these together and own nothing but argument parsing.
 
@@ -20,6 +22,7 @@ pub mod dilation;
 pub mod transfer;
 pub mod transit;
 pub mod ui;
+pub mod update;
 
 #[doc(hidden)]
 pub mod testing;

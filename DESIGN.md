@@ -4,7 +4,7 @@ A from-scratch Rust implementation of [magic-wormhole](https://github.com/magic-
 **byte-for-byte compatible** with the Python reference client, wormhole-william (Go), and
 everything else that speaks the same protocol, using the same public servers by default.
 
-Goals, in order: **compatible**, **safe** (no `unsafe`, RustCrypto primitives only, every
+Goals, in order: **compatible**, **safe** (no `unsafe`, RustCrypto primitives for the protocol (TLS is rustls with `ring`), every
 peer-controlled length and path validated), **small** (one static binary, LTO + strip),
 **fast** (async I/O, no extra copies in the record path), **pleasant** (a ratatui TUI when
 stdout is a terminal, plain lines when it is not).
@@ -60,6 +60,15 @@ src/
     events.rs       Event enum (Connecting, CodeAllocated, KeyEstablished, Offer, Progress, Done, Error)
     tui.rs          ratatui renderer
     plain.rs        line renderer for non-TTY
+  update/           `wormhole-rs update` + the update notice (independent of the layers above)
+    mod.rs          config, plan (upgrade/reinstall/up-to-date/ahead), download_verified, install
+    version.rs      semver ordering, dev-build detection
+    release.rs      GitHub release JSON, GoReleaser asset names, checksums.txt
+    http.rs         small HTTPS GET client (tokio-rustls + httparse), redirects, size caps
+    archive.rs      binary out of .tar.gz / .zip, executable magic check
+    install.rs      Homebrew / mise / container detection, atomic replace
+    notice.rs       once-a-day throttle, XDG cache record, notice text
+  cli/update.rs     the subcommand's wording, the background NoticeCheck, the --version line
 tests/              in-process integration tests (local mock mailbox + relay; no network)
 interop/            docker harness against the Python and Go implementations
 ```
@@ -396,6 +405,45 @@ fresh line under the half-answered prompt.
   `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
   transfers through the real TUI with no network.
 
+## update — self-update and the notice
+
+`wormhole-rs update [--check] [--force]` (`src/cli/update.rs` over `src/update/`):
+
+1. Refuse development builds (`0.0.0-dev`, snapshots): nothing to compare against.
+2. `GET https://api.github.com/repos/jclement/wormhole-rs/releases/latest` (User-Agent
+   `wormhole-rs/<version>`, nothing else identifying). Drafts, pre-releases and non-version
+   tags are refused.
+3. Plan by semver: newer → upgrade; equal → up to date, or reinstall with `--force`; older →
+   "ahead", nothing to do even with `--force` (**never a downgrade**).
+4. Classify the canonical exe path: under `Cellar`/`Caskroom`/`.linuxbrew` → Homebrew (print
+   `brew upgrade --cask jclement/tap/wormhole-rs`; the tap ships a cask, see
+   `.goreleaser.yaml`); under `…/mise/installs/` or `$MISE_DATA_DIR/installs` → mise (print
+   `mise upgrade github:jclement/wormhole-rs`, or `mise use -g …@<new>` when pinned);
+   `/.dockerenv` or `/run/.containerenv` → container (refuse: pull an image). Only a
+   standalone binary is replaced. `--check` reports and stops before any download.
+5. Download `checksums.txt` (≤ 64 KiB) then the archive (≤ 64 MiB), each following ≤ 5
+   redirects; HTTPS only, and a redirect to `http://` is refused. The archive's SHA-256 must
+   equal its single, well-formed line in `checksums.txt` (a malformed or duplicate line fails).
+6. Extract exactly one regular file named `wormhole-rs`/`wormhole-rs.exe` (≤ 64 MiB; tar
+   header checksums and sizes validated) and check its magic number (ELF/Mach-O/PE).
+7. Write it to `.<name>.update-<pid>` beside the binary, `fsync`, copy the old permissions,
+   `rename` over the old file, `fsync` the directory. Any failure removes the temp file and
+   leaves the old binary byte-for-byte intact. Windows uses `self-replace` for the running exe.
+
+Asset names are GoReleaser's `wormhole-rs_<ver>_<os>_<arch>` (`armv7` for 32-bit ARM),
+`.zip` on Windows; `tests/fixtures/update/v0.1.0/` holds the real v0.1.0 asset list and
+checksums, and `tests/update_flow.rs` checks every mapped target against it.
+
+**Notice.** Only on TUI runs (stdout a terminal, not `--plain`/`--hide-progress`/CI) and
+`--version` on a terminal, only for release builds, never with `WORMHOLE_NO_UPDATE_CHECK` set.
+The cache `$XDG_CACHE_HOME/wormhole-rs/update-check.json` (else `~/.cache/…`, Windows
+`%LOCALAPPDATA%`) records `checked_at` and the latest tag; a network check runs at most once per
+24 h, failures included, in a background task with a 10 s timeout. When the transfer's summary
+is drawn, the notice line (`v0.1.0 (v0.2.0 available — wormhole-rs update)`) is printed to stderr
+under it if the check has finished or the cache already knew; an unfinished check is aborted,
+never awaited. `--version` reads the cache only, so it never waits on the network; `update`
+refreshes the cache with what it learned.
+
 ## dilation — durable multiplexed connections
 
 A library layer (no CLI feature yet) interoperable with Python's `w.dilate()`. Verified
@@ -560,6 +608,22 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
    (curve25519-dalek is already here via spake2). Hand-rolling the handshake would save
    one crate and add a security-critical state machine of our own. Python-generated KATs
    pin the exact bytes.
+10. **Self-update verifies checksums over HTTPS, not the cosign signature** (Jeff, 2026-11-28).
+   Releases stay cosign-signed and the README shows `cosign verify-blob`, but the binary does
+   not verify Sigstore bundles itself: keyless signing binds to the CI workflow, so an attacker
+   with enough repo access to tamper with a release can obtain a valid signature anyway;
+   Homebrew users (the main channel) never use self-update; pinning Sigstore keys instead of
+   TUF would break updates whenever they rotate (the Rekor v2 migration is under way); and it
+   would have cost ~1–2k lines of security-critical code and ~300 KiB. What *is* checked: TLS
+   to GitHub against the webpki (Mozilla) roots, the archive's SHA-256 against the release's
+   `checksums.txt`, one binary of the right executable format, bounded sizes throughout. The
+   HTTP client is ~300 lines over `tokio-rustls` + `httparse` + `http::Uri` (all already in the
+   tree via tokio-tungstenite) rather than `ureq`/`reqwest`. New direct dependencies: `rustls`
+   with the `ring` provider, `tokio-rustls`, `webpki-roots`, `http`, `httparse` (all already in
+   Cargo.lock), `flate2` (already in the tree via `zip`, same zlib-rs backend), and
+   `self-replace` on Windows only (the one crate new to Cargo.lock). Enabling the `ring`
+   provider also fixed `wss://` mailbox URLs, which panicked in v0.1.0 because rustls had no
+   crypto provider at all. The tar reader is our own (~60 lines) rather than the `tar` crate.
 
 ## Known limitations
 

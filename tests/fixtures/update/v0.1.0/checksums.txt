@@ -1,0 +1,6 @@
+f988350392a2342f2c68f3e75c6fadbf72d72add6a9a84d81867e23729d2551a  wormhole-rs_0.1.0_darwin_amd64.tar.gz
+9c17c4d401a85d91842802f6b4a0ba13392c147b6f4b6d6c9d31c8a793f1a932  wormhole-rs_0.1.0_darwin_arm64.tar.gz
+7d0fe0c64d37f984ffd2f4aae99e026ecf577077beaad4f93da262721c7ef943  wormhole-rs_0.1.0_linux_amd64.tar.gz
+fd0a6492ad7f8e4ba82fbe0bd26dfc45c1c0b26b50933a9489bce469733f1b16  wormhole-rs_0.1.0_linux_arm64.tar.gz
+da4992b1096a343175dc6ab77b75c547b71b6ea40a2a06751eb24ebfe5dfed10  wormhole-rs_0.1.0_linux_armv7.tar.gz
+d3212e91671a818eb10de5c617febff2af20bdc31fc1c26d4811d68653b6002b  wormhole-rs_0.1.0_windows_amd64.zip

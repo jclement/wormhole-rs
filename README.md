@@ -30,7 +30,8 @@ with throughput and ETA, and a summary that stays in your scrollback. Pipes, CI,
   file-transfer protocol, byte-for-byte. Known-answer vectors at every layer are generated from the
   Python implementation. A docker suite sends text, files and directories between every pair of
   wormhole-rs, Python and wormhole-william, both directly and via the relay, on every push.
-- **Safe.** No `unsafe`, RustCrypto primitives only, and every peer- or server-controlled length,
+- **Safe.** No `unsafe`, RustCrypto primitives for the protocol (TLS, for `wss://` servers and
+  `update`, is rustls), and every peer- or server-controlled length,
   path and string is bounded or validated: zip-slip, zip bombs, terminal escapes, clobbering. The
   receiver writes to a temp name and only renames once the sha256 is verified.
 - **Small and fast.** One static binary of about 2.5 MiB. Transit moves around 120 MiB/s on
@@ -51,6 +52,41 @@ Python flags work as-is (`--code`, `--code-length`, `--verify`, `--accept-file`,
 | `--accept-file` | `WORMHOLE_ACCEPT_FILE` | off |
 | `--qr` / `--no-qr` | `WORMHOLE_QR` | on (send) |
 | `--plain` | | TUI on a terminal (`NO_COLOR` keeps the TUI, uncoloured) |
+| | `WORMHOLE_NO_UPDATE_CHECK` | unset: check for a newer release at most once a day (set to `1` to turn off) |
+
+## Updating
+
+```sh
+wormhole-rs update          # install the latest release in place
+wormhole-rs update --check  # only say whether there is one
+wormhole-rs update --force  # reinstall the current release (it never downgrades)
+```
+
+`update` asks GitHub for the latest release, downloads your platform's archive and
+`checksums.txt` over HTTPS, refuses the archive unless its SHA-256 matches its line in
+`checksums.txt`, and swaps the binary atomically (a failed update leaves the old one untouched).
+If wormhole-rs came from **Homebrew** (`brew upgrade --cask jclement/tap/wormhole-rs`) or
+**mise** (`mise upgrade github:jclement/wormhole-rs`), it prints that command and leaves the
+install alone. In a container it refuses: pull a new image instead. Development builds
+(`0.0.0-dev`) do not update.
+
+On a terminal, a transfer may also check for a newer release in the background (at most once a
+day, cached under `$XDG_CACHE_HOME/wormhole-rs/`, never delaying a transfer). If there is one,
+the summary and `--version` show `v0.1.0 (v0.2.0 available — wormhole-rs update)`. It never runs
+with `--plain`, in pipes, or with `WORMHOLE_NO_UPDATE_CHECK=1`; the only thing sent is the
+request, with `User-Agent: wormhole-rs/<version>`.
+
+**Verifying a release yourself.** Releases are signed with cosign (keyless, from the release
+workflow). `update` does not check that signature (see DESIGN.md decision 10); to check a
+download by hand:
+
+```sh
+cosign verify-blob --bundle checksums.txt.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/jclement/wormhole-rs/\.github/workflows/ci\.yml@refs/tags/v' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  checksums.txt
+sha256sum --ignore-missing -c checksums.txt   # macOS: shasum -a 256 --ignore-missing -c checksums.txt
+```
 
 ## Development
 

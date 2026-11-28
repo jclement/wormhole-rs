@@ -49,10 +49,26 @@ if-addrs = "0.15"
 # `--qr`: Project Nayuki's QR encoder, one file, no dependencies (DESIGN.md decision 7)
 qrcodegen = "1.8"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+# `update`: a small HTTPS GET client over the rustls stack tokio-tungstenite already uses
+# (DESIGN.md decision 10). rustls needs a crypto provider; `ring` is the one already in
+# Cargo.lock (default features would pull aws-lc-rs and its C/CMake build instead).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+webpki-roots = "1"
+http = "1"
+httparse = "1"
+# release archives are .tar.gz (zip on Windows); flate2 is already here via zip, with the
+# same pure-Rust zlib-rs backend
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 # safe statvfs for the receiver's free-space check; already in the tree via crossterm
 rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# `update` on Windows: a running .exe cannot be overwritten in place; self-replace does the
+# rename-and-schedule-deletion dance (Armin Ronacher; tiny, no dependencies beyond windows-sys)
+self-replace = "1"
 
 [dev-dependencies]
 # paused-clock tests for timeouts (start_paused)

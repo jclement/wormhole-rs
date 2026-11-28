@@ -1733,6 +1733,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -1797,6 +1798,17 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "self-replace"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "609c5606d9d357b26e4ee1a7a01beac396628d0fa01ebbade2a09cefb88e65af"
+dependencies = [
+ "fastrand",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "semver"
@@ -2708,15 +2720,20 @@ dependencies = [
  "clap",
  "crossterm",
  "crypto_secretbox",
+ "flate2",
  "futures-util",
  "hex",
  "hkdf",
+ "http",
+ "httparse",
  "if-addrs",
  "proptest",
  "qrcodegen",
  "rand 0.8.8",
  "ratatui",
  "rustix",
+ "rustls",
+ "self-replace",
  "serde",
  "serde_json",
  "sha2",
@@ -2726,8 +2743,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "unicode-normalization",
+ "webpki-roots 1.0.12",
  "zip",
 ]
 
