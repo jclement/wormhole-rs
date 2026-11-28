@@ -276,7 +276,7 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   `PendingWormhole::establish_until`, which watches the token through PAKE *and* key
   confirmation); after it, `errory`. A second Ctrl-C exits at once. Zipping and unzipping
   run on blocking threads that cannot be dropped, so they poll the token between entries and
-  64 KiB chunks, clean up their temp files, and are awaited; the receiver checks the token
+  64 KiB chunks (sending: from the first step of the source-tree walk onwards), clean up their temp files, and are awaited; the receiver checks the token
   again before publishing, so Ctrl-C during unpacking never leaves a directory behind.
 
 ## CLI contract

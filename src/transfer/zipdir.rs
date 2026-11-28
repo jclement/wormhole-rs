@@ -92,11 +92,17 @@ pub struct BuiltZip {
 /// Zips `dir` into a temporary file in `temp_dir`, checking `stop` as it goes (the temp file
 /// is removed if it fires). Blocking; run it off the async runtime.
 pub fn build_zip(dir: &Path, temp_dir: &Path, stop: StopCheck) -> Result<BuiltZip, ZipDirError> {
+    check(stop)?;
     let (temp, file) = TempPath::create_file(temp_dir, "wormhole-dir.zip")
         .map_err(io_err("creating a temporary zip file"))?;
     let mut entries = Vec::new();
-    let mut ancestors = HashSet::new();
-    collect_entries(dir, Path::new(""), &mut entries, &mut ancestors)?;
+    let mut walk = Walk {
+        root: dir,
+        out: &mut entries,
+        ancestors: HashSet::new(),
+        stop,
+    };
+    walk.collect_entries(Path::new(""))?;
 
     let mut writer = ZipWriter::new(io::BufWriter::new(file));
     let mut total_bytes = 0u64;
@@ -156,70 +162,75 @@ struct WalkEntry {
     size: u64,
 }
 
-/// Depth-first walk in name order (deterministic zips), following symlinks like Python's
-/// `walk(followlinks=True)`. `ancestors` holds the canonical directories on the current
-/// path: a symlink back to one of them is a loop and is cut, but a second name for a
-/// directory elsewhere (`alias -> real`) is walked again, as Python does (finding 11).
-fn collect_entries(
-    root: &Path,
-    relative: &Path,
-    out: &mut Vec<WalkEntry>,
-    ancestors: &mut HashSet<PathBuf>,
-) -> Result<(), ZipDirError> {
-    let here = root.join(relative);
-    let canonical =
-        fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
-    if !ancestors.insert(canonical.clone()) {
-        return Ok(());
-    }
-    let walked = collect_children(root, relative, &here, out, ancestors);
-    ancestors.remove(&canonical);
-    walked
+/// The state of one source-tree walk. Discovery can be the slow part (a huge tree, a slow
+/// filesystem, many directory aliases), so it polls `stop` before every directory and entry
+/// rather than only once zipping starts (finding r2#9).
+struct Walk<'a> {
+    root: &'a Path,
+    out: &'a mut Vec<WalkEntry>,
+    /// The canonical directories on the current path (see [`Walk::collect_entries`]).
+    ancestors: HashSet<PathBuf>,
+    stop: StopCheck<'a>,
 }
 
-/// The body of [`collect_entries`] for one directory: its empty-directory entry, files, and
-/// subdirectories.
-fn collect_children(
-    root: &Path,
-    relative: &Path,
-    here: &Path,
-    out: &mut Vec<WalkEntry>,
-    ancestors: &mut HashSet<PathBuf>,
-) -> Result<(), ZipDirError> {
-    let mut names: Vec<_> = fs::read_dir(here)
-        .map_err(io_err(format!("listing {}", here.display())))?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<Result<_, _>>()
-        .map_err(io_err(format!("listing {}", here.display())))?;
-    names.sort();
-    if names.is_empty() && !relative.as_os_str().is_empty() {
-        let meta = fs::metadata(here).map_err(io_err(format!("reading {}", here.display())))?;
-        out.push(WalkEntry {
-            relative: relative.to_owned(),
-            is_dir: true,
-            mode: file_mode(&meta), // the directory's own mode, as Python sends it
-            size: 0,
-        });
+impl Walk<'_> {
+    /// Depth-first walk in name order (deterministic zips), following symlinks like Python's
+    /// `walk(followlinks=True)`. A symlink back to a directory in `ancestors` is a loop and
+    /// is cut, but a second name for a directory elsewhere (`alias -> real`) is walked
+    /// again, as Python does (finding 11).
+    fn collect_entries(&mut self, relative: &Path) -> Result<(), ZipDirError> {
+        check(self.stop)?;
+        let here = self.root.join(relative);
+        let canonical =
+            fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
+        if !self.ancestors.insert(canonical.clone()) {
+            return Ok(());
+        }
+        let walked = self.collect_children(relative, &here);
+        self.ancestors.remove(&canonical);
+        walked
     }
-    for name in names {
-        let child = relative.join(&name);
-        let full = root.join(&child);
-        // metadata() follows symlinks, as upstream does.
-        let meta = fs::metadata(&full).map_err(io_err(format!("reading {}", full.display())))?;
-        if meta.is_dir() {
-            collect_entries(root, &child, out, ancestors)?;
-        } else if meta.is_file() {
-            out.push(WalkEntry {
-                relative: child,
-                is_dir: false,
-                mode: file_mode(&meta),
-                size: meta.len(),
+
+    /// The body of [`Walk::collect_entries`] for one directory: its empty-directory entry,
+    /// files, and subdirectories.
+    fn collect_children(&mut self, relative: &Path, here: &Path) -> Result<(), ZipDirError> {
+        let mut names: Vec<_> = fs::read_dir(here)
+            .map_err(io_err(format!("listing {}", here.display())))?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<Result<_, _>>()
+            .map_err(io_err(format!("listing {}", here.display())))?;
+        names.sort();
+        if names.is_empty() && !relative.as_os_str().is_empty() {
+            let meta = fs::metadata(here).map_err(io_err(format!("reading {}", here.display())))?;
+            self.out.push(WalkEntry {
+                relative: relative.to_owned(),
+                is_dir: true,
+                mode: file_mode(&meta), // the directory's own mode, as Python sends it
+                size: 0,
             });
         }
-        // Sockets, FIFOs and devices inside a directory are skipped: there is nothing
-        // meaningful to send.
+        for name in names {
+            check(self.stop)?;
+            let child = relative.join(&name);
+            let full = self.root.join(&child);
+            // metadata() follows symlinks, as upstream does.
+            let meta =
+                fs::metadata(&full).map_err(io_err(format!("reading {}", full.display())))?;
+            if meta.is_dir() {
+                self.collect_entries(&child)?;
+            } else if meta.is_file() {
+                self.out.push(WalkEntry {
+                    relative: child,
+                    is_dir: false,
+                    mode: file_mode(&meta),
+                    size: meta.len(),
+                });
+            }
+            // Sockets, FIFOs and devices inside a directory are skipped: there is nothing
+            // meaningful to send.
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -583,6 +594,42 @@ mod tests {
             fs::read_dir(out.path()).unwrap().count(),
             0,
             "staging removed"
+        );
+    }
+
+    /// Finding r2#9: directory discovery polls the stop check too. The tree ends in a
+    /// dangling symlink, which fails the walk; a stop that fires during discovery must win
+    /// with `Cancelled` instead of walking on to that error (or to the end of a huge tree).
+    #[cfg(unix)]
+    #[test]
+    fn discovery_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("tree");
+        for n in 0..30 {
+            fs::create_dir_all(root.join(format!("d{n:02}/inner"))).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("missing"), root.join("zz-dangling")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let already = || true;
+        let err = build_zip(&root, tmp.path(), &already).unwrap_err();
+        assert!(
+            matches!(err, ZipDirError::Cancelled),
+            "already cancelled: {err}"
+        );
+
+        let checks = AtomicUsize::new(0);
+        let midway = || checks.fetch_add(1, Ordering::SeqCst) >= 5;
+        let err = build_zip(&root, tmp.path(), &midway).unwrap_err();
+        assert!(
+            matches!(err, ZipDirError::Cancelled),
+            "cancelled mid-walk: {err}"
+        );
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "temp zip removed"
         );
     }
 
