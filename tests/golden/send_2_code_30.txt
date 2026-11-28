@@ -2,7 +2,7 @@
    7-crossover-clockwork
 
 On the other computer, run:
-wormhole receive + the code
+wormhole receive <code>
 ✓─⠋─○─○─○  peer
 Waiting for the receiver
 Server says: Welcome! Be nice.

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{self, Sender};
+use tokio::sync::mpsc::{self, UnboundedSender};
 use wormhole::ui::tui::{self, Outcome, Role, TuiOptions};
 use wormhole::ui::{Direction, Event, OfferKind, TransitPath};
 
@@ -88,7 +88,7 @@ async fn play(name: &str, flags: Flags) -> std::io::Result<Outcome> {
         qr: flags.qr,
         ..TuiOptions::new(role)
     };
-    let (sender, receiver) = mpsc::channel(64);
+    let (sender, receiver) = mpsc::unbounded_channel();
     let script = Script {
         sender,
         fast: flags.fast,
@@ -109,14 +109,14 @@ async fn play(name: &str, flags: Flags) -> std::io::Result<Outcome> {
 
 /// Sends events with human-scale pauses, as a real transfer would.
 struct Script {
-    sender: Sender<Event>,
+    sender: UnboundedSender<Event>,
     fast: bool,
 }
 
 impl Script {
     async fn emit(&self, event: Event) {
         // A closed channel means the TUI ended (Ctrl-C): just stop.
-        let _ = self.sender.send(event).await;
+        let _ = self.sender.send(event);
     }
 
     async fn pause(&self, millis: u64) {
@@ -179,6 +179,7 @@ impl Script {
         let peer: SocketAddr = "192.168.1.20:52144".parse().expect("literal address");
         self.emit(Event::TransitConnected {
             path: TransitPath::Direct { peer },
+            description: format!("->tcp:{peer}"),
         })
         .await;
         self.stream(size, 9.0).await;
@@ -208,6 +209,7 @@ impl Script {
         self.pause(2_400).await;
         let relay = "transit.magic-wormhole.io:4001".to_string();
         self.emit(Event::TransitConnected {
+            description: format!("->relay:tcp:{relay}"),
             path: TransitPath::Relay { relay },
         })
         .await;

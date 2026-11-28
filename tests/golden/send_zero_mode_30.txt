@@ -1,0 +1,7 @@
+
+   0-
+
+On the other computer, run:
+wormhole receive -0
+✓─⠋─○─○─○  peer
+Waiting for the receiver

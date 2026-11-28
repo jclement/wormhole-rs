@@ -4,7 +4,7 @@
 ✓ connected, key confirmed
 
 ✓─✓─✓─✓─⠸  verified
-⚡ direct 192.168.1.20:52144 ·
+⚡ direct <-192.168.1.20:52144
 ↑ report.pdf · 12.0 MiB
 █████████████████████████ 100%
 12.0 MiB / 12.0 MiB

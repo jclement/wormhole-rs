@@ -1,4 +1,4 @@
 ✗ The receiver rejected the
-file.
+  file.
   stopped at transit after
 0:09

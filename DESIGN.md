@@ -179,34 +179,80 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
 
 ## transfer — application protocol
 
+Verified against upstream `cli/cmd_send.py`, `cmd_receive.py`, `cmd_ssh.py`, `xfer_util.py`
+and wormhole-william `wormhole/send.go`, `recv.go`.
+
 - Text: sender sends `{"offer": {"message": "..."}}`; receiver replies
   `{"answer": {"message_ack": "ok"}}`. No transit.
 - File: sender sends its `transit` message, then `{"offer": {"file": {"filename", "filesize"}}}`.
-  Receiver sends its `transit`, then `{"answer": {"file_ack": "ok"}}` (or `{"error": "transfer rejected"}`).
-  Data flows as records; receiver finally sends one record with `{"ack": "ok", "sha256": "<hex>"}`
-  of the bytes received, and the sender verifies it.
+  The receiver answers the sender's `transit` with its own as soon as it arrives (Python and
+  Go both send theirs before the answer), then `{"answer": {"file_ack": "ok"}}` or
+  `{"error": "transfer rejected"}` (also `"unknown mode"` / `"unknown offer type"`).
+  Data flows as 16 KiB records (Python's size; Go's is 16 KiB minus the tag; neither
+  receiver has a limit). The receiver finally sends one record
+  `{"ack": "ok", "sha256": "<hex>"}` of the bytes received; the sender fails on a mismatch
+  (or on any `ack` other than `ok`). A missing `sha256` is accepted, as Python does.
 - Directory: `{"offer": {"directory": {"mode": "zipfile/deflated", "dirname", "zipsize", "numbytes", "numfiles"}}}`;
-  answer `file_ack`; the payload is a zip.
-- **Receiver safety**: never write outside the target directory (reject absolute paths, `..`,
-  symlinks in zips), refuse to overwrite without `--force`/confirmation, check free space
-  against `filesize`, stop at exactly `filesize` bytes.
-- `wormhole ssh invite|accept`: follow upstream `cli/cmd_ssh.py` (the message shape and
-  authorized_keys handling), including its prompts and its refusal to proceed on oddities.
+  answer `file_ack`; the payload is a zip. `numfiles` counts regular files only and
+  `numbytes` sums their sizes (Python and Go agree). We build the zip in a temp file, as Go
+  does (Python streams a sized zip); symlinks are followed and empty directories kept, as
+  Python's `walk(followlinks=True, preserve_empty=True)` does.
+- A peer message may carry several keys; each is decoded independently (`error` first,
+  then `transit`, then `offer`/`answer`), and unknown keys are ignored.
+- **Receiver safety**: the sender's name is cut to its last component (`/` and `\`), and
+  `""`, `.`, `..` are refused. Destination rules are Python's `_decide_destname`: an
+  existing path is refused unless `-o` named an existing file (replaced only after the new
+  data is complete and verified) or an existing directory (the transfer goes inside it);
+  an existing directory is never replaced. Free space (`statvfs` via rustix) is checked
+  against `filesize` (or `numbytes + zipsize`). Exactly `filesize` bytes are accepted; more
+  is an error. Everything is written under a temporary name in the destination directory
+  and renamed into place only after verification, so errors and Ctrl-C leave nothing.
+  Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
+  devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
+  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear;
+  permission bits are restored as `mode & 0o755` (Python's rule).
+- `--only-text`: upstream parses it but ignores it; we refuse file/directory offers with
+  `transfer rejected`, as its help text promises.
+- `wormhole ssh invite|accept` (appid `lothar.com/wormhole/ssh-add`): the inviter allocates
+  and receives a text offer holding the key line, answers `message_ack`, and appends it to
+  `~/.ssh/authorized_keys` (dir 0700, file 0600, `O_APPEND`). Unlike upstream we refuse a
+  key that is not one printable line starting with an SSH key type and a base64 blob (no
+  smuggled second line or `command=` option), telling the accepter with an `error`.
+  `-u USER` resolves the home from `/etc/passwd` (only the current user on systems whose
+  accounts live elsewhere, e.g. macOS directory services). `-F` accepts a key file as well
+  as upstream's directory.
+- Cancellation: transfers race every wait against a `CancelToken`. Before the key is
+  established, cancelling closes the mailbox with mood `lonely` (via
+  `PendingWormhole::establish_until`); after it, `errory`. A second Ctrl-C exits at once.
 
 ## CLI contract
 
 Flags mirror the Python client so scripts and muscle memory carry over, and so the interop
 harness drives every implementation the same way: global `--relay-url`, `--transit-helper`
-(and the `WORMHOLE_RELAY_URL`/`WORMHOLE_TRANSIT_HELPER` env vars); `send [--code C]
-[--code-length N] [--text T|-] [--hide-progress] [-v/--verify] [--no-listen] [-0] [--qr] [WHAT]`;
-`receive [--accept-file] [-o PATH] [--only-text] [--allocate] [--hide-progress] [-v] [-0] [CODE]`;
-`ssh invite|accept`. In plain (non-TUI) mode the transit path line matches Python's exactly:
-`Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and `Receiving (...)..`, because
-the harness asserts on it.
+(and the `WORMHOLE_RELAY_URL`/`WORMHOLE_TRANSIT_HELPER` env vars), `--appid`, `--plain`;
+`send|tx [--code C] [-c/--code-length N] [--text T|-] [--hide-progress] [-v/--verify]
+[--no-listen] [-0] [--qr/--no-qr] [WHAT]`; `receive|rx|recv [--accept-file] [-o PATH]
+[-t/--only-text] [-a/--allocate] [--hide-progress] [-v] [-0] [-c N] [CODE]`;
+`ssh invite [-c N] [-u USER]`; `ssh accept CODE [-F PATH] [-y]`. Like Python, `--qr` is on
+by default (`WORMHOLE_QR=0` or `--no-qr` turns it off) and encodes
+`wormhole-transfer:<code>`, drawn with Python's half-block layout. `--accept-file` also
+reads `WORMHOLE_ACCEPT_FILE`. Differences: `--no-listen` means relay-only (our transit has
+no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
+(Python prints `repr()`), with control characters escaped only when stdout is a terminal.
+
+In plain (non-TUI) mode every status line matches Python's wording (`ui/plain.rs`), and the
+transit path line exactly: `Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and
+`Receiving (...)..`, because the harness asserts on it. Exit codes: 0 success, 1 failure,
+2 usage error (clap), 130 cancelled. The receive-code prompt has tab completion (nameplates
+fetched from the server on each Tab before the first `-`, then wordlist words) from a
+small crossterm line editor in `src/cli/lineedit.rs`.
 
 ## ui
 
-`transfer` reports progress through `ui::Event` on a channel; it never prints. The CLI picks
+`transfer` reports progress through `ui::Event`s sent to an `EventSink` (a channel, or the
+plain renderer directly, which keeps prompt and status lines in order); it never prints.
+Questions (accept the offer? verifier ok? the code) go through a `transfer::Prompter`, which
+the CLI implements on the terminal and tests script. The CLI picks
 the TUI with `ui::tui::should_use_tui(plain, hide_progress)`: stdout is a terminal, no
 `--plain`/`--hide-progress`, `CI` unset, `TERM` not `dumb`. Otherwise it uses `plain`.
 **`NO_COLOR` does not select plain**: it keeps the TUI and drops its colour (styles keep only
@@ -215,22 +261,44 @@ bold/dim/reverse, so the code slab is reverse video).
 ### TUI (`src/ui/tui.rs`, `src/ui/tui/`, `src/ui/theme.rs`)
 
 ```rust
-let opts = TuiOptions { verify, qr, ..TuiOptions::new(Role::Send) }; // colour from NO_COLOR
-let outcome: Outcome = ui::tui::run(events /* mpsc::Receiver<Event> */, opts).await?;
-// Outcome::{Done, Failed(msg), Interrupted, Abandoned}; on Interrupted abort the transfer, exit 130
+// cli.rs make_renderer() — THE UI SWITCH POINT; ssh always uses plain.
+let opts = TuiOptions { verify, qr, zero_mode, allocate, ..TuiOptions::new(Role::Send) };
+let session = ui::tui::spawn(opts, async move { cancel.cancelled().await }); // started lazily
+// session.events(): mpsc::UnboundedSender<Event>, the transfer's EventSink
+// session.suspender().suspend().await -> guard: the terminal is the prompt's until dropped
+let outcome = session.finish().await?; // Outcome::{Done, Failed(msg), Interrupted, Abandoned}
 ```
+
+`ui::tui::run(events, opts)` is the standalone form (the demo): it installs its own Ctrl-C
+handler. In the CLI the one Ctrl-C handler is the CLI's: it fires the `CancelToken`, which both
+cancels the transfer and ends the panel as `Interrupted`. Exit codes are the plain path's:
+0, 1, and 130 for `Cancelled` (or any failure after the panel saw Ctrl-C). A second Ctrl-C
+calls `tui::restore_terminal()` before `exit(130)`. The TUI starts on the transfer's first
+event, so pre-transfer prompts ("Text to send:") and usage errors stay plain lines.
+
+**Prompts suspend the panel** rather than being drawn inside it (`CliPrompter` in
+`src/cli/render.rs`): the panel is cleared, the cursor shown at its top row, the existing
+terminal prompter asks (line editor with nameplate/word tab completion for the code; `ok?
+(Y/n)` preceded by `Receive <offer>?`; `Verifier <hex>. ok? (yes/no)`), and the panel
+re-anchors below the answer. Why: one tested line editor instead of a second one inside the
+panel, no raw mode for the whole run, and the question and answer stay in scrollback like
+Python's. Events arriving meanwhile are folded in; Ctrl-C while asking ends the panel on a
+fresh line under the half-answered prompt.
 
 - **Inline viewport, never the alternate screen**, so what it leaves stays in scrollback.
   While running it draws a rounded panel: the code as a three-row slab (spaces as padding,
   so a triple-click copies just the code), `On the other computer: wormhole receive [--verify]
   <code>` (sender, Python's wording), a stepper `mailbox ─ peer ─ transit ─ transfer ─ verified`
   with a spinner on the active step (text transfers skip transit and verified), a status line
-  (what it is waiting for, then `⚡ direct ip:port` or `↻ relay host:port`), the offer, a gauge,
+  (what it is waiting for, then `⚡ direct` / `↻ relay` with Python's path description,
+  `<-ip:port`, `->tcp:h:p`, `->relay:tcp:h:p`), the offer, a gauge,
   and `done / total · speed · ETA`. The elapsed clock sits in the border.
 - **Finish**: the panel is replaced by a 2–4 line summary (what, size, time, average speed,
   path, short sha256 marked ✓, saved-to path; failures in red with the human message and the
   step it stopped at), and the cursor is parked on the next row. A received text message is
-  printed to stdout *after* teardown, unclipped.
+  printed to stdout *after* teardown, unclipped, with control characters escaped (stdout is a
+  terminal whenever the TUI runs, and a hostile sender must not drive it; plain mode prints raw
+  when stdout is not a terminal).
 - **Speed** is an EWMA with a 2 s time constant weighted by sample spacing
   (`alpha = 1 - e^(-dt/tau)`); after 1 s without progress it decays, so a stall stops claiming
   its last speed. ETA = remaining / speed, unknown below 1 B/s.
@@ -250,7 +318,8 @@ let outcome: Outcome = ui::tui::run(events /* mpsc::Receiver<Event> */, opts).aw
 - **Tests**: `tests/tui_render.rs` renders every stage into a ratatui buffer at 30/40/80/120
   columns and compares with `tests/golden/*.txt` (`UPDATE_GOLDEN=1` to regenerate, then review
   the diff), and checks the `NO_COLOR` theme yields identical text with no colour;
-  `tests/tui_loop.rs` runs the event loop on an inline `TestBackend`; `tests/tui_meter.rs`
+  `tests/tui_loop.rs` runs the event loop on an inline `TestBackend`, including a prompt
+  borrowing the terminal and Ctrl-C mid-prompt; `tests/tui_meter.rs`
   covers the speed/ETA maths, formatting and the TUI-or-plain decision.
   `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
   transfers through the real TUI with no network.

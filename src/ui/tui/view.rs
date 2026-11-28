@@ -119,7 +119,8 @@ impl LiveView<'_> {
     fn split_for_qr(&self, inner: Rect) -> (Rect, Option<Rect>) {
         /// The narrowest text column worth keeping beside a QR code.
         const MIN_TEXT_WIDTH: u16 = 36;
-        let Some(code) = self.state.code.as_deref().filter(|_| self.state.opts.qr) else {
+        let wanted = self.state.opts.shows_qr();
+        let Some(code) = self.state.code.as_deref().filter(|_| wanted) else {
             return (inner, None);
         };
         let Some(qr_width) = qr_lines(code).map(|lines| lines[0].chars().count() as u16) else {
@@ -234,11 +235,18 @@ impl LiveView<'_> {
             return [lead, Line::styled(command, theme.strong)];
         }
         // Too narrow even for the command: point at the code slab rather than clip the code.
-        let verify = if state.opts.verify { " --verify" } else { "" };
-        let short = Line::from(vec![
-            Span::styled(format!("wormhole receive{verify} "), theme.strong),
-            Span::styled("+ the code", theme.dim),
-        ]);
+        let code = state.code.as_deref().unwrap_or_default();
+        let short = command
+            .replace(code, "<code>")
+            .replace("<filename>", "<file>");
+        let mut spans = Vec::new();
+        for (index, part) in short.split("<code>").enumerate() {
+            if index > 0 {
+                spans.push(Span::styled("<code>", theme.dim));
+            }
+            spans.push(Span::styled(part.to_string(), theme.strong));
+        }
+        let short = Line::from(spans);
         [lead, short]
     }
 
@@ -299,7 +307,7 @@ impl LiveView<'_> {
         let state = self.state;
         let sending = state.opts.role == Role::Send;
         let phrase = match state.current_step() {
-            None => return transit_line(state.transit.as_ref(), theme),
+            None => return transit_line(state, theme, true),
             Some(Step::Mailbox) => match state.mailbox_url.as_deref() {
                 Some(url) => {
                     let long = format!("Connecting to {}", server_name(url));
@@ -319,9 +327,9 @@ impl LiveView<'_> {
             Some(Step::Transit) => "Opening a transit connection".to_string(),
             Some(Step::Transfer) if state.is_text() && sending => "Sending the message".to_string(),
             Some(Step::Transfer) if state.is_text() => "Receiving the message".to_string(),
-            Some(Step::Transfer) => return transit_line(state.transit.as_ref(), theme),
+            Some(Step::Transfer) => return transit_line(state, theme, true),
             Some(Step::Verify) => {
-                let mut line = transit_line(state.transit.as_ref(), theme);
+                let mut line = transit_line(state, theme, true);
                 line.push_span(Span::styled(" · checking sha256", theme.dim));
                 return line;
             }
@@ -415,10 +423,10 @@ impl Widget for SummaryView<'_> {
             Some(Outcome::Done { saved_to, sha256 }) => {
                 self.success_lines(saved_to.as_deref(), sha256.as_deref(), width)
             }
-            Some(Outcome::Failed(message)) => self.failure_lines(message),
-            Some(Outcome::Interrupted) => self.failure_lines("Interrupted."),
+            Some(Outcome::Failed(message)) => self.failure_lines(message, width),
+            Some(Outcome::Interrupted) => self.failure_lines("Interrupted.", width),
             Some(Outcome::Abandoned) => {
-                self.failure_lines("The transfer stopped without saying why.")
+                self.failure_lines("The transfer stopped without saying why.", width)
             }
             None => Vec::new(),
         };
@@ -462,7 +470,9 @@ impl SummaryView<'_> {
             }
         }
         if state.transit.is_some() {
-            details.push(transit_line(state.transit.as_ref(), theme).spans);
+            // The address alone: Python's `->relay:tcp:` form is for the live view, and would
+            // only make the summary wrap.
+            details.push(transit_line(state, theme, false).spans);
         }
         if let Some(digest) = sha256 {
             details.push(vec![
@@ -490,13 +500,25 @@ impl SummaryView<'_> {
         lines
     }
 
-    fn failure_lines(&self, message: &str) -> Vec<Line<'static>> {
+    /// The failure in red (one line per line of the message, without the `ERROR:` prefix
+    /// the plain renderer keeps for Python's sake), then where and when it stopped.
+    fn failure_lines(&self, message: &str, width: u16) -> Vec<Line<'static>> {
         let theme = self.theme;
         let state = self.state;
-        let mut lines = vec![Line::from(vec![
-            Span::styled("✗ ", theme.error),
-            Span::styled(message.to_string(), theme.error),
-        ])];
+        let message = message.trim();
+        let message = message
+            .strip_prefix("ERROR:")
+            .map_or(message, str::trim_start);
+        // Python breaks its messages for an 80-column terminal; rejoin and wrap for this one,
+        // between words, with continuation lines indented under the first.
+        let words: Vec<Vec<Span<'static>>> = message
+            .split_whitespace()
+            .map(|word| vec![Span::styled(printable(word), theme.error)])
+            .collect();
+        let mut lines = wrap_segments(words, Span::raw(" "), width, "  ");
+        if let Some(first) = lines.first_mut() {
+            first.spans[0] = Span::styled("✗ ", theme.error);
+        }
         let mut context = format!("  after {}", format_clock(state.elapsed(self.now)));
         if let Some(step) = state.current_step() {
             context = format!("  stopped at {} {}", step.label(), context.trim_start());
@@ -555,19 +577,27 @@ fn spinner_frame(elapsed: Duration) -> &'static str {
     SPINNER[frame % SPINNER.len()]
 }
 
-/// `⚡ direct 192.168.1.20:52144` or `↻ relay transit.magic-wormhole.io:4001`.
-fn transit_line(path: Option<&TransitPath>, theme: &Theme) -> Line<'static> {
-    match path {
-        Some(TransitPath::Direct { peer }) => Line::from(vec![
-            Span::styled(format!("{DIRECT_GLYPH} direct "), theme.direct),
-            Span::styled(peer.to_string(), theme.text),
-        ]),
-        Some(TransitPath::Relay { relay }) => Line::from(vec![
-            Span::styled(format!("{RELAY_GLYPH} relay "), theme.relay),
-            Span::styled(printable(relay), theme.text),
-        ]),
-        None => Line::default(),
-    }
+/// `⚡ direct <-192.168.1.20:52144` or `↻ relay ->relay:tcp:transit.magic-wormhole.io:4001`:
+/// the kind as a glyph and word, then Python's own description of the path (the string the
+/// plain renderer prints as `Sending (...)..`), or the bare address if there is none.
+fn transit_line(state: &TuiState, theme: &Theme, describe: bool) -> Line<'static> {
+    let (label, style, address) = match state.transit.as_ref() {
+        Some(TransitPath::Direct { peer }) => (
+            format!("{DIRECT_GLYPH} direct "),
+            theme.direct,
+            peer.to_string(),
+        ),
+        Some(TransitPath::Relay { relay }) => {
+            (format!("{RELAY_GLYPH} relay "), theme.relay, relay.clone())
+        }
+        None => return Line::default(),
+    };
+    let description = state.transit_description.as_deref().filter(|_| describe);
+    let shown = description.unwrap_or(&address);
+    Line::from(vec![
+        Span::styled(label, style),
+        Span::styled(printable(shown), theme.text),
+    ])
 }
 
 /// `report.pdf · 12.3 MiB`, `photos/ · 4 files · 12.3 MiB`, `text message · 42 bytes`.
@@ -603,6 +633,15 @@ fn describe_offer(kind: &OfferKind, theme: &Theme) -> Vec<Span<'static>> {
     }
 }
 
+/// The offer as plain text, `report.pdf · 12.3 MiB`, for prompts written outside the panel
+/// (the "accept this?" question). Peer-supplied names are made printable.
+pub fn offer_text(kind: &OfferKind) -> String {
+    describe_offer(kind, &Theme::new(false))
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
 /// The byte count the gauge measures against before the first progress event: the zip size for
 /// a directory (that is what travels), the file size for a file.
 fn offer_size(offer: Option<&OfferKind>) -> u64 {
@@ -636,9 +675,11 @@ fn server_name(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
+/// Bytes per second over `duration`, or `None` when the transfer was too quick for the
+/// figure to mean anything (a 2 KiB file "at 4 GiB/s").
 fn average_speed(bytes: u64, duration: Duration) -> Option<f64> {
-    let seconds = duration.as_secs_f64();
-    (seconds > 0.0 && bytes > 0).then(|| bytes as f64 / seconds)
+    const MIN_MEASURABLE: Duration = Duration::from_millis(100);
+    (duration >= MIN_MEASURABLE && bytes > 0).then(|| bytes as f64 / duration.as_secs_f64())
 }
 
 /// Lays `segments` out as indented lines no wider than `width`, joining with `separator` and

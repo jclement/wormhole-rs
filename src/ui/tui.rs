@@ -1,23 +1,27 @@
 //! The ratatui renderer: consumes [`Event`]s from `transfer` and draws a live panel in an
 //! *inline* viewport (not the alternate screen), so whatever it leaves behind stays in the
 //! terminal's scrollback like ordinary output. When the run ends the panel is replaced by a
-//! two- or three-line summary and the cursor is parked under it.
+//! two- to four-line summary and the cursor is parked under it.
 //!
 //! The pieces, each testable without a terminal:
 //!
 //! - [`state`]: [`TuiState`], the model folded from events (no I/O, no clock).
 //! - [`view`]: [`LiveView`] and [`SummaryView`], ratatui widgets over the state.
 //! - [`meter`]: throughput smoothing, ETA, and size/duration formatting.
-//! - this file: the decision whether to use the TUI at all, the event loop ([`drive`], generic
-//!   over the ratatui backend so tests run it against `TestBackend`), and terminal setup and
-//!   restore ([`run`]).
+//! - `event_loop`: [`drive`], generic over the ratatui backend so tests run it against
+//!   `TestBackend`, including suspending the panel while a prompt owns the terminal.
+//! - `control`: [`spawn`] / [`TuiSession`] / [`Suspender`], how the CLI runs the TUI beside
+//!   a transfer and borrows the terminal back for a question.
+//! - this file: the decision whether to use the TUI at all, and terminal setup and restore.
 //!
 //! Terminal hygiene: the TUI never enables raw mode or the alternate screen, so the only state
 //! to restore is the hidden cursor and the cursor's row. A drop guard does that on every return
 //! path (including errors), and a panic hook does it on panic, which matters because release
-//! builds abort on panic and run no destructors. Ctrl-C is caught (tokio's signal handler) and
-//! ends the run with [`Outcome::Interrupted`] after the summary is drawn.
+//! builds abort on panic and run no destructors. [`restore_terminal`] does the same for a
+//! caller about to `exit()`.
 
+mod control;
+mod event_loop;
 mod meter;
 mod state;
 mod view;
@@ -26,25 +30,25 @@ use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
-use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::backend::CrosstermBackend;
 use ratatui::{Terminal, TerminalOptions, Viewport};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+pub use control::{Control, SuspendGuard, Suspender, TuiSession, spawn};
+pub use event_loop::drive;
 pub use meter::{
     RATE_TIME_CONSTANT, RateMeter, STALL_GRACE, eta, format_bytes, format_clock, format_duration,
     format_rate, short_digest,
 };
 pub use state::{Outcome, Progress, Step, TuiState};
-pub use view::{LiveView, MIN_BOXED_WIDTH, SummaryView, live_height, qr_lines, used_rows};
+pub use view::{
+    LiveView, MIN_BOXED_WIDTH, SummaryView, live_height, offer_text, qr_lines, used_rows,
+};
 
 use super::Event;
+use super::plain::escape_controls;
 use super::theme::Theme;
-
-/// How often the panel redraws without an event, for the spinner and the elapsed clock. Also
-/// bounds how long a terminal resize goes unnoticed (ratatui re-measures on every draw).
-const TICK: Duration = Duration::from_millis(100);
 
 // ---- Options and the TUI-or-plain decision ----
 
@@ -65,21 +69,34 @@ pub struct TuiOptions {
     /// `--verify`: show the verifier once the key is confirmed, and add `--verify` to the
     /// command the peer is told to run (as Python does).
     pub verify: bool,
-    /// `--qr`: draw the code as a QR beside the panel when the terminal is wide enough.
+    /// `--qr`: draw the code as a QR beside the panel when the terminal is wide enough
+    /// (sending only, and never in no-code mode, like Python).
     pub qr: bool,
+    /// `-0`: the code is `0-`; the peer is told `wormhole receive -0`.
+    pub zero_mode: bool,
+    /// `receive --allocate`: we allocated the code, so the peer is told to `send --code` it.
+    pub allocate: bool,
     /// Colour on. [`TuiOptions::new`] sets it from `NO_COLOR`.
     pub color: bool,
 }
 
 impl TuiOptions {
-    /// Options for `role` with `--verify` and `--qr` off and colour as `NO_COLOR` dictates.
+    /// Options for `role` with every flag off and colour as `NO_COLOR` dictates.
     pub fn new(role: Role) -> Self {
         Self {
             role,
             verify: false,
             qr: false,
+            zero_mode: false,
+            allocate: false,
             color: Theme::from_env().color,
         }
+    }
+
+    /// Whether a QR code is drawn: `--qr` when sending with a real code (Python shows none for
+    /// `-0` or on the receiving side).
+    pub fn shows_qr(&self) -> bool {
+        self.qr && self.role == Role::Send && !self.zero_mode
     }
 }
 
@@ -123,30 +140,47 @@ pub fn decide_tui(env: &TuiEnvironment) -> bool {
 // ---- Running against the real terminal ----
 
 /// Draws the TUI on stdout until the transfer finishes, fails, the channel closes, or the user
-/// presses Ctrl-C, then leaves the summary in scrollback and returns how the run ended.
+/// presses Ctrl-C, then leaves the summary in scrollback and returns how the run ended. For
+/// standalone use (the demo); the CLI uses [`spawn`], which owns no signal handler and can
+/// lend the terminal to prompts.
+pub async fn run(events: UnboundedReceiver<Event>, opts: TuiOptions) -> io::Result<Outcome> {
+    let (_control_sender, control) = mpsc::unbounded_channel();
+    run_with(events, control, opts, ctrl_c()).await
+}
+
+/// [`run`] with the prompt-control channel and the interrupt signal supplied by the caller.
 ///
 /// A received text message is printed to stdout after the panel is torn down, so it is plain,
-/// copyable, complete text rather than something clipped to the panel. On
-/// [`Outcome::Interrupted`] the caller should abandon the transfer and exit 130.
-pub async fn run(mut events: Receiver<Event>, opts: TuiOptions) -> io::Result<Outcome> {
+/// copyable, complete text rather than something clipped to the panel. Its control characters
+/// are escaped: stdout is a terminal here (the TUI only runs on one), and a hostile sender must
+/// not be able to drive it with escape sequences.
+pub async fn run_with(
+    mut events: UnboundedReceiver<Event>,
+    mut control: UnboundedReceiver<Control>,
+    opts: TuiOptions,
+    interrupt: impl Future<Output = ()>,
+) -> io::Result<Outcome> {
     install_panic_hook();
     let theme = Theme::new(opts.color);
-    let mut state = TuiState::new(opts.clone(), Instant::now());
-    let mut session = Session::start(live_height(opts.qr))?;
-    drive(
+    let mut state = TuiState::new(opts.clone(), std::time::Instant::now());
+    let mut session = Session::start(live_height(opts.shows_qr()))?;
+    let driven = drive(
         &mut session.terminal,
         &mut events,
+        &mut control,
         &mut state,
         &theme,
-        ctrl_c(),
+        interrupt,
     )
-    .await?;
-    session.close_cleanly();
+    .await;
+    session.clean = driven.is_ok();
+    driven?;
     drop(session);
 
     if let Some(text) = state.received_text.as_deref() {
         let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{}", text.strip_suffix('\n').unwrap_or(text))?;
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        writeln!(stdout, "{}", escape_controls(text))?;
         stdout.flush()?;
     }
     state
@@ -162,105 +196,16 @@ async fn ctrl_c() {
     }
 }
 
-/// The event loop: redraw the live panel on every event batch and every [`TICK`], until the
-/// state has an outcome, then draw the summary and park the cursor under it. Generic over the
-/// backend so tests drive it against `TestBackend`; `interrupt` stands in for Ctrl-C.
-pub async fn drive<B>(
-    terminal: &mut Terminal<B>,
-    events: &mut Receiver<Event>,
-    state: &mut TuiState,
-    theme: &Theme,
-    interrupt: impl Future<Output = ()>,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
-    tokio::pin!(interrupt);
-    let mut ticker = tokio::time::interval(TICK);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while !state.is_finished() {
-        draw_live(terminal, state, theme, Instant::now())?;
-        tokio::select! {
-            event = events.recv() => match event {
-                Some(event) => {
-                    state.apply(event, Instant::now());
-                    // Fold any backlog before redrawing: one frame per batch, not per event.
-                    while let Ok(event) = events.try_recv() {
-                        state.apply(event, Instant::now());
-                    }
-                }
-                None => state.finish(Outcome::Abandoned, Instant::now()),
-            },
-            _ = ticker.tick() => {}
-            () = &mut interrupt => state.finish(Outcome::Interrupted, Instant::now()),
-        }
-    }
-    draw_summary(terminal, state, theme, Instant::now())
-}
-
-fn draw_live<B>(
-    terminal: &mut Terminal<B>,
-    state: &TuiState,
-    theme: &Theme,
-    now: Instant,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
-    terminal
-        .draw(|frame| frame.render_widget(LiveView { state, theme, now }, frame.area()))
-        .map_err(io::Error::other)?;
-    Ok(())
-}
-
-/// Replaces the panel with the summary, then puts the cursor on the row after the summary's
-/// last line and shows it, so the shell prompt (or the received text) follows directly.
-fn draw_summary<B>(
-    terminal: &mut Terminal<B>,
-    state: &TuiState,
-    theme: &Theme,
-    now: Instant,
-) -> io::Result<()>
-where
-    B: Backend,
-    B::Error: std::error::Error + Send + Sync + 'static,
-{
-    let mut below = 0;
-    terminal
-        .draw(|frame| {
-            let area = frame.area();
-            frame.render_widget(SummaryView { state, theme, now }, area);
-            below = area.y + used_rows(frame.buffer_mut(), area);
-        })
-        .map_err(io::Error::other)?;
-    park_cursor(terminal, below).map_err(io::Error::other)
-}
-
-/// Moves the cursor to the start of `row` and shows it. If `row` is past the bottom of the
-/// screen (the summary filled the viewport on its last rows), scroll one line instead.
-fn park_cursor<B: Backend>(terminal: &mut Terminal<B>, row: u16) -> Result<(), B::Error> {
-    let height = terminal.size()?.height;
-    if row < height {
-        terminal.set_cursor_position((0, row))?;
-    } else {
-        terminal.set_cursor_position((0, height.saturating_sub(1)))?;
-        terminal.backend_mut().append_lines(1)?;
-    }
-    terminal.show_cursor()?;
-    terminal.backend_mut().flush()
-}
-
 // ---- Terminal setup and restore ----
 
-/// Set while the TUI owns the terminal, so the (process-wide, installed-once) panic hook knows
-/// whether there is anything to restore.
+/// Set while the TUI owns the terminal, so the (process-wide, installed-once) panic hook and
+/// [`restore_terminal`] know whether there is anything to restore.
 static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// The inline terminal plus the guarantee that it is restored however the run ends.
 struct Session {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    /// Set when [`drive`] finished and already parked the cursor under the summary.
     clean: bool,
 }
 
@@ -277,11 +222,6 @@ impl Session {
             clean: false,
         })
     }
-
-    /// Records that [`drive`] finished and already parked the cursor under the summary.
-    fn close_cleanly(&mut self) {
-        self.clean = true;
-    }
 }
 
 impl Drop for Session {
@@ -294,23 +234,29 @@ impl Drop for Session {
             return;
         }
         let bottom = self.terminal.get_frame().area().bottom();
-        let _ = park_cursor(&mut self.terminal, bottom);
+        let _ = event_loop::park_cursor(&mut self.terminal, bottom);
     }
 }
 
-/// Chains a panic hook that shows the cursor and starts a fresh line before the panic message,
-/// when the TUI is active. Installed once per process; earlier hooks still run.
+/// Shows the cursor and starts a fresh line if the TUI currently owns the terminal. For a
+/// caller about to `std::process::exit` (the CLI's second Ctrl-C), which skips destructors.
+pub fn restore_terminal() {
+    if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
+        let mut stdout = io::stdout();
+        let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
+        let _ = write!(stdout, "\r\n");
+        let _ = stdout.flush();
+    }
+}
+
+/// Chains a panic hook that restores the terminal before the panic message, when the TUI is
+/// active. Installed once per process; earlier hooks still run.
 fn install_panic_hook() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if TUI_ACTIVE.swap(false, Ordering::SeqCst) {
-                let mut stdout = io::stdout();
-                let _ = crossterm::execute!(stdout, crossterm::cursor::Show);
-                let _ = write!(stdout, "\r\n");
-                let _ = stdout.flush();
-            }
+            restore_terminal();
             previous(info);
         }));
     });

@@ -43,10 +43,8 @@ struct Scenario {
 
 fn opts(role: Role) -> TuiOptions {
     TuiOptions {
-        role,
-        verify: false,
-        qr: false,
         color: true,
+        ..TuiOptions::new(role)
     }
 }
 
@@ -76,6 +74,7 @@ fn direct() -> Event {
     let peer: SocketAddr = "192.168.1.20:52144".parse().expect("literal address");
     Event::TransitConnected {
         path: TransitPath::Direct { peer },
+        description: "<-192.168.1.20:52144".into(),
     }
 }
 
@@ -84,6 +83,7 @@ fn relay() -> Event {
         path: TransitPath::Relay {
             relay: "transit.magic-wormhole.io:4001".into(),
         },
+        description: "->relay:tcp:transit.magic-wormhole.io:4001".into(),
     }
 }
 
@@ -276,6 +276,43 @@ fn scenarios() -> Vec<Scenario> {
         events: send_prefix(),
         render_after_ms: 1_000,
     });
+    all.push(Scenario {
+        name: "send_zero_mode",
+        opts: TuiOptions {
+            qr: true,
+            zero_mode: true,
+            ..send.clone()
+        },
+        events: vec![(0, mailbox()), (300, Event::Code("0-".into()))],
+        render_after_ms: 500,
+    });
+    all.push(Scenario {
+        name: "receive_allocate",
+        opts: TuiOptions {
+            allocate: true,
+            ..receive.clone()
+        },
+        events: vec![(0, mailbox()), (300, Event::Code(CODE.into()))],
+        render_after_ms: 500,
+    });
+    all.push(Scenario {
+        name: "receive_wrong_code",
+        opts: receive.clone(),
+        events: vec![
+            (0, mailbox()),
+            (200, Event::Code("7-crossover-clockwerk".into())),
+            (
+                2_500,
+                Event::Failed(
+                    "ERROR:  Key confirmation failed. Either you or your correspondent\n\
+                     typed the code wrong, or a would-be man-in-the-middle attacker guessed\n\
+                     incorrectly. Try sending the file again."
+                        .into(),
+                ),
+            ),
+        ],
+        render_after_ms: 0,
+    });
     all
 }
 
@@ -319,7 +356,7 @@ fn render(scenario: &Scenario, width: u16, color: bool) -> Buffer {
     let base = Instant::now();
     let (state, now) = build_state(scenario, base);
     let theme = Theme::new(color);
-    let area = Rect::new(0, 0, width, live_height(scenario.opts.qr));
+    let area = Rect::new(0, 0, width, live_height(scenario.opts.shows_qr()));
     let mut buf = Buffer::empty(area);
     if state.is_finished() {
         SummaryView {

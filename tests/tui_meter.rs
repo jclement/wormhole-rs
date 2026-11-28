@@ -222,10 +222,8 @@ fn tui_only_on_an_interactive_capable_terminal() {
 
 fn send_opts() -> TuiOptions {
     TuiOptions {
-        role: Role::Send,
-        verify: false,
-        qr: false,
         color: false,
+        ..TuiOptions::new(Role::Send)
     }
 }
 
@@ -264,7 +262,13 @@ fn steps_advance_with_the_events() {
     let path = wormhole::ui::TransitPath::Relay {
         relay: "r:1".into(),
     };
-    assert_eq!(step(Event::TransitConnected { path }), Some(Step::Transfer));
+    assert_eq!(
+        step(Event::TransitConnected {
+            path,
+            description: "->relay:tcp:r:1".into()
+        }),
+        Some(Step::Transfer)
+    );
     assert_eq!(
         step(Event::Progress { done: 5, total: 10 }),
         Some(Step::Transfer)
@@ -365,4 +369,53 @@ fn qr_fits_its_budget_for_ordinary_codes_and_refuses_huge_ones() {
     assert!(lines.iter().all(|line| line.chars().count() == 31));
     let huge = "123-".to_string() + &"crossover-clockwork-".repeat(10);
     assert_eq!(qr_lines(&huge), None);
+}
+
+#[test]
+fn the_peer_command_covers_zero_mode_and_allocate() {
+    let t0 = Instant::now();
+    let zero = TuiOptions {
+        zero_mode: true,
+        verify: true,
+        ..send_opts()
+    };
+    let mut state = TuiState::new(zero, t0);
+    state.apply(Event::Code("0-".into()), t0);
+    assert_eq!(
+        state.peer_command().as_deref(),
+        Some("wormhole receive --verify -0")
+    );
+    let allocate = TuiOptions {
+        role: Role::Receive,
+        allocate: true,
+        ..send_opts()
+    };
+    let mut state = TuiState::new(allocate, t0);
+    state.apply(Event::Code("3-a-b".into()), t0);
+    assert_eq!(
+        state.peer_command().as_deref(),
+        Some("wormhole send --code 3-a-b <filename>")
+    );
+}
+
+#[test]
+fn offer_text_for_prompts_is_plain_and_printable() {
+    let file = OfferKind::File {
+        name: "evil\u{1b}[2J.txt".into(),
+        size: 2048,
+    };
+    assert_eq!(
+        wormhole::ui::tui::offer_text(&file),
+        "evil\u{fffd}[2J.txt · 2.0 KiB"
+    );
+    let dir = OfferKind::Directory {
+        name: "photos".into(),
+        zip_size: 1,
+        total_bytes: 3 * 1024 * 1024,
+        file_count: 1,
+    };
+    assert_eq!(
+        wormhole::ui::tui::offer_text(&dir),
+        "photos/ · 1 file · 3.0 MiB"
+    );
 }

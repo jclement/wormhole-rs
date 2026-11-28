@@ -37,14 +37,18 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 clap = { version = "4", features = ["derive", "env"] }
 ratatui = "0.30"
 crossterm = "0.29"
-# --qr: Nayuki's QR encoder, one file, no dependencies (Python's --qr uses the qrcode package)
-qrcodegen = "1.8"
 thiserror = "2"
 # transit: dual-stack listener (socket2 is already in the tree via tokio) and interface
 # addresses for our direct hints (if-addrs: libc getifaddrs / Windows API, no unsafe in our code)
 socket2 = "0.6"
 if-addrs = "0.15"
 anyhow = "1"
+# `--qr`: Project Nayuki's QR encoder, one file, no dependencies (DESIGN.md decision 7)
+qrcodegen = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+# safe statvfs for the receiver's free-space check; already in the tree via crossterm
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 proptest = "1"
@@ -57,3 +61,8 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = 3
+
+# Dependencies (crypto especially) built optimised even in dev/test, so the 64 MiB transit
+# tests and SPAKE2 don't crawl in debug builds. Our own crate stays debug for fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 2

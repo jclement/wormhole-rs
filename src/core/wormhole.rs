@@ -201,6 +201,20 @@ impl PendingWormhole {
     /// Waits for the peer indefinitely; wrap it in a timeout for a deadline. Dropping the
     /// future closes the connection.
     pub async fn establish(self) -> Result<Wormhole, WormholeError> {
+        match self.establish_until(std::future::pending::<()>()).await? {
+            Some(wormhole) => Ok(wormhole),
+            None => unreachable!("a pending future never completes"),
+        }
+    }
+
+    /// [`PendingWormhole::establish`], unless `stop` completes first while we are still
+    /// waiting for the peer: then the nameplate is released, the mailbox is closed with mood
+    /// "lonely" (we never heard from the peer), and `Ok(None)` is returned. This is how a
+    /// Ctrl-C during the wait leaves the server tidy, which dropping the future cannot do.
+    pub async fn establish_until(
+        self,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Option<Wormhole>, WormholeError> {
         let PendingWormhole {
             config,
             mut mailbox,
@@ -209,11 +223,19 @@ impl PendingWormhole {
             code,
             spake,
         } = self;
-        let (key, early) = match await_pake(&mut mailbox, spake).await {
-            Ok(found) => found,
-            Err(err) => {
+        let waited = tokio::select! {
+            result = await_pake(&mut mailbox, spake) => Some(result),
+            () = stop => None,
+        };
+        let (key, early) = match waited {
+            Some(Ok(found)) => found,
+            Some(Err(err)) => {
                 abandon(&mut mailbox, Some(&nameplate), &mailbox_id, mood_for(&err)).await;
                 return Err(err);
+            }
+            None => {
+                abandon(&mut mailbox, Some(&nameplate), &mailbox_id, Mood::Lonely).await;
+                return Ok(None);
             }
         };
         let side = mailbox.side().to_owned();
@@ -232,7 +254,7 @@ impl PendingWormhole {
             .confirm(&nameplate, &config.app_versions, early)
             .await
         {
-            Ok(()) => Ok(wormhole),
+            Ok(()) => Ok(Some(wormhole)),
             Err(err) => Err(wormhole.fail(err).await),
         }
     }

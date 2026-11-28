@@ -5,7 +5,7 @@
 │ ✓ connected, key confirmed                                                   │
 │                                                                              │
 │ ✓ mailbox ─ ✓ peer ─ ✓ transit ─ ⠇ transfer ─ ○ verified                     │
-│ ↻ relay transit.magic-wormhole.io:4001                                       │
+│ ↻ relay ->relay:tcp:transit.magic-wormhole.io:4001                           │
 │ ↓ holiday-photos/ · 37 files · 24.0 MiB                                      │
 │ ████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35% │
 │ 7.0 MiB / 20.0 MiB · 10.0 MiB/s · ETA 0:01                                   │

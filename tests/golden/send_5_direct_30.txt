@@ -4,7 +4,7 @@
 ✓ connected, key confirmed
 
 ✓─✓─✓─⠼─○  transfer
-⚡ direct 192.168.1.20:52144
+⚡ direct <-192.168.1.20:52144
 ↑ report.pdf · 12.0 MiB
 ██████████░░░░░░░░░░░░░░░  41%
 5.0 MiB / 12.0 MiB

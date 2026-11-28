@@ -5,7 +5,7 @@
 │ ✓ connected, key confirmed           │
 │                                      │
 │ ✓─✓─✓─✓─⠸  verified                  │
-│ ⚡ direct 192.168.1.20:52144 · check │
+│ ⚡ direct <-192.168.1.20:52144 · che │
 │ ↑ report.pdf · 12.0 MiB              │
 │ ███████████████████████████████ 100% │
 │ 12.0 MiB / 12.0 MiB · 10.0 MiB/s     │

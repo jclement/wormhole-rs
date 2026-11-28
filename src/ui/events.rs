@@ -56,8 +56,13 @@ pub enum Event {
         direction: Direction,
         kind: OfferKind,
     },
-    /// The bulk-data connection is up.
-    TransitConnected { path: TransitPath },
+    /// The bulk-data connection is up. `description` is Python's exact rendering of the
+    /// path (`->tcp:host:port`, `->relay:tcp:host:port`, `<-ip:port`), which the plain
+    /// renderer prints as `Sending (...)..` and the interop harness greps for.
+    TransitConnected {
+        path: TransitPath,
+        description: String,
+    },
     /// Cumulative progress. Emitted at most ~20 times a second.
     Progress { done: u64, total: u64 },
     /// Received text (receiver side of a text transfer).

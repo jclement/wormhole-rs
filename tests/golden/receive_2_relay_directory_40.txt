@@ -5,7 +5,7 @@
 │ ✓ connected, key confirmed           │
 │                                      │
 │ ✓─✓─✓─⠇─○  transfer                  │
-│ ↻ relay transit.magic-wormhole.io:40 │
+│ ↻ relay ->relay:tcp:transit.magic-wo │
 │ ↓ holiday-photos/ · 37 files · 24.0  │
 │ ██████████░░░░░░░░░░░░░░░░░░░░░  35% │
 │ 7.0 MiB / 20.0 MiB · 10.0 MiB/s      │

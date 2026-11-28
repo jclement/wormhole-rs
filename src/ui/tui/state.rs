@@ -88,6 +88,8 @@ pub struct TuiState {
     pub offer: Option<OfferKind>,
     /// How transit connected, once it has.
     pub transit: Option<TransitPath>,
+    /// Python's rendering of the transit path (`->tcp:h:p`, `->relay:tcp:h:p`, `<-ip:port`).
+    pub transit_description: Option<String>,
     /// Bulk transfer progress (empty until the first progress event).
     pub progress: Progress,
     /// A received text message, printed to stdout once the TUI has torn down.
@@ -111,6 +113,7 @@ impl TuiState {
             key_confirmed: false,
             offer: None,
             transit: None,
+            transit_description: None,
             progress: Progress::default(),
             received_text: None,
             outcome: None,
@@ -133,7 +136,10 @@ impl TuiState {
                 self.verifier = Some(verifier);
             }
             Event::Offer { kind, .. } => self.offer = Some(kind),
-            Event::TransitConnected { path } => self.transit = Some(path),
+            Event::TransitConnected { path, description } => {
+                self.transit = Some(path);
+                self.transit_description = Some(description).filter(|d| !d.is_empty());
+            }
             Event::Progress { done, total } => self.record_progress(done, total, now),
             Event::TextReceived(text) => self.received_text = Some(text),
             Event::Done { saved_to, sha256 } => {
@@ -226,15 +232,22 @@ impl TuiState {
         )
     }
 
-    /// The command the peer should type, e.g. `wormhole receive --verify 7-crossover-clockwork`.
-    /// Only meaningful when sending; it names the reference client because the peer may run
-    /// any compatible implementation.
+    /// The command the peer should type, as Python words it: `wormhole receive [--verify]
+    /// <code>` (or `-0` in no-code mode) when sending, `wormhole send --code <code> <filename>`
+    /// when receiving with `--allocate`. It names the reference client because the peer may
+    /// run any compatible implementation. `None` when there is nobody to instruct.
     pub fn peer_command(&self) -> Option<String> {
         let code = self.code.as_deref()?;
-        if self.opts.role != Role::Send {
-            return None;
+        match self.opts.role {
+            Role::Send => {
+                let verify = if self.opts.verify { " --verify" } else { "" };
+                let target = if self.opts.zero_mode { "-0" } else { code };
+                Some(format!("wormhole receive{verify} {target}"))
+            }
+            Role::Receive if self.opts.allocate => {
+                Some(format!("wormhole send --code {code} <filename>"))
+            }
+            Role::Receive => None,
         }
-        let verify = if self.opts.verify { " --verify" } else { "" };
-        Some(format!("wormhole receive{verify} {code}"))
     }
 }

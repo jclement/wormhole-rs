@@ -2655,6 +2655,7 @@ dependencies = [
  "qrcodegen",
  "rand 0.8.8",
  "ratatui",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
