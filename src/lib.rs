@@ -7,6 +7,8 @@
 //!   exactly one peer, plus a shared key to derive sub-keys from.
 //! - [`transit`]: the bulk-data pipe: direct TCP + relay hints, the transit handshake, and
 //!   encrypted length-prefixed records. Knows nothing about files.
+//! - [`dilation`]: Dilation, a durable multiplexed peer-to-peer connection (subchannels as
+//!   tokio streams) set up over core's mailbox, interoperable with Python's `w.dilate()`.
 //! - [`transfer`]: the file-transfer application protocol (text / file / directory offers,
 //!   answers, the final sha256 ack) and `wormhole ssh`. Uses core + transit.
 //! - [`ui`]: progress reporting: the ratatui TUI and a plain fallback for pipes/CI.
@@ -14,6 +16,7 @@
 //! `main.rs`/`cli.rs` wire these together and own nothing but argument parsing.
 
 pub mod core;
+pub mod dilation;
 pub mod transfer;
 pub mod transit;
 pub mod ui;
