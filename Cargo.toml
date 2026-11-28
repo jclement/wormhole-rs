@@ -38,6 +38,10 @@ clap = { version = "4", features = ["derive", "env"] }
 ratatui = "0.30"
 crossterm = "0.29"
 thiserror = "2"
+# transit: dual-stack listener (socket2 is already in the tree via tokio) and interface
+# addresses for our direct hints (if-addrs: libc getifaddrs / Windows API, no unsafe in our code)
+socket2 = "0.6"
+if-addrs = "0.15"
 anyhow = "1"
 
 [dev-dependencies]

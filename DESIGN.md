@@ -126,24 +126,51 @@ by a 30 s timeout. There is no reconnection: a lost mailbox connection is an `Io
 
 ## transit — bulk data
 
-- `transit_key = wormhole.derive_key("{APPID}/transit-key", 32)`.
-- Both sides send a `"transit"` message: `abilities-v1` (`direct-tcp-v1`, `relay-v1`) and
-  `hints-v1` (direct hints = our listening addresses with priority; a `relay-v1` hint holding
-  the relay's `direct-tcp-v1` hints). The relay hint string format is `tcp:host:port`.
-- Each side listens on an ephemeral port and connects to every peer hint and to the relay,
-  in parallel; direct connections get a head start over the relay (upstream uses ~2s).
-- **Relay**: first send `please relay <hex(HKDF(transit_key, "transit_relay_token"))> for side <hex side>\n`,
-  expect `ok\n`. Then continue as a direct connection.
-- **Handshake** (sender ↔ receiver on each candidate connection):
-  sender writes `transit sender <hex(HKDF(transit_key, "transit_sender"))> ready\n\n`,
-  receiver writes `transit receiver <hex(HKDF(transit_key, "transit_receiver"))> ready\n\n`.
-  The **sender** picks the first fully-handshaken connection and writes `go\n` on it and
-  `nevermind\n` on the others; the receiver waits for `go\n`.
-- **Records**: `u32 big-endian length || nonce(24) || secretbox(...)`. Keys:
-  sender→receiver `HKDF(transit_key, "transit_record_sender_key")`, receiver→sender
-  `HKDF(transit_key, "transit_record_receiver_key")`. Nonces are a 24-byte big-endian counter
-  from 0, per direction; the receiver **rejects** any out-of-sequence nonce.
-- Cap record size (upstream sends 16 KiB–256 KiB records); reject absurd lengths before allocating.
+Verified against upstream `transit.py`, `_hints.py`, `ipaddrs.py` and
+magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
+`tests/vectors/transit.json` come from `tests/vectors/transit_vectors.py`.
+
+- `transit_key = wormhole.derive_key("{APPID}/transit-key", 32)`. Every sub-key below is
+  `HKDF-SHA256(ikm=transit_key, salt=None, info=<purpose>)`, 32 bytes.
+- Both sides send a `"transit"` message: `abilities-v1` = `[{"type": "direct-tcp-v1"}, {"type": "relay-v1"}]`
+  and `hints-v1` = direct hints `{"type": "direct-tcp-v1", "priority": 0.0, "hostname", "port"}` plus
+  `{"type": "relay-v1", "hints": [<direct-tcp-v1 hints for the relay>]}`. Unknown and malformed
+  hints are skipped individually (Python does the same); `tor-tcp-v1` is parsed and ignored.
+  The relay command-line syntax is `tcp:host:port[:priority=F]`, IPv6 as `tcp:[addr]:port`.
+- **Our direct hints**: upstream scrapes `ip addr`/`ifconfig` output for IPv4 only, drops
+  127.0.0.1, falls back to 127.0.0.1 if nothing is left, and listens IPv4-only. In a slim
+  container without those tools it silently offers only 127.0.0.1. We read the OS interface
+  list (`if-addrs`), never an external command; same IPv4 policy, and we listen dual-stack
+  (`socket2`, `IPV6_V6ONLY` off) so we also advertise routable IPv6 (not loopback, not
+  link-local: a hint cannot carry a scope id).
+- **The race** (upstream `_connect`): inbound connections and outbound connections to every
+  peer direct hint start at once; relays (ours plus the peer's, de-duplicated) start
+  `RELAY_DELAY` = 2 s later if there was any direct hint, else immediately, with a further 2 s
+  per lower relay priority tier. Per-connection negotiation timeout 60 s; the whole race gives
+  up after 120 s. We cap peer-driven dials (32 direct, 8 relay).
+- **Relay**: first send `please relay <hex(HKDF(key, "transit_relay_token"))> for side <side>\n`,
+  where `side` is **8 random bytes as 16 hex chars** (the relay requires `\w{16}`); expect
+  `ok\n` (the relay may instead send `bad handshake\n` or `impatient\n`). The relay pairs
+  same token + different side, drops redundant same-side connections, and closes both ends
+  when either closes (no half-close). It still accepts the legacy side-less form.
+- **Handshake** (each candidate connection): sender writes `transit sender <hex(HKDF(key, "transit_sender"))> ready\n\n`,
+  receiver writes `transit receiver <hex(HKDF(key, "transit_receiver"))> ready\n\n`. The
+  **sender** writes `go\n` on the first connection to finish (upstream may write
+  `nevermind\n` on losers; receivers must not depend on it, and we just close); the receiver
+  takes the first connection on which `go\n` arrives. Every expected message is known, so
+  reads are byte comparisons that never read past the message and fail at the first wrong byte.
+- **Records**: `u32 BE length || nonce(24) || tag(16) || XSalsa20 ciphertext` — i.e. the
+  length prefix plus PyNaCl's `SecretBox.encrypt` output (tag first). Keys:
+  sender→receiver `HKDF(key, "transit_record_sender_key")`, receiver→sender
+  `HKDF(key, "transit_record_receiver_key")`. Nonces are a 24-byte big-endian counter from 0
+  per direction; any other nonce is fatal. Python's file sender uses 16 KiB records and
+  Python has no receive limit; we refuse frames over 16 MiB (and under 40 bytes) before
+  allocating.
+- **API**: `Transit::new(role, TransitConfig)` (binds the listener) → `message()` (send it as
+  `{"transit": ...}`) → `connect(&TransitKey, &peer_message)` → `RecordPipe`
+  (`send_record`, `receive_record`, `into_split`, `close`, `path()` — direct/relay, remote
+  address, and Python's description `->tcp:h:p` / `->relay:tcp:h:p` / `<-ip:port`).
+  `TransitConfig` can disable direct (relay-only) or relay (direct-only).
 
 ## transfer — application protocol
 
@@ -215,6 +242,9 @@ wormhole-william does not support it.
 4. **GoReleaser with the Rust builder (cargo-zigbuild)**, not cargo-dist: the same release,
    cosign-signing, and Homebrew-tap pipeline as Jeff's Go tools.
 5. **Binary named `wormhole-rs`** so it can sit beside an installed Python `wormhole`.
+6. **`if-addrs` + `socket2` for transit** (2026-11-27): interface enumeration without shelling
+   out (upstream's `ifconfig` scraping fails in slim containers) and without `unsafe` in our
+   code; `socket2` was already in the tree via tokio and is needed for a dual-stack listener.
 
 ## Known limitations
 
