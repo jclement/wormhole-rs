@@ -483,6 +483,15 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   connection until it drains to half — upstream's "pause everything if any subchannel is
   full". Consequence, as in Python: an unaccepted or unread subchannel stalls the others
   (and the leader's keepalive, after two intervals).
+  **Receive budget** (finding r2#1): counts alone (64 queued records, 256 pending opens,
+  4096 subchannels) let a key-holding peer park gigabytes, so everything it can make us
+  hold shares one byte budget, `receive_budget` (64 MiB): records the reader has queued for
+  the manager (a frame being read is charged twice its length, since ciphertext and
+  plaintext briefly coexist), the names of opens waiting for a listener, and every
+  subchannel buffer. The charge is taken before a frame is read and travels with its bytes
+  (`budget.rs`), shrinking as the application reads and released when they are dropped;
+  when the budget is spent the reader stops reading the socket. A subprotocol name may be
+  at most 256 bytes; a longer OPEN is refused.
 - **API**: `dilation::enable`, `dilation::dilate(wormhole, DilationConfig) -> Dilated`
   (consumes the wormhole; later app messages are discarded), `Dilated::{when_dilated,
   open, listen, status, close}`, `DilationConfig {relays, listen, advertise_addresses,

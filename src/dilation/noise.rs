@@ -173,6 +173,15 @@ pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
     max: usize,
 ) -> Result<Vec<u8>, DilationError> {
+    let len = read_frame_len(reader, max).await?;
+    read_frame_body(reader, len).await
+}
+
+/// Reads a frame's 4-byte length and checks it against `max` before anything is read.
+pub async fn read_frame_len<R: AsyncRead + Unpin + ?Sized>(
+    reader: &mut R,
+    max: usize,
+) -> Result<usize, DilationError> {
     let mut len = [0u8; 4];
     reader
         .read_exact(&mut len)
@@ -182,6 +191,15 @@ pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
     if len > max {
         return Err(DilationError::RecordTooLarge { len, limit: max });
     }
+    Ok(len)
+}
+
+/// Reads a frame body whose (already checked) length is `len`, in pieces, so memory grows
+/// only with bytes that arrive.
+pub async fn read_frame_body<R: AsyncRead + Unpin + ?Sized>(
+    reader: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, DilationError> {
     let mut body = Vec::with_capacity(len.min(NOISE_MAX_CIPHERTEXT));
     let mut limited = reader.take(len as u64);
     limited

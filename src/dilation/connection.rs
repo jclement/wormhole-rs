@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use super::budget::{Budget, Charge};
 use super::noise::{
     self, MAX_FRAME_LEN, NOISE_MAX_CIPHERTEXT, Opener, PROLOGUE_FOLLOWER, PROLOGUE_LEADER, Sealer,
 };
@@ -57,11 +58,38 @@ pub struct RecordReader {
 }
 
 impl RecordReader {
-    /// The next record. EOF, a bad frame and a malformed record are all errors: each ends
-    /// the connection.
+    /// The next record, with the bytes it carries charged against `budget` (finding r2#1).
+    /// Waits, without reading further, until the budget has room for the frame, so the
+    /// frame in progress is bounded too. EOF, a bad frame and a malformed record are all
+    /// errors: each ends the connection.
+    pub async fn next_charged(
+        &mut self,
+        budget: &Budget,
+    ) -> Result<(Record, Charge), DilationError> {
+        let len = noise::read_frame_len(&mut self.stream, MAX_FRAME_LEN).await?;
+        let mut charge = budget.reserve_frame(len).await?;
+        let record = self.read_record(len).await?;
+        charge.shrink_to(record.payload_len());
+        Ok((record, charge))
+    }
+
+    /// The next record of at most `max` frame bytes, uncharged: for the handshake's KCM
+    /// and for tests.
+    pub async fn next_limited(&mut self, max: usize) -> Result<Record, DilationError> {
+        let len = noise::read_frame_len(&mut self.stream, max).await?;
+        self.read_record(len).await
+    }
+
+    /// The next record, uncharged, up to the usual frame limit (tests only).
+    #[cfg(test)]
     pub async fn next(&mut self) -> Result<Record, DilationError> {
-        let frame = noise::read_frame(&mut self.stream, MAX_FRAME_LEN).await?;
+        self.next_limited(MAX_FRAME_LEN).await
+    }
+
+    async fn read_record(&mut self, len: usize) -> Result<Record, DilationError> {
+        let frame = noise::read_frame_body(&mut self.stream, len).await?;
         let plaintext = self.opener.open(&frame)?;
+        drop(frame);
         Record::parse(&plaintext).map_err(|e| DilationError::Protocol(e.to_string()))
     }
 }
@@ -153,7 +181,8 @@ where
         if params.role == Role::Follower {
             writer.send(&Record::Kcm).await?;
         }
-        match reader.next().await? {
+        // A KCM is one byte; nothing larger is read before the connection is selected.
+        match reader.next_limited(NOISE_MAX_CIPHERTEXT).await? {
             Record::Kcm => Ok(L2Connection {
                 reader,
                 writer,

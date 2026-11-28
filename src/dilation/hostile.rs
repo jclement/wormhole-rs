@@ -125,3 +125,123 @@ async fn an_oversized_record_stops_dilation_visibly() {
     assert!(reason.contains("too large"), "{reason}");
     assert_eq!(status.connections_made, 1, "no reconnection was attempted");
 }
+
+// ---- r2#1: inbound memory ----
+
+use super::record::Record;
+
+/// Accepts every `name` subchannel on `victim` and holds it without ever reading.
+async fn hoard(victim: &Dilated, name: &str) {
+    let mut listener = victim.listen(name).await.unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Some(channel) = listener.accept().await {
+            held.push(channel);
+        }
+    });
+}
+
+/// Sends `records` until the victim stops taking them (a send stalls for a second), and
+/// returns how many record bytes it took. Once the victim stops reading, the rest sits in
+/// the two sockets' buffers, which is what the bound in the tests allows for.
+async fn absorbed(peer: &mut RawPeer, records: impl IntoIterator<Item = Record>) -> usize {
+    let mut taken = 0;
+    for record in records {
+        let len = record.encode().len();
+        let sent =
+            tokio::time::timeout(Duration::from_secs(1), peer.connection.writer.send(&record))
+                .await;
+        match sent {
+            Ok(Ok(())) => taken += len,
+            _ => break,
+        }
+    }
+    taken
+}
+
+/// The receive budget the absorption tests give the victim.
+const SMALL_BUDGET: usize = 2 << 20;
+
+/// Bytes the victim may take in the absorption tests: its budget plus generous room for
+/// both loopback sockets' buffers. Without a budget it takes 50+ MiB.
+const ABSORB_LIMIT: usize = 24 << 20;
+
+fn data(seqnum: u32, scid: u32, len: usize) -> Record {
+    Record::Data {
+        seqnum,
+        scid,
+        data: vec![0x5a; len],
+    }
+}
+
+fn open(seqnum: u32, scid: u32, name: &str) -> Record {
+    Record::Open {
+        seqnum,
+        scid,
+        subprotocol: name.into(),
+    }
+}
+
+/// Finding r2#1: an unread subchannel pauses dispatch, but the reader used to keep reading
+/// until its 64-record queue was full: 64 near-limit records is gigabytes. Records waiting
+/// for the manager now count against one byte budget, and the reader waits for room.
+#[tokio::test]
+async fn queued_records_are_bounded_by_bytes() {
+    let config = DilationConfig {
+        receive_buffer: 64 << 10,
+        receive_budget: SMALL_BUDGET,
+        ..DilationConfig::default()
+    };
+    let (victim, mut peer) = victim_and_peer(config).await;
+    hoard(&victim, "sink").await;
+    let flood = std::iter::once(open(0, 2, "sink")).chain((1..80).map(|n| data(n, 2, 1 << 20)));
+    let taken = absorbed(&mut peer, flood).await;
+    assert!(taken < ABSORB_LIMIT, "the victim took {taken} bytes");
+}
+
+/// Finding r2#1: many subchannels each kept just below their own pause threshold used to
+/// add up without limit.
+#[tokio::test]
+async fn buffers_across_subchannels_are_bounded_together() {
+    let config = DilationConfig {
+        receive_budget: SMALL_BUDGET,
+        ..DilationConfig::default()
+    };
+    let (victim, mut peer) = victim_and_peer(config).await;
+    hoard(&victim, "sink").await;
+    let below_threshold = 1000 << 10; // the default receive_buffer is 1 MiB
+    let flood = (0..60u32).flat_map(|n| {
+        let scid = 2 + 2 * n;
+        [
+            open(2 * n, scid, "sink"),
+            data(2 * n + 1, scid, below_threshold),
+        ]
+    });
+    let taken = absorbed(&mut peer, flood).await;
+    assert!(taken < ABSORB_LIMIT, "the victim took {taken} bytes");
+}
+
+/// Finding r2#1: a subprotocol name is a short label; a long one is refused (CLOSE back)
+/// rather than retained while it waits for a listener.
+#[tokio::test]
+async fn long_subprotocol_names_are_refused() {
+    let (_victim, mut peer) = victim_and_peer(DilationConfig::default()).await;
+    let name = "n".repeat(300);
+    peer.connection
+        .writer
+        .send(&open(0, 2, &name))
+        .await
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Record::Close { scid: 2, .. } = peer.connection.reader.next().await.unwrap() {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(
+        refused.is_ok(),
+        "a 300-byte name was kept waiting for a listener"
+    );
+}

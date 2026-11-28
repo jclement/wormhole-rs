@@ -32,6 +32,7 @@ pub mod messages;
 pub mod noise;
 pub mod record;
 
+mod budget;
 mod connection;
 mod connector;
 #[cfg(test)]
@@ -85,6 +86,12 @@ pub struct DilationConfig {
     /// Buffered inbound bytes in any one subchannel before we stop reading the connection
     /// (upstream pauses the whole connection when any subchannel is full, and so do we).
     pub receive_buffer: usize,
+    /// Inbound bytes held at once across everything the peer can make us keep: records
+    /// waiting to be dispatched (a frame being read counts twice its size), subprotocol
+    /// names of opens waiting for a listener, and every subchannel's receive buffer. When it
+    /// is spent we stop reading the connection until the application reads (finding r2#1).
+    /// At least 128 KiB; the default, 64 MiB, fits the largest record (32 MiB) we accept.
+    pub receive_budget: usize,
     /// Fixes our dilation side (normally 8 random bytes as hex), which decides the role:
     /// `"ffffffffffffffff"` leads against any random peer, `"0000000000000000"` follows.
     /// For interop tests only.
@@ -103,6 +110,7 @@ impl Default for DilationConfig {
             handshake_timeout: crate::transit::DEFAULT_HANDSHAKE_TIMEOUT,
             send_window: 4 * 1024 * 1024,
             receive_buffer: 1024 * 1024,
+            receive_budget: 64 * 1024 * 1024,
             side_for_tests: None,
         }
     }
@@ -164,6 +172,11 @@ impl DilationError {
         matches!(self, DilationError::RecordTooLarge { .. })
     }
 }
+
+/// The longest subprotocol name we open or accept. Names are short labels ("fowl",
+/// "echo"); a peer's OPEN with a longer one is refused rather than retained while it waits
+/// for a listener (finding r2#1). Python has no limit, but no real application comes near.
+pub const MAX_SUBPROTOCOL_LEN: usize = 256;
 
 /// What the dilation is doing, for UIs and tests (Python's `DilationStatus`, simplified).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -236,10 +249,10 @@ impl Dilated {
     /// that name (Python: `connector_for(name).connect(factory)`). Waits for the first
     /// connection, then returns at once: data written before the peer accepts is queued.
     pub async fn open(&self, subprotocol: &str) -> Result<Subchannel, DilationError> {
-        if subprotocol.is_empty() {
-            return Err(DilationError::Protocol(
-                "subprotocol name must not be empty".into(),
-            ));
+        if subprotocol.is_empty() || subprotocol.len() > MAX_SUBPROTOCOL_LEN {
+            return Err(DilationError::Protocol(format!(
+                "a subprotocol name must be 1 to {MAX_SUBPROTOCOL_LEN} bytes"
+            )));
         }
         self.when_dilated().await?;
         self.request(|reply| Command::Open {

@@ -65,6 +65,17 @@ impl Record {
         }
     }
 
+    /// The peer-chosen bytes this record carries and the manager may keep: a DATA payload
+    /// (for the subchannel buffer) or an OPEN's subprotocol name (while it waits for a
+    /// listener). What stays charged against the receive budget after parsing.
+    pub fn payload_len(&self) -> usize {
+        match self {
+            Record::Data { data, .. } => data.len(),
+            Record::Open { subprotocol, .. } => subprotocol.len(),
+            _ => 0,
+        }
+    }
+
     /// The wire encoding: tag byte, then the fields.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.encoded_len());
