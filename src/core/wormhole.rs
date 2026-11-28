@@ -482,7 +482,13 @@ impl Wormhole {
             };
             if message.phase == "version" {
                 let plaintext = decrypt(&self.key, &message)?;
-                return self.record_versions(&plaintext);
+                self.record_versions(&plaintext)?;
+                // The mailbox already marked the rest of the early batch as processed, so
+                // it will never be delivered again: file it now or lose it (finding 7).
+                for message in early {
+                    self.inbox.absorb(&self.key, message)?;
+                }
+                return Ok(());
             }
             self.inbox.absorb(&self.key, message)?;
         }

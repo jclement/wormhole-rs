@@ -230,6 +230,51 @@ async fn out_of_order_and_duplicate_messages_are_delivered_once_in_order() {
     wormhole.close(Mood::Happy).await.unwrap();
 }
 
+/// Review finding 7: a mailbox may replay in any order, so the peer's `version` and phase 0
+/// can both precede its `pake`. Everything after `version` in that early batch must survive.
+#[tokio::test]
+async fn version_and_app_messages_before_pake_are_all_kept() {
+    let server = MockMailbox::start().await;
+    let pending = Wormhole::create(config(&server), 2).await.unwrap();
+    let code = pending.code().to_owned();
+    let raw = async {
+        // Learn the key from the creator's pake first, then post version, 0 and 1 before our
+        // own pake, so the creator sees them in exactly that order.
+        let side = random_side();
+        let mut mailbox = MailboxClient::connect(&server.url(), wormhole::APPID, &side)
+            .await
+            .unwrap();
+        let nameplate = wordlist::parse_nameplate(&code).unwrap();
+        let mailbox_id = mailbox.claim(nameplate).await.unwrap();
+        mailbox.open(&mailbox_id).await.unwrap();
+        let theirs = mailbox.next_message().await.unwrap();
+        assert_eq!(theirs.phase, "pake");
+        let (spake, outbound) = Spake2::<Ed25519Group>::start_symmetric(
+            &Password::new(code.as_bytes()),
+            &Identity::new(wormhole::APPID.as_bytes()),
+        );
+        let body: Value = serde_json::from_slice(&theirs.body).unwrap();
+        let msg = hex::decode(body["pake_v1"].as_str().unwrap()).unwrap();
+        let key: [u8; 32] = spake.finish(&msg).unwrap().try_into().unwrap();
+        let mut raw = RawPeer { mailbox, key };
+        raw.send("version", br#"{"app_versions": {}}"#).await;
+        raw.send("0", br#"{"n":0}"#).await;
+        raw.send("1", br#"{"n":1}"#).await;
+        let pake = json!({"pake_v1": hex::encode(outbound)}).to_string();
+        raw.mailbox.add("pake", pake.as_bytes()).await.unwrap();
+        raw
+    };
+    let (wormhole, _raw) = tokio::join!(pending.establish(), raw);
+    let mut wormhole = wormhole.unwrap();
+    for n in 0..2 {
+        let got = tokio::time::timeout(PROMPT, wormhole.receive_json())
+            .await
+            .expect("phase replayed before pake was lost")
+            .unwrap();
+        assert_eq!(got, json!({"n": n}));
+    }
+}
+
 #[tokio::test]
 async fn tampered_app_message_is_wrong_code_and_tears_down() {
     let server = MockMailbox::start().await;
