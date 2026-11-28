@@ -9,7 +9,9 @@ before:
     - cargo fetch --locked
 
 builds:
-  - id: wormhole-rs
+  # Linux and Windows cross-compile through zig (static musl on Linux). Windows-on-ARM is
+  # omitted: zig ships no libunwind for aarch64-pc-windows-gnullvm (needs a native runner).
+  - id: cross
     builder: rust
     binary: wormhole-rs
     flags: ["--release", "--locked"]
@@ -17,10 +19,17 @@ builds:
       - x86_64-unknown-linux-musl
       - aarch64-unknown-linux-musl
       - armv7-unknown-linux-musleabihf
+      - x86_64-pc-windows-gnu
+  # macOS links with Apple's own toolchain: Rust's std links libiconv on Apple targets, which
+  # zig cannot resolve without an SDK. So the release job runs on a macOS runner.
+  - id: darwin
+    builder: rust
+    command: build
+    binary: wormhole-rs
+    flags: ["--release", "--locked"]
+    targets:
       - x86_64-apple-darwin
       - aarch64-apple-darwin
-      - x86_64-pc-windows-gnu
-      - aarch64-pc-windows-gnullvm
 
 archives:
   - formats: [tar.gz]

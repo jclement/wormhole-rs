@@ -46,7 +46,7 @@ depends = ["lint", "test"]
 
 [tasks.snapshot]
 description = "Local GoReleaser dry run of every platform binary (no publish)"
-run = "goreleaser release --snapshot --clean"
+run = "goreleaser release --snapshot --clean --skip=sign"
 
 [tasks."dev:reset"]
 description = "Remove build output and interop containers"
