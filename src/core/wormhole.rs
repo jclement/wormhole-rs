@@ -259,7 +259,9 @@ impl PendingWormhole {
         // that sends a valid pake and then nothing must not leave us deaf to Ctrl-C.
         let mut stop = std::pin::pin!(stop);
         let waited = tokio::select! {
-            result = await_pake(&mut mailbox, spake) => Some(result),
+            // Boxed: both waits are large futures; keeping them off this one keeps every
+            // transfer future (which embeds it) small.
+            result = Box::pin(await_pake(&mut mailbox, spake)) => Some(result),
             () = &mut stop => None,
         };
         let (key, early) = match waited {
@@ -289,7 +291,7 @@ impl PendingWormhole {
         };
         let body = version_body(&config);
         let confirmed = tokio::select! {
-            result = wormhole.confirm(&nameplate, &body, early) => Some(result),
+            result = Box::pin(wormhole.confirm(&nameplate, &body, early)) => Some(result),
             () = &mut stop => None,
         };
         match confirmed {
