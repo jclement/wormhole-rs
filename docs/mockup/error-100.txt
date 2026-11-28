@@ -1,0 +1,6 @@
+╭─┐ ✗ key confirmation failed ┌───────────────────────────────────────────────────────────┐ 0:02 ┌─╮
+│ Either you or your correspondent typed the code wrong, or a would-be man-in-the-middle attacker  │
+│ guessed incorrectly. Try sending the file again.                                                 │
+│                                                                                                  │
+│ ✓ mailbox ── ✗ peer ── ○ transit ── ○ transfer                                                   │
+╰─┐ nothing was transferred ┌──────────────────────────────────────────────────────────────────────╯

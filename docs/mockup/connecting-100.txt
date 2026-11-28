@@ -1,0 +1,9 @@
+╭─┐ wormhole-rs ↑ send ┌──────────────────────────────────────────────────────────────────┐ 0:12 ┌─╮
+│  7-crossover-clockwork  receiver joined · key confirmed ✓                                        │
+│                                                                                                  │
+│  ✓ mailbox ── ✓ peer ── ⠏ transit ── ○ transfer ── ○ verify                                      │
+│                                                                                                  │
+│  ⠏ direct 192.168.1.20:52144              lan           trying                                   │
+│  ⠏ direct [fd00::1c2]:52144               lan · ipv6    trying                                   │
+│  ○ relay  transit.magic-wormhole.io:4001  public relay  waits 1s for a direct route              │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯

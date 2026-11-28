@@ -10,13 +10,15 @@ use ratatui::style::{Color, Modifier, Style};
 
 // ---- Palette ----
 
-const VIOLET: Color = Color::Rgb(0x7d, 0x56, 0xf4);
-const WHITE: Color = Color::Rgb(0xfa, 0xfa, 0xfa);
-const GREEN: Color = Color::Rgb(0x04, 0xb5, 0x75);
-const AMBER: Color = Color::Rgb(0xf5, 0xa6, 0x23);
-const RED: Color = Color::Rgb(0xff, 0x5f, 0x87);
-const CYAN: Color = Color::Rgb(0x3e, 0xc1, 0xd3);
-const GREY: Color = Color::Rgb(0x80, 0x80, 0x80);
+// Crate-visible so the btop-style widgets (`ui::tui::widgets`) share the same hues.
+
+pub(crate) const VIOLET: Color = Color::Rgb(0x7d, 0x56, 0xf4);
+pub(crate) const WHITE: Color = Color::Rgb(0xfa, 0xfa, 0xfa);
+pub(crate) const GREEN: Color = Color::Rgb(0x04, 0xb5, 0x75);
+pub(crate) const AMBER: Color = Color::Rgb(0xf5, 0xa6, 0x23);
+pub(crate) const RED: Color = Color::Rgb(0xff, 0x5f, 0x87);
+pub(crate) const CYAN: Color = Color::Rgb(0x3e, 0xc1, 0xd3);
+pub(crate) const GREY: Color = Color::Rgb(0x80, 0x80, 0x80);
 const QR_INK: Color = Color::White;
 const QR_PAPER: Color = Color::Black;
 

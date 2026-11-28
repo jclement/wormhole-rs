@@ -15,6 +15,8 @@
 //! - this file: the decision whether to use the TUI at all, and terminal setup and restore.
 //!
 //! - `input`: the copy keys, click-to-copy, and the clipboard (OSC 52 plus a local command).
+//! - [`widgets`]: btop-style building blocks (braille graph, gradient gauge, titled panels,
+//!   colour-depth palette) for the proposed redesign; only `examples/tui_mockup` uses them yet.
 //!
 //! Terminal hygiene: the TUI never enables raw mode or the alternate screen. On the sending
 //! side (and `receive --allocate`) it clears stdin's canonical and echo modes so it can read
@@ -30,6 +32,7 @@ mod input;
 mod meter;
 mod state;
 mod view;
+pub mod widgets;
 
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};

@@ -435,6 +435,13 @@ fresh line under the half-answered prompt.
   `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
   transfers through the real TUI with no network.
 
+**Proposed redesign (mockup only, 2026-11-28).** `src/ui/tui/widgets/` holds btop-style
+pieces (braille throughput graph, gradient gauge, panels with titles cut into the border, a
+stage line with narrow fallbacks, a palette that maps to truecolor / 256 / 16 colours / none
+from `COLORTERM`, `TERM` and `NO_COLOR`, and a buffer-to-text/ANSI dumper). Only
+`examples/tui_mockup` uses them; the shipping TUI and its goldens are unchanged, and the release
+binary is the same size (LTO drops the unused code). Review frames are in `docs/mockup/`.
+
 ## update — self-update and the notice
 
 `wormhole-rs update [--check] [--force]` (`src/cli/update.rs` over `src/update/`):
