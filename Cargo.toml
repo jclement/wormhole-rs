@@ -51,8 +51,9 @@ qrcodegen = "1.8"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 
 [target.'cfg(unix)'.dependencies]
-# safe statvfs for the receiver's free-space check; already in the tree via crossterm
-rustix = { version = "1", features = ["fs"] }
+# safe statvfs for the receiver's free-space check, and termios for the TUI's cbreak input;
+# already in the tree via crossterm
+rustix = { version = "1", features = ["fs", "termios"] }
 
 [dev-dependencies]
 # paused-clock tests for timeouts (start_paused)

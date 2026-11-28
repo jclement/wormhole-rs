@@ -1,12 +1,15 @@
 ╭ wormhole-rs · receive ───────────────────────────────────────────────────────────────────────────────────────── 0:03 ╮
 │                                                                                                                      │
-│    7-crossover-clockwork                                                                                             │
 │                                                                                                                      │
-│ ✓ connected, key confirmed                                                                                           │
+│     7-crossover-clockwork                                                                                            │
 │                                                                                                                      │
-│ ✓ mailbox ─ ✓ peer ─ ✓ transit ─ ⠇ transfer ─ ○ verified                                                             │
-│ ↻ relay ->relay:tcp:transit.magic-wormhole.io:4001                                                                   │
-│ ↓ holiday-photos/ · 37 files · 24.0 MiB                                                                              │
-│ ██████████████████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35% │
-│ 7.0 MiB / 20.0 MiB · 10.0 MiB/s · ETA 0:01                                                                           │
+│  ✓ connected, key confirmed                                                                                          │
+│                                                                                                                      │
+│  ✓ mailbox ─ ✓ peer ─ ✓ transit ─ ⠇ transfer ─ ○ verified                                                            │
+│                                                                                                                      │
+│  ↻ relay ->relay:tcp:transit.magic-wormhole.io:4001                                                                  │
+│  ↓ holiday-photos/ · 37 files · 24.0 MiB                                                                             │
+│  ██████████████████████████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  35%  │
+│  7.0 MiB / 20.0 MiB · 10.0 MiB/s · ETA 0:01                                                                          │
+│                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -1,12 +1,15 @@
 ╭ wormhole-rs · send ──────────── 0:04 ╮
 │                                      │
-│    7-crossover-clockwork             │
 │                                      │
-│ ✓ connected, key confirmed           │
+│     7-crossover-clockwork            │
 │                                      │
-│ ✓─✓─⠴─○─○  transit                   │
-│ Waiting for the receiver to accept   │
-│ ↑ report.pdf · 12.0 MiB              │
-│ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0% │
+│  ✓ connected, key confirmed          │
+│                                      │
+│  ✓─✓─⠴─○─○  transit                  │
+│                                      │
+│  Waiting for the receiver to accept  │
+│  ↑ report.pdf · 12.0 MiB             │
+│  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   0%  │
+│                                      │
 │                                      │
 ╰──────────────────────────────────────╯

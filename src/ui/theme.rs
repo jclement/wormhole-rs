@@ -54,6 +54,9 @@ pub struct Theme {
     pub bar_todo: Style,
     /// QR modules. In colour the QR draws white-on-black so it scans on light terminals too.
     pub qr: Style,
+    /// The QR's last character row when only its top half is QR: the ink of [`Theme::qr`]
+    /// over the terminal's own background, so no strip of QR paper shows below the code.
+    pub qr_edge: Style,
 }
 
 impl Theme {
@@ -91,6 +94,7 @@ impl Theme {
             bar_done: Style::new().fg(VIOLET),
             bar_todo: Style::new().fg(GREY),
             qr: Style::new().fg(QR_INK).bg(QR_PAPER),
+            qr_edge: Style::new().fg(QR_INK).bg(Color::Reset),
         }
     }
 
@@ -113,6 +117,7 @@ impl Theme {
             bar_done: Style::new(),
             bar_todo: dim,
             qr: Style::new(),
+            qr_edge: Style::new(),
         }
     }
 }

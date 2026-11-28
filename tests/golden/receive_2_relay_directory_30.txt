@@ -1,9 +1,11 @@
 
+
    7-crossover-clockwork
 
 ✓ connected, key confirmed
 
 ✓─✓─✓─⠇─○  transfer
+
 ↻ relay ->relay:tcp:transit.ma
 ↓ holiday-photos/ · 37 files ·
 ████████░░░░░░░░░░░░░░░░░  35%

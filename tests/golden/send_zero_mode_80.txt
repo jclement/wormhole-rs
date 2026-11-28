@@ -1,11 +1,14 @@
 ╭ wormhole-rs · send ──────────────────────────────────────────────────── 0:00 ╮
 │                                                                              │
-│    0-                                                                        │
 │                                                                              │
-│ On the other computer: wormhole receive -0                                   │
+│     0-                                                                       │
 │                                                                              │
-│ ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                     │
-│ Waiting for the receiver                                                     │
+│  On the other computer: wormhole receive -0                                  │
+│                                                                              │
+│  ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                    │
+│                                                                              │
+│  Waiting for the receiver                                                    │
+│                                                                              │
 │                                                                              │
 │                                                                              │
 │                                                                              │

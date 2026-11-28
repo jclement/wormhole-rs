@@ -1,7 +1,10 @@
 
+
    7-crossover-clockwork
 
 On the other computer, run:
 wormhole send --code <code> <f
+
 ✓─⠋─○─○─○  peer
+
 Waiting for the sender

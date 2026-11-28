@@ -1,11 +1,14 @@
 ╭ wormhole-rs · send ──────────────────────────────────────────────────────────────────────────────────────────── 0:04 ╮
 │                                                                                                                      │
-│    7-crossover-clockwork                                                                                             │
 │                                                                                                                      │
-│ Verifier a3f0c1d2e4b5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f                                            │
+│     7-crossover-clockwork                                                                                            │
 │                                                                                                                      │
-│ ✓ mailbox ─ ✓ peer ─ ⠙ transit ─ ○ transfer ─ ○ verified                                                             │
-│ Opening a transit connection                                                                                         │
+│  Verifier a3f0c1d2e4b5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f                                           │
+│                                                                                                                      │
+│  ✓ mailbox ─ ✓ peer ─ ⠙ transit ─ ○ transfer ─ ○ verified                                                            │
+│                                                                                                                      │
+│  Opening a transit connection                                                                                        │
+│                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │

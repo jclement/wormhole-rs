@@ -23,13 +23,14 @@ use std::time::{Duration, Instant};
 
 use qrcodegen::{QrCode, QrCodeEcc};
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Margin, Rect};
+use ratatui::layout::{Margin, Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Paragraph, Widget, Wrap};
 
 use super::Role;
 use super::meter::{eta, format_bytes, format_clock, format_duration, format_rate, short_digest};
-use super::state::{Outcome, Step, TuiState};
+use super::state::{CopyTarget, Outcome, Step, TuiState};
 use crate::ui::theme::Theme;
 use crate::ui::{OfferKind, TransitPath};
 
@@ -38,15 +39,26 @@ use crate::ui::{OfferKind, TransitPath};
 /// Below this width the panel drops its border and padding rather than squeezing them.
 pub const MIN_BOXED_WIDTH: u16 = 40;
 
-/// Rows of the text column inside the border: code slab (3), hint, gap, stepper, status,
-/// offer, gauge, stats.
-const TEXT_ROWS: u16 = 10;
+/// Blank columns between the border and the content, either side.
+const PADDING: u16 = 2;
+
+/// Rows of the text column at its most spacious: air under the border, code slab (3), the
+/// command, air, stepper, air, status, offer, gauge, stats, copy hint. A command that needs
+/// a second row (narrow terminals) costs one row of air; so does a viewport shorter than
+/// this (see [`LiveView::slots`]).
+const TEXT_ROWS: u16 = 13;
 
 /// Rows budgeted for the QR code. A three-word code (`wormhole-transfer:` + ~25 characters)
 /// needs version 3 (29 modules, 16 rows with border); 18 rows also fits version 4, which
 /// covers codes made with `--code-length 4`. A larger QR is skipped rather than clipped:
 /// a partial QR code does not scan.
 const QR_ROWS: u16 = 18;
+
+/// Blank cells kept around the QR on every side (dropped before the QR itself is).
+const QR_MARGIN: u16 = 1;
+
+/// How long "copied ✓" stays beside whatever was copied.
+pub const COPIED_FLASH: Duration = Duration::from_millis(1500);
 
 /// Spinner frames, one per [`SPINNER_FRAME`] of elapsed time.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -59,11 +71,77 @@ const RELAY_GLYPH: &str = "↻";
 /// The inline viewport height the live panel needs for these options.
 pub fn live_height(qr: bool) -> u16 {
     let inner = if qr {
-        TEXT_ROWS.max(QR_ROWS)
+        TEXT_ROWS.max(QR_ROWS + 2 * QR_MARGIN)
     } else {
         TEXT_ROWS
     };
     inner + 2
+}
+
+// ---- Layout ----
+
+/// What one row of the text column holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// Breathing room; the first thing dropped when the viewport is short.
+    Air,
+    /// One of the code slab's three rows (0 is the top).
+    Slab(u16),
+    /// What the peer should type (or the verifier, once the key is confirmed).
+    Hint,
+    /// The hint's second row, present only when one row is too narrow.
+    HintMore,
+    Stepper,
+    Status,
+    Offer,
+    Gauge,
+    Stats,
+    /// The copy hint (`c copy code · y copy command …`), only while copying makes sense.
+    Footer,
+}
+
+/// Where everything on the live panel sits, in absolute terminal cells. Computed once per
+/// frame by the renderer, and again by the event loop to turn a mouse click into a
+/// [`CopyTarget`], so what is clickable is exactly what is drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveLayout {
+    /// The code badge (slab), when the code is ours to copy.
+    pub code: Option<Rect>,
+    /// The row(s) telling the peer what to type, when there is a command to copy.
+    pub command: Option<Rect>,
+    /// The QR code itself (without its margin), when drawn.
+    pub qr: Option<Rect>,
+    text: Rect,
+    rows: Vec<(Slot, u16)>,
+}
+
+impl LiveLayout {
+    /// What a click at (`column`, `row`) copies, if anything.
+    pub fn hit(&self, column: u16, row: u16) -> Option<CopyTarget> {
+        let inside = |rect: &Rect| rect.contains(Position::new(column, row));
+        if self.code.as_ref().is_some_and(inside) {
+            Some(CopyTarget::Code)
+        } else if self.command.as_ref().is_some_and(inside) {
+            Some(CopyTarget::Command)
+        } else {
+            None
+        }
+    }
+
+    fn row(&self, slot: Slot) -> Option<u16> {
+        self.rows.iter().find(|(s, _)| *s == slot).map(|(_, y)| *y)
+    }
+}
+
+/// The layout of the live panel for `state` drawn into `area` (the inline viewport).
+pub fn live_layout(state: &TuiState, area: Rect) -> LiveLayout {
+    let theme = Theme::new(false);
+    LiveView {
+        state,
+        theme: &theme,
+        now: state.started,
+    }
+    .layout(area)
 }
 
 // ---- Live panel ----
@@ -80,15 +158,12 @@ pub struct LiveView<'a> {
 
 impl Widget for LiveView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
-        let inner = if area.width < MIN_BOXED_WIDTH {
-            area
-        } else {
+        if area.width >= MIN_BOXED_WIDTH {
             self.render_frame(area, buf);
-            area.inner(Margin::new(2, 1))
-        };
-        let (text_area, qr_area) = self.split_for_qr(inner);
-        self.render_text_column(text_area, buf);
-        if let (Some(qr_area), Some(code)) = (qr_area, self.state.code.as_deref()) {
+        }
+        let layout = self.layout(area);
+        self.render_text_column(&layout, buf);
+        if let (Some(qr_area), Some(code)) = (layout.qr, self.state.code.as_deref()) {
             render_qr(code, qr_area, buf, self.theme);
         }
     }
@@ -114,91 +189,240 @@ impl LiveView<'_> {
             .render(area, buf);
     }
 
+    /// Places the text column, the QR and the clickable regions inside `area`.
+    fn layout(&self, area: Rect) -> LiveLayout {
+        let inner = if area.width < MIN_BOXED_WIDTH {
+            area
+        } else {
+            area.inner(Margin::new(1 + PADDING, 1))
+        };
+        let (text, qr) = self.split_for_qr(inner);
+        let hint_more = self.hint_lines(text.width)[1].width() > 0;
+        let rows: Vec<(Slot, u16)> = self
+            .slots(hint_more, text.height)
+            .into_iter()
+            .zip(text.y..)
+            .collect();
+        let mut layout = LiveLayout {
+            code: None,
+            command: None,
+            qr,
+            text,
+            rows,
+        };
+        let state = self.state;
+        if let (Some(top), Some(_)) = (layout.row(Slot::Slab(0)), state.copy_text(CopyTarget::Code))
+        {
+            let slab_rows = layout
+                .rows
+                .iter()
+                .filter(|(s, _)| matches!(s, Slot::Slab(_)))
+                .count();
+            layout.code = Some(Rect::new(
+                text.x,
+                top,
+                self.slab_text(text.width).1,
+                slab_rows as u16,
+            ));
+        }
+        let command_shown = !state.key_confirmed && state.copy_text(CopyTarget::Command).is_some();
+        if let (Some(top), true) = (layout.row(Slot::Hint), command_shown) {
+            let height = if layout.row(Slot::HintMore).is_some() {
+                2
+            } else {
+                1
+            };
+            layout.command = Some(Rect::new(text.x, top, text.width, height));
+        }
+        layout
+    }
+
+    /// The rows of the text column, top to bottom, fitted to `height`: air is dropped first
+    /// (the gap under the stepper, then above it, then under the border), then the copy hint,
+    /// and only then is content clipped from the bottom.
+    fn slots(&self, hint_more: bool, height: u16) -> Vec<Slot> {
+        use Slot::*;
+        // (slot, drop rank): rank 0 is content; higher ranks survive longer.
+        let mut rows = vec![
+            (Air, 3),
+            (Slab(0), 0),
+            (Slab(1), 0),
+            (Slab(2), 0),
+            (Hint, 0),
+        ];
+        if hint_more {
+            rows.push((HintMore, 0));
+        }
+        rows.extend([(Air, 2), (Stepper, 0), (Air, 1), (Status, 0), (Offer, 0)]);
+        rows.extend([(Gauge, 0), (Stats, 0)]);
+        if self.state.offers_copy() {
+            rows.push((Footer, 4));
+        }
+        for rank in 1..=4 {
+            if rows.len() <= usize::from(height) {
+                break;
+            }
+            rows.retain(|&(_, r)| r != rank);
+        }
+        rows.truncate(usize::from(height));
+        rows.into_iter().map(|(slot, _)| slot).collect()
+    }
+
     /// Carves the QR column off the right when `--qr` is on and there is room for both it and
-    /// a usable text column.
+    /// a usable text column: first with its margin, then without, else not at all. A QR that
+    /// would be clipped is not drawn.
     fn split_for_qr(&self, inner: Rect) -> (Rect, Option<Rect>) {
         /// The narrowest text column worth keeping beside a QR code.
         const MIN_TEXT_WIDTH: u16 = 36;
+        /// Columns between the text column and the QR's margin.
+        const GAP: u16 = 1;
         let wanted = self.state.opts.shows_qr();
         let Some(code) = self.state.code.as_deref().filter(|_| wanted) else {
             return (inner, None);
         };
-        let Some(qr_width) = qr_lines(code).map(|lines| lines[0].chars().count() as u16) else {
+        let Some(lines) = qr_lines(code) else {
             return (inner, None);
         };
-        if inner.width < qr_width + 2 + MIN_TEXT_WIDTH {
+        let qr_width = lines[0].chars().count() as u16;
+        let qr_height = lines.len() as u16;
+        if inner.height < qr_height {
             return (inner, None);
         }
-        let text = Rect {
-            width: inner.width - qr_width - 2,
-            ..inner
-        };
-        let qr = Rect {
-            x: inner.right() - qr_width,
-            width: qr_width,
-            ..inner
-        };
-        (text, Some(qr))
-    }
-
-    fn render_text_column(&self, area: Rect, buf: &mut Buffer) {
-        let [hint, hint_more] = self.hint_lines(area.width);
-        let rows = [
-            Line::default(), // code slab padding, drawn by render_code_slab
-            Line::default(), // code
-            Line::default(), // code slab padding
-            hint,
-            hint_more, // usually blank: the gap above the stepper
-            self.stepper_line(area.width),
-            self.status_line(area.width),
-            self.offer_line(),
-            self.gauge_line(area.width),
-            self.stats_line(area.width),
-        ];
-        self.render_code_slab(area, buf);
-        for (row, line) in (0u16..).zip(rows.iter()).skip(3) {
-            if row >= area.height {
-                break;
+        for margin in [QR_MARGIN, 0] {
+            let column = qr_width + 2 * margin;
+            if inner.width < column + GAP + MIN_TEXT_WIDTH {
+                continue;
             }
-            buf.set_line(area.x, area.y + row, line, area.width);
+            let text = Rect {
+                width: inner.width - column - GAP,
+                ..inner
+            };
+            // Vertically centred in the column; the margin rows come out of the spare height.
+            let qr = Rect {
+                x: inner.right() - margin - qr_width,
+                y: inner.y + (inner.height - qr_height) / 2,
+                width: qr_width,
+                height: qr_height,
+            };
+            return (text, Some(qr));
         }
+        (inner, None)
     }
 
-    /// The code as a three-row slab of background colour (reverse video without colour). The
-    /// padding is spaces, so a triple-click copy picks up the code and nothing else.
-    fn render_code_slab(&self, area: Rect, buf: &mut Buffer) {
+    fn render_text_column(&self, layout: &LiveLayout, buf: &mut Buffer) {
+        let area = layout.text;
+        let [hint, hint_more] = self.hint_lines(area.width);
+        self.render_code_slab(layout, buf);
+        for &(slot, y) in &layout.rows {
+            let line = match slot {
+                Slot::Air | Slot::Slab(_) => continue,
+                Slot::Hint => hint.clone(),
+                Slot::HintMore => hint_more.clone(),
+                Slot::Stepper => self.stepper_line(area.width),
+                Slot::Status => self.status_line(area.width),
+                Slot::Offer => self.offer_line(),
+                Slot::Gauge => self.gauge_line(area.width),
+                Slot::Stats => self.stats_line(area.width),
+                Slot::Footer => self.footer_line(area.width),
+            };
+            buf.set_line(area.x, y, &line, area.width);
+        }
+        self.render_flash(layout, [&hint, &hint_more], buf);
+    }
+
+    /// The code with its padding (dropped when the column is too narrow for it), and its
+    /// width in cells, clamped to `width`.
+    fn slab_text(&self, width: u16) -> (String, u16) {
         /// Columns of slab either side of the code.
         const PAD: usize = 3;
-        let theme = self.theme;
-        let Some(code) = self.state.code.as_deref() else {
-            let waiting = Line::styled("waiting for a code…", theme.dim);
-            buf.set_line(area.x, area.y + 1, &waiting, area.width);
-            return;
-        };
-        let style = if self.state.key_confirmed {
-            theme.code_used
-        } else {
-            theme.code
-        };
-        let pad = if code.chars().count() + PAD * 2 <= usize::from(area.width) {
+        let code = self.state.code.as_deref().unwrap_or_default();
+        let pad = if code.chars().count() + PAD * 2 <= usize::from(width) {
             PAD
         } else {
             0
         };
         let text = format!("{}{code}{}", " ".repeat(pad), " ".repeat(pad));
-        let width = (text.chars().count() as u16).min(area.width);
-        for row in 0..3u16.min(area.height) {
-            let slab = Rect {
-                x: area.x,
-                y: area.y + row,
-                width,
-                height: 1,
-            };
-            buf.set_style(slab, style);
+        let cells = (text.chars().count() as u16).min(width);
+        (text, cells)
+    }
+
+    /// The code as a three-row slab of background colour (reverse video without colour). The
+    /// padding is spaces, so a triple-click copy picks up the code and nothing else.
+    fn render_code_slab(&self, layout: &LiveLayout, buf: &mut Buffer) {
+        let theme = self.theme;
+        let area = layout.text;
+        if self.state.code.is_none() {
+            if let Some(y) = layout.row(Slot::Slab(1)) {
+                let waiting = Line::styled("waiting for a code…", theme.dim);
+                buf.set_line(area.x, y, &waiting, area.width);
+            }
+            return;
         }
-        if area.height > 1 {
-            buf.set_string(area.x, area.y + 1, &text, style);
+        let style = if self.state.key_confirmed {
+            theme.code_used
+        } else {
+            theme.code
+        };
+        let (text, width) = self.slab_text(area.width);
+        for &(slot, y) in &layout.rows {
+            let Slot::Slab(index) = slot else { continue };
+            buf.set_style(Rect::new(area.x, y, width, 1), style);
+            if index == 1 {
+                buf.set_stringn(area.x, y, &text, usize::from(width), style);
+            }
         }
+    }
+
+    /// "copied ✓" for [`COPIED_FLASH`] after a copy: right of the code badge, or after the
+    /// command, or (when neither has room) on the copy-hint row.
+    fn render_flash(&self, layout: &LiveLayout, hints: [&Line<'_>; 2], buf: &mut Buffer) {
+        const FLASH: &str = "copied ✓";
+        let Some((target, at)) = self.state.copied else {
+            return;
+        };
+        if self.now.saturating_duration_since(at) >= COPIED_FLASH {
+            return;
+        }
+        let area = layout.text;
+        let flash_width = FLASH.chars().count() as u16;
+        let fits = |x: u16| x + flash_width <= area.right();
+        let spot = match target {
+            CopyTarget::Code => layout
+                .code
+                .and_then(|slab| Some((slab.right() + 2, layout.row(Slot::Slab(1))?))),
+            CopyTarget::Command => layout.command.map(|command| {
+                let last = usize::from(command.height - 1);
+                (
+                    area.x + hints[last].width() as u16 + 2,
+                    command.y + command.height - 1,
+                )
+            }),
+        };
+        if let Some((x, y)) = spot.filter(|&(x, _)| fits(x)) {
+            buf.set_string(x, y, FLASH, self.theme.ok);
+        } else if let Some(y) = layout.row(Slot::Footer) {
+            // No room beside it: the flash takes over the copy-hint row for its moment.
+            let blank = " ".repeat(usize::from(area.width));
+            buf.set_string(area.x, y, blank, Style::reset());
+            buf.set_string(area.x, y, FLASH, self.theme.ok);
+        }
+    }
+
+    /// `c copy code · y copy command · click to copy · shift-drag selects`, keeping what fits.
+    fn footer_line(&self, width: u16) -> Line<'static> {
+        let theme = self.theme;
+        let key = |key: &'static str, what: &'static str| {
+            vec![
+                Span::styled(key, theme.strong),
+                Span::styled(what, theme.dim),
+            ]
+        };
+        let mut segments = vec![key("c", " copy code"), key("y", " copy command")];
+        if self.state.mouse {
+            segments.push(vec![Span::styled("or click either", theme.dim)]);
+            segments.push(vec![Span::styled("shift-drag selects", theme.dim)]);
+        }
+        fit_segments(segments, Span::styled(" · ", theme.dim), width)
     }
 
     /// The two rows under the code: what the peer should type (sending, before they join),
@@ -773,10 +997,27 @@ pub fn qr_lines(code: &str) -> Option<Vec<String>> {
 
 fn render_qr(code: &str, area: Rect, buf: &mut Buffer, theme: &Theme) {
     let Some(lines) = qr_lines(code) else { return };
+    let half_last_row = qr_has_half_row(code);
     for (row, line) in (0u16..).zip(lines.iter()) {
         if row >= area.height {
             break;
         }
-        buf.set_string(area.x, area.y + row, line, theme.qr);
+        // With an odd number of module rows the last character row is `▀`: only its top half
+        // is QR. Its bottom half must be the terminal's own background, not the QR's paper,
+        // or a black bar shows under the quiet zone.
+        let last = usize::from(row) + 1 == lines.len();
+        let style = if last && half_last_row {
+            theme.qr_edge
+        } else {
+            theme.qr
+        };
+        buf.set_string(area.x, area.y + row, line, style);
     }
+}
+
+/// Whether the QR for `code` (quiet zone included) has an odd number of module rows, so its
+/// last character row is half QR, half terminal.
+fn qr_has_half_row(code: &str) -> bool {
+    QrCode::encode_text(&format!("wormhole-transfer:{code}"), QrCodeEcc::Medium)
+        .is_ok_and(|qr| (qr.size() + 2) % 2 == 1)
 }
