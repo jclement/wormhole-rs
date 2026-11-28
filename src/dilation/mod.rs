@@ -109,7 +109,8 @@ impl Default for DilationConfig {
 impl DilationConfig {
     /// Adds a relay given in the command-line syntax `tcp:host:port`.
     pub fn with_relay(mut self, url: &str) -> Result<Self, DilationError> {
-        let hint = parse_tcp_hint_string(url).map_err(|e| DilationError::Protocol(e.to_string()))?;
+        let hint =
+            parse_tcp_hint_string(url).map_err(|e| DilationError::Protocol(e.to_string()))?;
         self.relays.push(RelayHint { hints: vec![hint] });
         Ok(self)
     }
@@ -184,7 +185,8 @@ pub struct Dilated {
 /// [`DilationError::PeerCannotDilate`] (closing the mailbox) if the peer did not offer a
 /// version we speak.
 pub async fn dilate(wormhole: Wormhole, config: DilationConfig) -> Result<Dilated, DilationError> {
-    let Some(version) = messages::shared_version(DILATION_VERSIONS, wormhole.peer_wormhole_versions())
+    let Some(version) =
+        messages::shared_version(DILATION_VERSIONS, wormhole.peer_wormhole_versions())
     else {
         let _ = wormhole.close(Mood::Errory).await;
         return Err(DilationError::PeerCannotDilate);
@@ -202,7 +204,9 @@ impl Dilated {
             .await
             .map_err(|_| DilationError::Stopped("dilation task ended".into()))?;
         match &result.stopped {
-            Some(reason) if result.connections_made == 0 => Err(DilationError::Stopped(reason.clone())),
+            Some(reason) if result.connections_made == 0 => {
+                Err(DilationError::Stopped(reason.clone()))
+            }
             _ => Ok(()),
         }
     }
@@ -217,7 +221,9 @@ impl Dilated {
     /// connection, then returns at once: data written before the peer accepts is queued.
     pub async fn open(&self, subprotocol: &str) -> Result<Subchannel, DilationError> {
         if subprotocol.is_empty() {
-            return Err(DilationError::Protocol("subprotocol name must not be empty".into()));
+            return Err(DilationError::Protocol(
+                "subprotocol name must not be empty".into(),
+            ));
         }
         self.when_dilated().await?;
         self.request(|reply| Command::Open {

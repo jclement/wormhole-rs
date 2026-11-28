@@ -11,7 +11,7 @@ stdout is a terminal, plain lines when it is not).
 
 > **The wire protocol below is a summary.** The authority is upstream:
 > `docs/client-protocol.md`, `docs/server-protocol.md`, `docs/file-transfer-protocol.md`,
-> `docs/transit.md`, `docs/dilation-protocol.md` in magic-wormhole/magic-wormhole, and its
+> `docs/transit.md`, `docs/dilation-protocol.rst` in magic-wormhole/magic-wormhole, and its
 > `src/wormhole/` source. Where this file and upstream disagree, upstream wins: fix this file
 > in the same commit. Known-answer test vectors must be generated from the Python code, not
 > from this file.
@@ -43,6 +43,16 @@ src/
     handshake.rs    relay "please relay" line, sender/receiver handshake, go/nevermind
     records.rs      length-prefixed secretbox records with sequential nonces
     mod.rs          Transit: race connections, pick the winner, yield a RecordPipe
+  dilation/
+    mod.rs          dilate(), Dilated (open/listen/close/status), DilationConfig, errors
+    messages.rs     can-dilate negotiation; L1 please / connection-hints / reconnect(ing)
+    noise.rs        dilation key, Noise NNpsk0 handshake, chunked frame seal/open, framing
+    record.rs       KCM/PING/PONG/OPEN/DATA/CLOSE/ACK encoding
+    connection.rs   one L2 connection: relay line, prologues, Noise, KCM
+    connector.rs    one generation's race: listeners, hints, dialling
+    manager.rs      the background task: state machine, generations, keepalive, dispatch
+    reliable.rs     seqnum queue + replay, inbound high-water mark, send window
+    subchannel.rs   Subchannel (AsyncRead + AsyncWrite), SubchannelListener
   transfer/
     messages.rs     offer/answer/error JSON
     send.rs, receive.rs, zipdir.rs (directory zip/unzip with path-safety), ssh.rs
@@ -257,11 +267,96 @@ the CLI implements on the terminal and tests script. The CLI picks
 The TUI shows the code (large, copyable), connection state (mailbox → key → direct/relay
 transit), a progress gauge with throughput and ETA, and the verified sha256 at the end.
 
-## dilation (phase 2)
+## dilation — durable multiplexed connections
 
-After the v1 suite is green: implement `docs/dilation-protocol.md` (Noise_NNpsk0, L2/L3
-framing, generations, reconnection, subchannels) and test it against the Python library.
-wormhole-william does not support it.
+A library layer (no CLI feature yet) interoperable with Python's `w.dilate()`. Verified
+against upstream 0.25.0 `docs/dilation-protocol.rst` and `src/wormhole/_dilation/*`; where
+they disagree **the code wins** (it is what Python sends): the record tags start at
+KCM = 0 (the doc's "L3" table is off by one), OPEN carries the subprotocol name, the
+`please` message is `{"type": "please", "side", "use-version"}` (not `accepted-versions`),
+and there is **no control channel** any more (upstream removed it; scid 0 is just reserved).
+KATs in `tests/vectors/dilation.json` come from `tests/vectors/dilation_vectors.py`, which
+drives Python's real `_Framer`/`_Record` with pinned Noise ephemerals.
+
+**Layers** (upstream's numbering; one background task, `manager.rs`, owns all state and is
+driven by one `select!` over handle commands, the mailbox, and the current phase):
+
+- **Versions**: `dilation::enable(&mut WormholeConfig)` adds `"can-dilate": ["ged"]` and
+  `"dilation-abilities": [{"type": "direct-tcp-v1"}, {"type": "relay-v1"}]` at the top level
+  of the version message, beside `app_versions` (core's `wormhole_versions` hook). `dilate()`
+  picks the first of our versions the peer lists, else `PeerCannotDilate`.
+- **L1, mailbox**: `dilate-N` phases (core numbers them separately from app phases and
+  delivers them in order). Each side first sends `please` with its random 8-byte hex
+  dilation `side`; the **higher side leads** (byte-wise string compare, as Python). Then
+  `connection-hints` (Python's hint JSON; direct hints for our listeners plus our relays),
+  `reconnect` (leader only) and `reconnecting` (follower only). Unknown types and hints in
+  the wrong state are ignored, as upstream ignores them.
+- **L2, connections**: per generation a `Connector` binds fresh listeners (transit's
+  `Listeners`: IPv4 + IPv6-only sockets) and dials the peer's hints: direct at once, relays
+  2 s later if a direct hint was dialled (ours also wait when we listen). On each TCP
+  stream: relay only — `please relay <hex HKDF(dilation_key, "transit_relay_token")> for
+  side <dilation side>\n`, expect `ok\n`; then send `Magic-Wormhole Dilation Handshake v1
+  Leader\n\n` (or `Follower`), expect the other; then Noise
+  `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` with the leader as initiator, psk =
+  `dilation_key = HKDF-SHA256(PAKE key, info="dilation-v1", 32)`, no Noise prologue, no
+  handshake payloads. Frames are `u32 BE length || body`; after the handshake a body is one
+  record encrypted as consecutive Noise messages of ≤ 65535 bytes (65519 plaintext) with no
+  inner lengths. We refuse frames over 32 MiB before reading them (the protocol allows
+  4 GiB; Python never chunks a subchannel write, so a Python app writing >32 MiB in one call
+  would be refused — real apps write socket-sized chunks). Handshakes time out after 60 s.
+- **Selection**: the follower sends an empty KCM record right after its Noise reply. The
+  leader takes the **first** connection whose KCM decrypts (as Python does), sends its own
+  KCM on it, and drops the connector (closing every other attempt and listener). The
+  follower takes the connection on which the leader's KCM arrives.
+- **L3, the selected connection**: a reader task (records → bounded queue → manager) and a
+  writer task (in-order batches; within a batch only the last ACK is sent, since an ACK
+  retires everything up to its number). Keepalive: the **leader** pings on connect and
+  every `ping_interval` (30 s) and drops a connection that has delivered **no record** for
+  two intervals; PING is answered with PONG. (Python's leader re-pings on every PONG and
+  counts only PONGs; ours is the documented 30/60 s rule. Neither side sends unprovoked
+  PONGs: a Python leader prints "Weird: pong for ping that isn't outstanding" for them.)
+- **L4, reliability**: OPEN/DATA/CLOSE get per-direction u32 sequence numbers from 0 and
+  stay queued until ACKed; every new connection first replays the whole queue in order.
+  Every received OPEN/DATA/CLOSE is ACKed (even replays); one at or below the high-water
+  mark is not processed again. Sequence numbers do not wrap (2^32 records is an error, as
+  in Python).
+- **L5, subchannels**: `Dilated::open(name)` (after the first connection) allocates an id
+  (leader odd from 1, follower even from 2, step 2) and queues OPEN; the peer's OPEN goes
+  to `Dilated::listen(name)`'s `SubchannelListener`, or waits (≤ 256 across names) until a
+  listener for that name appears. A `Subchannel` is `AsyncRead + AsyncWrite` with
+  upstream's **half-close** semantics: `shutdown()`/drop sends CLOSE and reading continues;
+  the peer's CLOSE is EOF and writing may continue; the entry is gone when both CLOSEs have
+  crossed. Python's non-half-closeable protocols answer a CLOSE with CLOSE at once. DATA
+  for an unknown subchannel is dropped; a duplicate OPEN is ignored.
+- **Reconnection** (`manager.rs` header has the diagram): when the selected connection
+  dies (EOF, bad frame, write error, keepalive), the leader sends `reconnect` and waits
+  (Flushing) for `reconnecting`; the follower waits (Lonely) for `reconnect`, and on it
+  drops whatever it has — even a connection it believes alive — sends `reconnecting`, and
+  starts the next generation. Generations never overlap: no connection object survives
+  into the next generation (the spec's open TODO about stale cross-generation
+  connections cannot arise because the follower drops its connector before replying, and
+  the leader starts its new connector only after `reconnecting`). Subchannels never
+  notice, except as a pause. If the mailbox connection is lost, the current connection
+  carries on; the next reconnection then fails dilation.
+- **Flow control**: writes reserve room in a shared **send window** (4 MiB of unACKed DATA
+  across all subchannels) and wait when it is full, which also bounds the replay queue
+  through a disconnection (Python's queue is unbounded). Reads drain per-subchannel
+  buffers; when any buffer passes `receive_buffer` (1 MiB) the manager stops reading the
+  connection until it drains to half — upstream's "pause everything if any subchannel is
+  full". Consequence, as in Python: an unaccepted or unread subchannel stalls the others
+  (and the leader's keepalive, after two intervals).
+- **API**: `dilation::enable`, `dilation::dilate(wormhole, DilationConfig) -> Dilated`
+  (consumes the wormhole; later app messages are discarded), `Dilated::{when_dilated,
+  open, listen, status, close}`, `DilationConfig {relays, listen, advertise_addresses,
+  ping_interval, relay_delay, handshake_timeout, send_window, receive_buffer}`.
+  wormhole-william does not support dilation.
+- **Tests**: unit + proptest per layer, byte-exact Noise/handshake KATs both roles;
+  `tests/dilation_exchange.rs` (two Rust peers, mock mailbox, test relay): echo both ways,
+  60 concurrent subchannels, 24 MiB with tiny windows, connections killed three times
+  mid-stream from either role, relay-only, a frozen relay caught by the keepalive,
+  half-close, open-before-listen, close; `tests/dilation_interop_python.rs` (ignored; uvx)
+  against Python 0.25.0's `w.dilate()` in both roles, reconnects forced from either side,
+  and through Python's transit relay.
 
 ## Testing
 
@@ -297,8 +392,16 @@ wormhole-william does not support it.
    out (upstream's `ifconfig` scraping fails in slim containers) and without `unsafe` in our
    code; `socket2` was already in the tree via tokio and is needed for an IPv6-only listener
    (`IPV6_V6ONLY`).
+8. **`snow` for Dilation's Noise** (2026-11-27): `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s`
+   needs a Noise state machine; `snow` is the established pure-Rust implementation and,
+   with default features off, pulls in only RustCrypto `chacha20poly1305` and `blake2`
+   (curve25519-dalek is already here via spake2). Hand-rolling the handshake would save
+   one crate and add a security-critical state machine of our own. Python-generated KATs
+   pin the exact bytes.
 
 ## Known limitations
 
 - No Tor hints yet (`tor-tcp-v1` hints are parsed and ignored).
-- Dilation is phase 2.
+- Dilation is a library only: no CLI feature uses it yet. The deprecated control
+  channel, per-subchannel flow control and Tor hints are not implemented (upstream has
+  the first two only as TODOs).

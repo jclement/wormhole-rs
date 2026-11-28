@@ -147,7 +147,9 @@ impl Window {
     }
 
     fn lock(&self) -> MutexGuard<'_, WindowState> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -175,7 +177,8 @@ mod tests {
         .unwrap();
         out.push(|s| data(s, 10)).unwrap();
         out.push(|s| data(s, 20)).unwrap();
-        out.push(|seqnum| Record::Close { seqnum, scid: 1 }).unwrap();
+        out.push(|seqnum| Record::Close { seqnum, scid: 1 })
+            .unwrap();
         assert_eq!(out.ack(1), 10);
         assert_eq!(out.unacked().count(), 2);
         assert_eq!(out.ack(1), 0); // a repeated ACK is harmless

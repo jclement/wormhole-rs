@@ -134,7 +134,8 @@ where
         expect_exact(&mut read, theirs, "dilation prologue")
             .await
             .map_err(|e| DilationError::Handshake(e.to_string()))?;
-        let (sealer, opener) = noise_handshake(&mut read, &mut write, params, fixed_ephemeral).await?;
+        let (sealer, opener) =
+            noise_handshake(&mut read, &mut write, params, fixed_ephemeral).await?;
         let mut reader = RecordReader {
             stream: read,
             opener,
@@ -237,13 +238,19 @@ mod tests {
         python.write_all(&unhex(&steps[3]["bytes"])).await.unwrap();
         let mut conn = leader.await.unwrap().unwrap();
         conn.writer.send(&Record::Kcm).await.unwrap();
-        let expected: Vec<u8> = [0, 2, 4].iter().flat_map(|&i| unhex(&steps[i]["bytes"])).collect();
+        let expected: Vec<u8> = [0, 2, 4]
+            .iter()
+            .flat_map(|&i| unhex(&steps[i]["bytes"]))
+            .collect();
         let mut got = vec![0u8; expected.len()];
         python.read_exact(&mut got).await.unwrap();
         assert_eq!(got, expected);
         // And it decodes Python's later follower records.
         python.write_all(&unhex(&steps[10]["bytes"])).await.unwrap();
-        assert_eq!(conn.reader.next().await.unwrap(), Record::Pong([1, 2, 3, 4]));
+        assert_eq!(
+            conn.reader.next().await.unwrap(),
+            Record::Pong([1, 2, 3, 4])
+        );
     }
 
     /// Our follower, fed Python's leader bytes, writes exactly Python's follower bytes.
@@ -262,12 +269,18 @@ mod tests {
             python.write_all(&unhex(&steps[i]["bytes"])).await.unwrap();
         }
         let mut conn = follower.await.unwrap().unwrap();
-        let expected: Vec<u8> = [1, 3].iter().flat_map(|&i| unhex(&steps[i]["bytes"])).collect();
+        let expected: Vec<u8> = [1, 3]
+            .iter()
+            .flat_map(|&i| unhex(&steps[i]["bytes"]))
+            .collect();
         let mut got = vec![0u8; expected.len()];
         python.read_exact(&mut got).await.unwrap();
         assert_eq!(got, expected);
         python.write_all(&unhex(&steps[5]["bytes"])).await.unwrap();
-        assert_eq!(conn.reader.next().await.unwrap(), Record::Ping([1, 2, 3, 4]));
+        assert_eq!(
+            conn.reader.next().await.unwrap(),
+            Record::Ping([1, 2, 3, 4])
+        );
     }
 
     #[tokio::test]
@@ -282,7 +295,10 @@ mod tests {
         relay.read_exact(&mut got).await.unwrap();
         assert_eq!(got, expected);
         relay.write_all(b"bad handshake\n").await.unwrap();
-        assert!(matches!(task.await.unwrap(), Err(DilationError::Handshake(_))));
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(DilationError::Handshake(_))
+        ));
     }
 
     #[tokio::test]
@@ -291,13 +307,10 @@ mod tests {
         let (a, b) = duplex(1 << 16);
         let (pl, mut pf) = (params(Role::Leader, key), params(Role::Follower, key));
         pf.timeout = Duration::from_millis(300);
-        let (l, f) = tokio::join!(
-            establish(a, &pl, false, "a".into()),
-            async {
-                // The follower is "selected" only once the leader sends its KCM.
-                establish(b, &pf, false, "b".into()).await
-            }
-        );
+        let (l, f) = tokio::join!(establish(a, &pl, false, "a".into()), async {
+            // The follower is "selected" only once the leader sends its KCM.
+            establish(b, &pf, false, "b".into()).await
+        });
         // Without the leader's KCM the follower times out; the leader is viable.
         assert!(l.is_ok());
         assert!(f.is_err());
@@ -314,6 +327,9 @@ mod tests {
         let pl = params(Role::Leader, key);
         let task = tokio::spawn(async move { establish(a, &pl, false, "a".into()).await });
         b.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
-        assert!(matches!(task.await.unwrap(), Err(DilationError::Handshake(_))));
+        assert!(matches!(
+            task.await.unwrap(),
+            Err(DilationError::Handshake(_))
+        ));
     }
 }

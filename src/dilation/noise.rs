@@ -37,7 +37,8 @@ pub const MAX_FRAME_LEN: usize = 32 * 1024 * 1024;
 /// the Noise pre-shared key, and it also keys the relay token.
 pub fn dilation_key(wormhole: &Wormhole) -> [u8; 32] {
     let key = wormhole.derive_key("dilation-v1", 32);
-    key.try_into().expect("derive_key returns the requested length")
+    key.try_into()
+        .expect("derive_key returns the requested length")
 }
 
 /// A fresh Noise handshake for `role`. `fixed_ephemeral` pins the ephemeral private key
@@ -48,7 +49,9 @@ pub fn handshake(
     fixed_ephemeral: Option<&[u8; 32]>,
 ) -> Result<HandshakeState, DilationError> {
     let params = NOISE_PROTOCOL.parse().map_err(noise_error)?;
-    let mut builder = snow::Builder::new(params).psk(0, key).map_err(noise_error)?;
+    let mut builder = snow::Builder::new(params)
+        .psk(0, key)
+        .map_err(noise_error)?;
     if let Some(ephemeral) = fixed_ephemeral {
         builder = builder.fixed_ephemeral_key_for_testing_only(ephemeral);
     }
@@ -79,7 +82,8 @@ pub fn read_handshake(state: &mut HandshakeState, message: &[u8]) -> Result<(), 
 /// The two directions of an established Noise session, each with its own nonce counter, so
 /// the reading and writing halves of a connection can live in different tasks.
 pub fn split(state: HandshakeState) -> Result<(Sealer, Opener), DilationError> {
-    let transport = std::sync::Arc::new(state.into_stateless_transport_mode().map_err(noise_error)?);
+    let transport =
+        std::sync::Arc::new(state.into_stateless_transport_mode().map_err(noise_error)?);
     Ok((
         Sealer {
             transport: transport.clone(),
@@ -243,7 +247,8 @@ mod tests {
         let key = key32(&v["dilation_key"]);
         let steps = v["connection"].as_array().unwrap();
         let bytes = |i: usize| unhex(&steps[i]["bytes"]);
-        let mut leader = handshake(Role::Leader, &key, Some(&key32(&v["leader_ephemeral"]))).unwrap();
+        let mut leader =
+            handshake(Role::Leader, &key, Some(&key32(&v["leader_ephemeral"]))).unwrap();
         let mut follower =
             handshake(Role::Follower, &key, Some(&key32(&v["follower_ephemeral"]))).unwrap();
         assert_eq!(bytes(0), PROLOGUE_LEADER);
@@ -254,7 +259,9 @@ mod tests {
         read_handshake(&mut follower, &msg1).unwrap();
         let msg2 = write_handshake(&mut follower).unwrap();
         let (mut f_seal, mut f_open) = split(follower).unwrap();
-        let kcm = f_seal.seal(&crate::dilation::record::Record::Kcm.encode()).unwrap();
+        let kcm = f_seal
+            .seal(&crate::dilation::record::Record::Kcm.encode())
+            .unwrap();
         assert_eq!(frames(&bytes(3)), vec![msg2.clone(), kcm.clone()]);
         read_handshake(&mut leader, &msg2).unwrap();
         let (mut l_seal, mut l_open) = split(leader).unwrap();
@@ -268,10 +275,18 @@ mod tests {
                 _ => (&mut f_seal, &mut l_open),
             };
             let plaintext = open.open(&body).unwrap();
-            assert_eq!(seal.seal(&plaintext).unwrap(), body, "step {}", step["what"]);
+            assert_eq!(
+                seal.seal(&plaintext).unwrap(),
+                body,
+                "step {}",
+                step["what"]
+            );
             if let Some(len) = step["payload_len"].as_u64() {
                 assert_eq!(plaintext.len(), len as usize + 9);
-                assert!(body.len() > NOISE_MAX_CIPHERTEXT, "big record spans Noise messages");
+                assert!(
+                    body.len() > NOISE_MAX_CIPHERTEXT,
+                    "big record spans Noise messages"
+                );
             }
         }
     }
@@ -293,7 +308,13 @@ mod tests {
         read_handshake(&mut leader, &write_handshake(&mut follower).unwrap()).unwrap();
         let (mut seal, _) = split(leader).unwrap();
         let (_, mut open) = split(follower).unwrap();
-        for len in [0, 1, NOISE_MAX_PAYLOAD, NOISE_MAX_PAYLOAD + 1, 3 * NOISE_MAX_PAYLOAD] {
+        for len in [
+            0,
+            1,
+            NOISE_MAX_PAYLOAD,
+            NOISE_MAX_PAYLOAD + 1,
+            3 * NOISE_MAX_PAYLOAD,
+        ] {
             let plaintext = vec![0xab; len];
             let frame = seal.seal(&plaintext).unwrap();
             let pieces = len.div_ceil(NOISE_MAX_PAYLOAD).max(1);

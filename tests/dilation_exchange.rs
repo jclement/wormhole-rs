@@ -47,7 +47,9 @@ async fn dilated_pair(a: DilationConfig, b: DilationConfig) -> (MockMailbox, Dil
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(PROMPT, future).await.expect("timed out")
+    tokio::time::timeout(PROMPT, future)
+        .await
+        .expect("timed out")
 }
 
 /// Accepts every `name` subchannel on `peer` and echoes it back until EOF, then closes.
@@ -78,11 +80,16 @@ async fn round_trip(channel: Subchannel, data: Vec<u8>) -> Vec<u8> {
 }
 
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
-    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
 }
 
 fn role(peer: &Dilated) -> Role {
-    peer.status().borrow().role.expect("role known once dilated")
+    peer.status()
+        .borrow()
+        .role
+        .expect("role known once dilated")
 }
 
 #[tokio::test]
@@ -117,7 +124,10 @@ async fn many_subchannels_at_once() {
     let mut tasks = Vec::new();
     for i in 0..60u8 {
         let channel = a.open("echo").await.unwrap();
-        tasks.push(tokio::spawn(round_trip(channel, pattern(10_000 + i as usize * 997, i))));
+        tasks.push(tokio::spawn(round_trip(
+            channel,
+            pattern(10_000 + i as usize * 997, i),
+        )));
     }
     for (i, task) in tasks.into_iter().enumerate() {
         let back = within(task).await.unwrap();
@@ -192,7 +202,11 @@ async fn survive_kills(kill_from_leader: bool) {
     };
     let (_server, a, b) = dilated_pair(small.clone(), small).await;
     serve_echo(&b, "echo").await;
-    let killer = if (role(&a) == Role::Leader) == kill_from_leader { &a } else { &b };
+    let killer = if (role(&a) == Role::Leader) == kill_from_leader {
+        &a
+    } else {
+        &b
+    };
     let data = pattern(12 * 1024 * 1024, 3);
     let channel = a.open("echo").await.unwrap();
     let transfer = tokio::spawn(paced_round_trip(channel, data.clone()));
@@ -205,7 +219,10 @@ async fn survive_kills(kill_from_leader: bool) {
             .await
             .unwrap();
     }
-    assert!(!transfer.is_finished(), "the transfer must outlast the kills");
+    assert!(
+        !transfer.is_finished(),
+        "the transfer must outlast the kills"
+    );
     let back = within(transfer).await.unwrap();
     assert_eq!(back.len(), data.len());
     assert!(back == data, "echoed bytes differ after reconnections");
@@ -238,7 +255,11 @@ async fn relay_only_connection() {
     assert!(connection.starts_with("->relay:"), "{connection}");
     assert!(relay.pairs() >= 1);
     serve_echo(&b, "echo").await;
-    let back = within(round_trip(a.open("echo").await.unwrap(), pattern(300_000, 1))).await;
+    let back = within(round_trip(
+        a.open("echo").await.unwrap(),
+        pattern(300_000, 1),
+    ))
+    .await;
     assert_eq!(back, pattern(300_000, 1));
 }
 
@@ -249,7 +270,10 @@ async fn half_close_lets_the_other_side_answer() {
     let mut asker = a.open("ask").await.unwrap();
     asker.write_all(b"question").await.unwrap();
     asker.shutdown().await.unwrap();
-    assert!(asker.write_all(b"more").await.is_err(), "no writes after shutdown");
+    assert!(
+        asker.write_all(b"more").await.is_err(),
+        "no writes after shutdown"
+    );
     let mut answerer = within(listener.accept()).await.unwrap();
     let mut question = Vec::new();
     within(answerer.read_to_end(&mut question)).await.unwrap();
@@ -265,7 +289,10 @@ async fn half_close_lets_the_other_side_answer() {
 async fn opens_before_listen_wait_for_the_listener() {
     let (_server, a, b) = dilated_pair(config(), config()).await;
     let mut early = a.open("later").await.unwrap();
-    early.write_all(b"queued before anyone listened").await.unwrap();
+    early
+        .write_all(b"queued before anyone listened")
+        .await
+        .unwrap();
     early.shutdown().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     let mut listener = b.listen("later").await.unwrap();
@@ -300,7 +327,6 @@ async fn close_fails_outstanding_subchannels() {
     assert!(channel.write_all(b"late").await.is_err());
 }
 
-
 /// A minimal transit relay whose existing pairs can be frozen: bytes stop flowing but the
 /// sockets stay open, like a NAT that silently dropped its mapping. Only the leader's
 /// keepalive can notice that.
@@ -321,9 +347,10 @@ impl FreezableRelay {
         let pairs = Arc::new(AtomicUsize::new(0));
         let (frozen, count) = (frozen_below.clone(), pairs.clone());
         tokio::spawn(async move {
-            let waiting = Arc::new(tokio::sync::Mutex::new(
-                std::collections::HashMap::<String, (tokio::net::TcpStream, String)>::new(),
-            ));
+            let waiting = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::<
+                String,
+                (tokio::net::TcpStream, String),
+            >::new()));
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let (waiting, frozen, count) = (waiting.clone(), frozen.clone(), count.clone());
@@ -351,7 +378,11 @@ impl FreezableRelay {
                 });
             }
         });
-        FreezableRelay { url, frozen_below, pairs }
+        FreezableRelay {
+            url,
+            frozen_below,
+            pairs,
+        }
     }
 
     fn freeze_existing(&self) {

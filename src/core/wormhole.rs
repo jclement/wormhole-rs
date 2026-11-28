@@ -451,9 +451,11 @@ impl Wormhole {
         self.check_usable()?;
         loop {
             if let Some(plaintext) = self.inbox.pop_next() {
-                return serde_json::from_slice(&plaintext).map(Incoming::App).map_err(|err| {
-                    WormholeError::Protocol(format!("peer message is not JSON: {err}"))
-                });
+                return serde_json::from_slice(&plaintext)
+                    .map(Incoming::App)
+                    .map_err(|err| {
+                        WormholeError::Protocol(format!("peer message is not JSON: {err}"))
+                    });
             }
             if dilate && let Some(plaintext) = self.inbox.pop_next_dilate() {
                 return Ok(Incoming::Dilate(plaintext));
@@ -803,7 +805,15 @@ mod tests {
     fn dilate_phases_are_a_separate_ordered_stream() {
         let key = [3u8; 32];
         let mut inbox = Inbox::default();
-        for phase in ["dilate-1", "0", "dilate-0", "dilate-1", "dilate-01", "1", "dilate-2"] {
+        for phase in [
+            "dilate-1",
+            "0",
+            "dilate-0",
+            "dilate-1",
+            "dilate-01",
+            "1",
+            "dilate-2",
+        ] {
             inbox
                 .absorb(&key, sealed(&key, "aa", phase, phase.as_bytes()))
                 .unwrap();

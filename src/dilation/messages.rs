@@ -191,7 +191,10 @@ mod tests {
             );
         }
         assert_eq!(shared_version(&["ged"], &json!({})), None);
-        assert_eq!(shared_version(&["ged"], &json!({"can-dilate": "ged"})), None);
+        assert_eq!(
+            shared_version(&["ged"], &json!({"can-dilate": "ged"})),
+            None
+        );
     }
 
     #[test]
@@ -222,7 +225,12 @@ mod tests {
 
     #[test]
     fn malformed_messages_and_hints() {
-        for bad in [&b"nope"[..], b"{}", br#"{"type": 3}"#, br#"{"type": "please"}"#] {
+        for bad in [
+            &b"nope"[..],
+            b"{}",
+            br#"{"type": 3}"#,
+            br#"{"type": "please"}"#,
+        ] {
             assert!(L1Message::parse(bad).is_err(), "{bad:?}");
         }
         let message = br#"{"type": "connection-hints", "hints": [

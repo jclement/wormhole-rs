@@ -166,8 +166,13 @@ impl fmt::Debug for Record {
                 seqnum,
                 scid,
                 subprotocol,
-            } => write!(f, "Open {{ seqnum: {seqnum}, scid: {scid}, {subprotocol:?} }}"),
-            Record::Close { seqnum, scid } => write!(f, "Close {{ seqnum: {seqnum}, scid: {scid} }}"),
+            } => write!(
+                f,
+                "Open {{ seqnum: {seqnum}, scid: {scid}, {subprotocol:?} }}"
+            ),
+            Record::Close { seqnum, scid } => {
+                write!(f, "Close {{ seqnum: {seqnum}, scid: {scid} }}")
+            }
             Record::Ack { seqnum } => write!(f, "Ack({seqnum})"),
         }
     }
@@ -206,7 +211,12 @@ mod tests {
     fn from_vector(case: &Value) -> Record {
         let f = &case["fields"];
         let num = |k: &str| f[k].as_u64().unwrap() as u32;
-        let id = |k: &str| -> [u8; 4] { hex::decode(f[k].as_str().unwrap()).unwrap().try_into().unwrap() };
+        let id = |k: &str| -> [u8; 4] {
+            hex::decode(f[k].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
         match case["type"].as_str().unwrap() {
             "KCM" => Record::Kcm,
             "Ping" => Record::Ping(id("ping_id")),
@@ -275,7 +285,11 @@ mod tests {
                     subprotocol,
                 }
             }),
-            (any::<u32>(), any::<u32>(), proptest::collection::vec(any::<u8>(), 0..300))
+            (
+                any::<u32>(),
+                any::<u32>(),
+                proptest::collection::vec(any::<u8>(), 0..300)
+            )
                 .prop_map(|(seqnum, scid, data)| Record::Data { seqnum, scid, data }),
             (any::<u32>(), any::<u32>()).prop_map(|(seqnum, scid)| Record::Close { seqnum, scid }),
             any::<u32>().prop_map(|seqnum| Record::Ack { seqnum }),

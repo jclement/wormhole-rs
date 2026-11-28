@@ -83,9 +83,19 @@ struct PythonPeer {
 
 impl PythonPeer {
     fn start(mailbox_url: &str, extra: &[String]) -> PythonPeer {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/dilation_interop.py");
+        let script = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/dilation_interop.py"
+        );
         let mut child = Command::new("uvx")
-            .args(["--with", PYTHON_DILATE, "--from", PYTHON_WORMHOLE, "python", script])
+            .args([
+                "--with",
+                PYTHON_DILATE,
+                "--from",
+                PYTHON_WORMHOLE,
+                "python",
+                script,
+            ])
             .args(["--relay-url", mailbox_url])
             .args(extra)
             .stdin(Stdio::piped())
@@ -136,7 +146,9 @@ fn pattern(n: usize) -> Vec<u8> {
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(PROMPT, future).await.expect("timed out")
+    tokio::time::timeout(PROMPT, future)
+        .await
+        .expect("timed out")
 }
 
 /// Echoes every `echo` subchannel Python opens.
@@ -155,7 +167,11 @@ async fn serve_echo(dilated: &Dilated) {
 
 /// Writes `data` in paced chunks to Python's echo; returns what came back. Python's echo
 /// protocol is not half-closeable, so we read until we have everything, then close.
-async fn echo_through_python(channel: Subchannel, data: &[u8], on_progress: impl Fn(usize)) -> Vec<u8> {
+async fn echo_through_python(
+    channel: Subchannel,
+    data: &[u8],
+    on_progress: impl Fn(usize),
+) -> Vec<u8> {
     let (mut read, mut write) = tokio::io::split(channel);
     let to_send = data.to_vec();
     let writer = tokio::spawn(async move {
@@ -188,7 +204,11 @@ struct Scenario {
 }
 
 async fn run(scenario: Scenario) {
-    let (_mailbox, port) = start_twistd("magic-wormhole-mailbox-server", "wormhole-mailbox", "--port");
+    let (_mailbox, port) = start_twistd(
+        "magic-wormhole-mailbox-server",
+        "wormhole-mailbox",
+        "--port",
+    );
     let url = format!("ws://127.0.0.1:{port}/v1");
     let payload = 2 * 1024 * 1024;
     let mut args = vec!["--payload".to_owned(), payload.to_string()];
@@ -207,18 +227,29 @@ async fn run(scenario: Scenario) {
     serve_echo(&dilated).await;
     within(dilated.when_dilated()).await.unwrap();
     python.expect("DILATED").await;
-    let expected_role = if scenario.side == LEADER_SIDE { Role::Leader } else { Role::Follower };
+    let expected_role = if scenario.side == LEADER_SIDE {
+        Role::Leader
+    } else {
+        Role::Follower
+    };
     assert_eq!(dilated.status().borrow().role, Some(expected_role));
     let connection = dilated.status().borrow().connection.clone().unwrap();
     println!("rust: connected via {connection}");
-    assert_eq!(connection.contains("relay"), scenario.expect_relay, "{connection}");
+    assert_eq!(
+        connection.contains("relay"),
+        scenario.expect_relay,
+        "{connection}"
+    );
 
     // Our subchannel to Python's echo, optionally killing the connection mid-stream.
     let data = pattern(3 * 1024 * 1024 + 17);
     let channel = within(dilated.open("echo")).await.unwrap();
     let killed = std::sync::atomic::AtomicBool::new(false);
     let back = within(echo_through_python(channel, &data, |received| {
-        if scenario.kill_at > 0 && received >= scenario.kill_at && !killed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if scenario.kill_at > 0
+            && received >= scenario.kill_at
+            && !killed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             println!("rust: killing the connection at {received} bytes");
             dilated.kill_connection_for_tests();
         }
@@ -232,7 +263,10 @@ async fn run(scenario: Scenario) {
     let status = dilated.status().borrow().clone();
     println!("rust: final status {status:?}");
     if scenario.kill_at > 0 || args.iter().any(|a| a == "--kill-at") {
-        assert!(status.connections_made >= 2, "expected a reconnection: {status:?}");
+        assert!(
+            status.connections_made >= 2,
+            "expected a reconnection: {status:?}"
+        );
     }
     python.quit();
     within(dilated.close()).await.unwrap();
@@ -298,7 +332,11 @@ async fn python_interop_through_python_relay() {
     .unwrap();
     run(Scenario {
         side: LEADER_SIDE,
-        python_args: vec!["--no-listen".into(), "--transit-relay".into(), relay.clone()],
+        python_args: vec![
+            "--no-listen".into(),
+            "--transit-relay".into(),
+            relay.clone(),
+        ],
         dilation,
         kill_at: 1024 * 1024,
         expect_relay: true,

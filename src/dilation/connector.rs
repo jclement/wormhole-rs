@@ -57,7 +57,10 @@ pub struct Connector {
 impl Connector {
     /// Starts a generation: binds listeners (when listening), dials our own relays, and
     /// returns the hints to publish in a `connection-hints` message.
-    pub fn start(params: Params, settings: Settings) -> Result<(Connector, Vec<Hint>), DilationError> {
+    pub fn start(
+        params: Params,
+        settings: Settings,
+    ) -> Result<(Connector, Vec<Hint>), DilationError> {
         let mut hints = Vec::new();
         let listeners = if settings.listen {
             let listeners = Listeners::bind(0).map_err(|e| DilationError::Io(e.to_string()))?;
@@ -230,7 +233,11 @@ mod tests {
         Params {
             role,
             key: [3; 32],
-            side: if role == Role::Leader { "f".repeat(16) } else { "0".repeat(16) },
+            side: if role == Role::Leader {
+                "f".repeat(16)
+            } else {
+                "0".repeat(16)
+            },
             timeout: Duration::from_secs(5),
         }
     }
@@ -246,7 +253,8 @@ mod tests {
 
     #[tokio::test]
     async fn leader_and_follower_find_each_other_directly() {
-        let (mut leader, leader_hints) = Connector::start(params(Role::Leader), settings(true)).unwrap();
+        let (mut leader, leader_hints) =
+            Connector::start(params(Role::Leader), settings(true)).unwrap();
         let (mut follower, follower_hints) =
             Connector::start(params(Role::Follower), settings(true)).unwrap();
         assert_eq!(leader_hints.len(), 1);
@@ -258,12 +266,11 @@ mod tests {
             chosen.writer.send(&Record::Ping([5; 4])).await.unwrap();
             chosen
         };
-        let (_chosen, mut selected) =
-            tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(leader_side, follower.next_candidate())
-            })
-            .await
-            .unwrap();
+        let (_chosen, mut selected) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(leader_side, follower.next_candidate())
+        })
+        .await
+        .unwrap();
         assert_eq!(selected.reader.next().await.unwrap(), Record::Ping([5; 4]));
     }
 

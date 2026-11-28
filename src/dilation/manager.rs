@@ -75,7 +75,10 @@ pub fn spawn(
     wormhole: Wormhole,
     config: DilationConfig,
     version: String,
-) -> (mpsc::UnboundedSender<Command>, watch::Receiver<DilationStatus>) {
+) -> (
+    mpsc::UnboundedSender<Command>,
+    watch::Receiver<DilationStatus>,
+) {
     let (commands_tx, commands) = mpsc::unbounded_channel();
     let (status, status_rx) = watch::channel(DilationStatus::default());
     let key = super::noise::dilation_key(&wormhole);
@@ -271,12 +274,18 @@ impl Manager {
         }
     }
 
-    fn choose_role(&mut self, their_side: &str, use_version: Option<String>) -> Result<(), DilationError> {
+    fn choose_role(
+        &mut self,
+        their_side: &str,
+        use_version: Option<String>,
+    ) -> Result<(), DilationError> {
         let role = match self.my_side.as_str().cmp(their_side) {
             std::cmp::Ordering::Greater => Role::Leader,
             std::cmp::Ordering::Less => Role::Follower,
             std::cmp::Ordering::Equal => {
-                return Err(DilationError::Protocol("peer used our side (reflection?)".into()));
+                return Err(DilationError::Protocol(
+                    "peer used our side (reflection?)".into(),
+                ));
             }
         };
         // The leader's choice wins; a follower that cannot speak it must give up.
@@ -298,7 +307,9 @@ impl Manager {
     /// Starts a new connection generation: a fresh connector, and our hints for it.
     async fn start_generation(&mut self) -> Result<(), DilationError> {
         self.require_mailbox()?;
-        let role = self.role.ok_or_else(|| DilationError::Protocol("no role yet".into()))?;
+        let role = self
+            .role
+            .ok_or_else(|| DilationError::Protocol("no role yet".into()))?;
         let params = Params {
             role,
             key: self.key,
@@ -343,7 +354,8 @@ impl Manager {
             PhaseEvent::Candidate(connection) => self.select(connection).await,
             PhaseEvent::Record(record) => self.on_record(record),
             PhaseEvent::Lost(err) => {
-                self.status.send_modify(|s| s.last_loss = Some(err.to_string()));
+                self.status
+                    .send_modify(|s| s.last_loss = Some(err.to_string()));
                 self.connection_lost().await
             }
             PhaseEvent::PingDue => self.ping_due().await,
@@ -478,7 +490,13 @@ impl Manager {
 
     fn handle(&self, scid: u32, subprotocol: String, shared: Arc<Shared>) -> Option<Subchannel> {
         let commands = self.weak_commands.upgrade()?;
-        Some(Subchannel::new(scid, subprotocol, shared, Arc::clone(&self.window), commands))
+        Some(Subchannel::new(
+            scid,
+            subprotocol,
+            shared,
+            Arc::clone(&self.window),
+            commands,
+        ))
     }
 
     fn local_open(&mut self, subprotocol: String) -> Result<Subchannel, DilationError> {
@@ -503,7 +521,11 @@ impl Manager {
     }
 
     fn listen(&mut self, subprotocol: String) -> Result<SubchannelListener, DilationError> {
-        if self.listeners.get(&subprotocol).is_some_and(|tx| !tx.is_closed()) {
+        if self
+            .listeners
+            .get(&subprotocol)
+            .is_some_and(|tx| !tx.is_closed())
+        {
             return Err(DilationError::AlreadyListening(subprotocol));
         }
         let keepalive = self
@@ -556,7 +578,10 @@ impl Manager {
         }
         self.subchannels
             .insert(scid, Entry::new(Shared::new(self.config.receive_buffer)));
-        let listening = self.listeners.get(&subprotocol).is_some_and(|tx| !tx.is_closed());
+        let listening = self
+            .listeners
+            .get(&subprotocol)
+            .is_some_and(|tx| !tx.is_closed());
         if listening {
             self.deliver(scid, subprotocol);
             return;
@@ -566,7 +591,10 @@ impl Manager {
             let _ = self.local_close(scid); // refuse: CLOSE right back
             return;
         }
-        self.pending_opens.entry(subprotocol).or_default().push_back(scid);
+        self.pending_opens
+            .entry(subprotocol)
+            .or_default()
+            .push_back(scid);
     }
 
     /// Hands an inbound subchannel to its listener (whose existence the caller checked).
@@ -613,7 +641,12 @@ impl Manager {
 
     async fn shutdown(mut self, outcome: Outcome) {
         let (reason, mood, reply, result) = match outcome {
-            Outcome::Stop(reply) => ("dilation was closed".to_owned(), Mood::Happy, Some(reply), Ok(())),
+            Outcome::Stop(reply) => (
+                "dilation was closed".to_owned(),
+                Mood::Happy,
+                Some(reply),
+                Ok(()),
+            ),
             Outcome::Abandoned => ("dilation was closed".to_owned(), Mood::Happy, None, Ok(())),
             Outcome::Failed(err) => (err.to_string(), Mood::Errory, None, Err(err)),
         };
@@ -699,7 +732,10 @@ impl Active {
 }
 
 /// Reader task: decrypted records to the manager, then the error that ended the connection.
-async fn read_records(mut reader: RecordReader, events: mpsc::Sender<Result<Record, DilationError>>) {
+async fn read_records(
+    mut reader: RecordReader,
+    events: mpsc::Sender<Result<Record, DilationError>>,
+) {
     loop {
         let next = reader.next().await;
         let failed = next.is_err();
@@ -718,7 +754,9 @@ async fn write_records(
 ) {
     let mut batch = Vec::with_capacity(WRITE_BATCH);
     while records.recv_many(&mut batch, WRITE_BATCH).await > 0 {
-        let last_ack = batch.iter().rposition(|r| matches!(**r, Record::Ack { .. }));
+        let last_ack = batch
+            .iter()
+            .rposition(|r| matches!(**r, Record::Ack { .. }));
         let mut result = Ok(());
         for (i, record) in batch.drain(..).enumerate() {
             if matches!(*record, Record::Ack { .. }) && Some(i) != last_ack {
