@@ -33,6 +33,15 @@ pub const TOR_TCP_V1: &str = "tor-tcp-v1";
 /// DNS names are at most 253 characters; anything longer in a peer hint is garbage.
 const MAX_HOSTNAME_LEN: usize = 253;
 
+/// Most routes kept for one relay hint. A relay is one server; Python advertises one or two
+/// routes to it (an IPv4 and maybe an IPv6 name). The rest of a longer list is dropped while
+/// parsing, before it is retained anywhere (finding r2#6).
+pub const MAX_RELAY_ROUTES: usize = 16;
+
+/// Most routes (direct hints plus nested relay routes) kept from one `transit` message.
+/// Python sends a handful; the connect race dials at most 32 direct and 8 relay routes.
+pub const MAX_MESSAGE_ROUTES: usize = 256;
+
 // ---- Hint types ----
 
 /// One way to open a TCP connection: a `direct-tcp-v1` (or `tor-tcp-v1`) hint.
@@ -143,16 +152,82 @@ fn parse_tcp_hint(object: &Map<String, Value>) -> Option<DirectHint> {
 /// Parses a `relay-v1` hint. Only nested `direct-tcp-v1` routes are kept: a Tor route to a
 /// relay is as unusable to us as any other Tor hint. A relay with no usable route is dropped,
 /// as Python's `add_connection_hints` does.
+/// At most [`MAX_RELAY_ROUTES`] distinct routes are kept.
 fn parse_relay_hint(object: &Map<String, Value>) -> Option<RelayHint> {
     let nested = object.get("hints").and_then(Value::as_array)?;
-    let hints: Vec<DirectHint> = nested
+    let mut hints: Vec<DirectHint> = Vec::new();
+    let routes = nested
         .iter()
         .filter_map(|value| match Hint::from_json(value)? {
             Hint::Direct(hint) => Some(hint),
             _ => None,
-        })
-        .collect();
+        });
+    for route in routes {
+        if hints.len() == MAX_RELAY_ROUTES {
+            break;
+        }
+        if !hints.contains(&route) {
+            hints.push(route);
+        }
+    }
     (!hints.is_empty()).then_some(RelayHint { hints })
+}
+
+impl Hint {
+    /// How many connection routes this hint holds: one for a direct or Tor hint, one per
+    /// nested route for a relay. Bounds count routes, since a single relay hint can carry
+    /// many (finding r2#6).
+    pub fn route_count(&self) -> usize {
+        match self {
+            Hint::Relay(relay) => relay.hints.len(),
+            Hint::Direct(_) | Hint::Tor(_) => 1,
+        }
+    }
+}
+
+/// Appends `more` to `held` without exceeding `max_routes` routes in total (see
+/// [`Hint::route_count`]) and without storing a route twice: a direct or Tor hint already
+/// held is skipped, and a relay keeps only routes no held relay has. A relay that does not
+/// fit is cut to the room left. Stops consuming `more` once full, so a lazily parsed list is
+/// never walked further than useful. With hostnames ≤ 253 bytes this bounds bytes too.
+pub fn extend_bounded(
+    held: &mut Vec<Hint>,
+    more: impl IntoIterator<Item = Hint>,
+    max_routes: usize,
+) {
+    let mut total: usize = held.iter().map(Hint::route_count).sum();
+    for hint in more {
+        let room = max_routes.saturating_sub(total);
+        if room == 0 {
+            break;
+        }
+        let hint = match hint {
+            Hint::Relay(relay) => {
+                let fresh: Vec<DirectHint> = relay
+                    .hints
+                    .into_iter()
+                    .filter(|route| !held_relay_route(held, route))
+                    .take(room)
+                    .collect();
+                if fresh.is_empty() {
+                    continue;
+                }
+                Hint::Relay(RelayHint { hints: fresh })
+            }
+            other if held.contains(&other) => continue,
+            other => other,
+        };
+        total += hint.route_count();
+        held.push(hint);
+    }
+}
+
+/// Whether any relay hint in `held` already has `route`.
+fn held_relay_route(held: &[Hint], route: &DirectHint) -> bool {
+    held.iter().any(|hint| match hint {
+        Hint::Relay(relay) => relay.hints.contains(route),
+        _ => false,
+    })
 }
 
 /// A hostname we are willing to hand to the resolver: non-empty, DNS-sized, printable ASCII
@@ -226,7 +301,9 @@ impl<'de> Deserialize<'de> for TransitMessage {
             .iter()
             .filter_map(|a| a.get("type")?.as_str().map(str::to_owned))
             .collect();
-        let hints = raw.hints.iter().filter_map(Hint::from_json).collect();
+        let mut hints = Vec::new();
+        let parsed = raw.hints.iter().filter_map(Hint::from_json);
+        extend_bounded(&mut hints, parsed, MAX_MESSAGE_ROUTES);
         Ok(TransitMessage { abilities, hints })
     }
 }
@@ -519,5 +596,32 @@ mod tests {
         fn message_decoder_never_panics(json in "\\PC{0,256}") {
             let _ = serde_json::from_str::<TransitMessage>(&json);
         }
+    }
+
+    /// Finding r2#6: one relay hint's nested routes are bounded while parsing, and repeated
+    /// routes are kept once.
+    #[test]
+    fn nested_relay_routes_are_bounded_while_parsing() {
+        let mut routes: Vec<Value> = (1..=5000)
+            .map(|port| json!({"type": "direct-tcp-v1", "hostname": "relay.example", "port": port}))
+            .collect();
+        let Some(Hint::Relay(relay)) =
+            Hint::from_json(&json!({"type": "relay-v1", "hints": routes.clone()}))
+        else {
+            panic!("relay hint dropped");
+        };
+        assert!(
+            relay.hints.len() <= MAX_RELAY_ROUTES,
+            "{} routes kept",
+            relay.hints.len()
+        );
+        routes.truncate(1);
+        routes.push(routes[0].clone());
+        let Some(Hint::Relay(relay)) =
+            Hint::from_json(&json!({"type": "relay-v1", "hints": routes}))
+        else {
+            panic!("relay hint dropped");
+        };
+        assert_eq!(relay.hints.len(), 1, "a repeated route is kept once");
     }
 }

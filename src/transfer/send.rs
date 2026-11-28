@@ -27,13 +27,16 @@ use super::{
     ask, cancelled_or, close_with, establish, hex_lower, report_welcome, transit_event,
 };
 use crate::core::Wormhole;
+use crate::transit::hints::extend_bounded;
 use crate::transit::{RecordPipe, Transit, TransitKey, TransitMessage, TransitRole};
 use crate::ui::{Direction, Event, OfferKind};
 
-/// Most transit hints kept across all of the receiver's `transit` messages (finding 2). One
-/// message is bounded by the wormhole's budgets, but a peer may send many; the connect race
-/// dials at most 32 direct and 8 relay hints anyway, so the rest would only cost memory.
-const MAX_PEER_HINTS: usize = 256;
+/// Most transit routes (direct hints plus nested relay routes) kept across all of the
+/// receiver's `transit` messages (findings 2 and r2#6). One message is bounded by the
+/// wormhole's budgets, but a peer may send many, and one relay hint may nest many routes; the
+/// connect race dials at most 32 direct and 8 relay routes anyway, so the rest would only
+/// cost memory.
+const MAX_PEER_ROUTES: usize = 256;
 
 /// What to send.
 #[derive(Debug, Clone)]
@@ -337,11 +340,11 @@ async fn await_answer(
 }
 
 /// Folds another `transit` message into what we have: its abilities replace ours (Python keeps
-/// the latest), its hints are appended up to [`MAX_PEER_HINTS`] and the excess dropped.
+/// the latest), its new routes are appended up to [`MAX_PEER_ROUTES`] and the excess and
+/// repeats dropped.
 fn merge_hints(into: &mut TransitMessage, more: TransitMessage) {
     into.abilities = more.abilities;
-    let room = MAX_PEER_HINTS.saturating_sub(into.hints.len());
-    into.hints.extend(more.hints.into_iter().take(room));
+    extend_bounded(&mut into.hints, more.hints, MAX_PEER_ROUTES);
 }
 
 /// Streams the file or zip, then checks the receiver's ack. Returns our sha256 hex.
@@ -455,7 +458,7 @@ mod tests {
         let batch = |n: usize| TransitMessage {
             abilities: vec![format!("batch-{n}")],
             hints: (0..100)
-                .map(|port| Hint::Direct(DirectHint::new("10.0.0.1", port)))
+                .map(|port| Hint::Direct(DirectHint::new(format!("10.0.0.{n}"), port)))
                 .collect(),
         };
         let mut all = TransitMessage {
@@ -465,7 +468,52 @@ mod tests {
         for n in 0..10 {
             merge_hints(&mut all, batch(n));
         }
-        assert_eq!(all.hints.len(), MAX_PEER_HINTS);
+        assert_eq!(all.hints.len(), MAX_PEER_ROUTES);
         assert_eq!(all.abilities, vec!["batch-9".to_owned()]);
+    }
+
+    /// Finding r2#6: nested relay routes count against the accumulated bound too, and
+    /// repeats are not stored twice. Each message carries one relay hint with thousands of
+    /// routes, which the outer-hint count alone let through.
+    #[test]
+    fn accumulated_nested_relay_routes_are_capped() {
+        use crate::transit::{DirectHint, Hint, RelayHint};
+        /// Total routes held: one per direct/Tor hint, one per nested relay route.
+        fn route_total(hints: &[Hint]) -> usize {
+            hints
+                .iter()
+                .map(|hint| match hint {
+                    Hint::Relay(relay) => relay.hints.len(),
+                    _ => 1,
+                })
+                .sum()
+        }
+        let batch = |n: u16| TransitMessage {
+            abilities: Vec::new(),
+            hints: vec![Hint::Relay(RelayHint {
+                hints: (0..2000)
+                    .map(|port| DirectHint::new(format!("relay-{n}.example"), port + 1))
+                    .collect(),
+            })],
+        };
+        let mut all = TransitMessage::default();
+        for n in 0..50 {
+            merge_hints(&mut all, batch(n));
+        }
+        assert!(
+            route_total(&all.hints) <= MAX_PEER_ROUTES,
+            "{} routes held",
+            route_total(&all.hints)
+        );
+
+        let same = || TransitMessage {
+            abilities: Vec::new(),
+            hints: vec![Hint::Direct(DirectHint::new("10.0.0.1", 9))],
+        };
+        let mut all = TransitMessage::default();
+        for _ in 0..10 {
+            merge_hints(&mut all, same());
+        }
+        assert_eq!(all.hints.len(), 1, "duplicates are not accumulated");
     }
 }

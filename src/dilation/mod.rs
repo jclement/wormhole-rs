@@ -32,8 +32,11 @@ pub mod messages;
 pub mod noise;
 pub mod record;
 
+mod budget;
 mod connection;
 mod connector;
+#[cfg(test)]
+mod hostile;
 mod manager;
 mod reliable;
 mod subchannel;
@@ -78,11 +81,19 @@ pub struct DilationConfig {
     /// Upper bound for one connection's handshake.
     pub handshake_timeout: Duration,
     /// Unacknowledged outbound bytes (all subchannels together) before writes wait. Bounds
-    /// the replay queue, which must survive a reconnection.
+    /// the replay queue, which must survive a reconnection: every queued record counts at
+    /// its encoded size plus 64 bytes. OPEN and CLOSE may go a quarter past it; a peer that
+    /// stops acknowledging beyond that ends dilation (finding r2#2).
     pub send_window: usize,
     /// Buffered inbound bytes in any one subchannel before we stop reading the connection
     /// (upstream pauses the whole connection when any subchannel is full, and so do we).
     pub receive_buffer: usize,
+    /// Inbound bytes held at once across everything the peer can make us keep: records
+    /// waiting to be dispatched (a frame being read counts twice its size), subprotocol
+    /// names of opens waiting for a listener, and every subchannel's receive buffer. When it
+    /// is spent we stop reading the connection until the application reads (finding r2#1).
+    /// At least 128 KiB; the default, 64 MiB, fits the largest record (32 MiB) we accept.
+    pub receive_budget: usize,
     /// Fixes our dilation side (normally 8 random bytes as hex), which decides the role:
     /// `"ffffffffffffffff"` leads against any random peer, `"0000000000000000"` follows.
     /// For interop tests only.
@@ -101,6 +112,7 @@ impl Default for DilationConfig {
             handshake_timeout: crate::transit::DEFAULT_HANDSHAKE_TIMEOUT,
             send_window: 4 * 1024 * 1024,
             receive_buffer: 1024 * 1024,
+            receive_budget: 64 * 1024 * 1024,
             side_for_tests: None,
         }
     }
@@ -141,13 +153,32 @@ pub enum DilationError {
     /// The dilated wormhole was closed or has failed.
     #[error("dilation has stopped: {0}")]
     Stopped(String),
+    /// The peer sent a record larger than we accept (32 MiB). A Python application that
+    /// writes more than about that in one call does this; the record would only be
+    /// replayed on every reconnection, so dilation stops instead (finding r2#5).
+    #[error(
+        "the peer sent a {len}-byte record, too large for us (limit {limit} bytes; the \
+         sending application must write in smaller pieces)"
+    )]
+    RecordTooLarge { len: usize, limit: usize },
 }
 
 impl DilationError {
     pub(crate) fn io(context: &str, err: std::io::Error) -> Self {
         DilationError::Io(format!("{context}: {err}"))
     }
+
+    /// Whether losing a connection to this error must end dilation rather than start a
+    /// reconnection, because the peer would only repeat it on the next connection.
+    pub(crate) fn ends_dilation(&self) -> bool {
+        matches!(self, DilationError::RecordTooLarge { .. })
+    }
 }
+
+/// The longest subprotocol name we open or accept. Names are short labels ("fowl",
+/// "echo"); a peer's OPEN with a longer one is refused rather than retained while it waits
+/// for a listener (finding r2#1). Python has no limit, but no real application comes near.
+pub const MAX_SUBPROTOCOL_LEN: usize = 256;
 
 /// What the dilation is doing, for UIs and tests (Python's `DilationStatus`, simplified).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -220,10 +251,10 @@ impl Dilated {
     /// that name (Python: `connector_for(name).connect(factory)`). Waits for the first
     /// connection, then returns at once: data written before the peer accepts is queued.
     pub async fn open(&self, subprotocol: &str) -> Result<Subchannel, DilationError> {
-        if subprotocol.is_empty() {
-            return Err(DilationError::Protocol(
-                "subprotocol name must not be empty".into(),
-            ));
+        if subprotocol.is_empty() || subprotocol.len() > MAX_SUBPROTOCOL_LEN {
+            return Err(DilationError::Protocol(format!(
+                "a subprotocol name must be 1 to {MAX_SUBPROTOCOL_LEN} bytes"
+            )));
         }
         self.when_dilated().await?;
         self.request(|reply| Command::Open {

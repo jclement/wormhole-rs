@@ -24,18 +24,20 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
+use super::budget::{Budget, Charge};
 use super::connection::{L2Connection, Params, RecordReader, RecordWriter};
 use super::connector::{Connector, Settings};
 use super::messages::{DILATION_VERSIONS, L1Message};
 use super::record::Record;
-use super::reliable::{Inbound, Outbound, Window};
+use super::reliable::{Inbound, Outbound, Window, data_cost, replay_cost};
 use super::subchannel::{Shared, Subchannel, SubchannelListener};
-use super::{DilationConfig, DilationError, DilationStatus, Role};
+use super::{DilationConfig, DilationError, DilationStatus, MAX_SUBPROTOCOL_LEN, Role};
 use crate::core::{Incoming, Mood, Wormhole};
 
-/// Records a connection's reader may queue for the manager before it stops reading.
+/// Records a connection's reader may queue for the manager before it stops reading. Their
+/// bytes count against the receive budget too, which is the real bound.
 const RECORD_QUEUE: usize = 64;
-/// Records the writer sends per batch (ACKs within a batch are coalesced).
+/// Sequenced records the writer sends per batch.
 const WRITE_BATCH: usize = 64;
 /// Inbound opens waiting for a listener, across all names; more are refused (closed).
 const MAX_PENDING_OPENS: usize = 256;
@@ -68,6 +70,21 @@ pub enum Command {
         reply: oneshot::Sender<Result<(), DilationError>>,
     },
     KillConnection,
+    /// Reports internal queue sizes (tests only).
+    #[cfg(test)]
+    Inspect {
+        reply: oneshot::Sender<Inspection>,
+    },
+}
+
+/// Internal queue sizes, for tests that check what a hostile peer can make us hold.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub struct Inspection {
+    /// Records handed to the connection's writer and not yet taken by it.
+    pub writer_backlog: usize,
+    /// Sequenced records kept for replay until the peer ACKs them.
+    pub replay_records: usize,
 }
 
 /// Starts the manager task and returns the handle's ends of its channels.
@@ -84,6 +101,7 @@ pub fn spawn(
     let key = super::noise::dilation_key(&wormhole);
     let manager = Manager {
         window: Window::new(config.send_window),
+        budget: Budget::new(config.receive_budget),
         weak_commands: commands_tx.downgrade(),
         commands,
         status,
@@ -122,9 +140,18 @@ enum Phase {
 }
 
 /// The selected connection: a reader task, a writer task, and keepalive bookkeeping.
+///
+/// The writer has two inputs (finding r2#2). Sequenced records (OPEN/DATA/CLOSE) go through
+/// a channel; every one of them is also in the replay queue, which the replay budget
+/// bounds, so the channel is bounded too. PING, PONG and ACK go into [`Control`]'s slots,
+/// which coalesce *before* anything is queued: a peer that sends PINGs and never reads
+/// cannot make us queue an answer per PING behind a blocked socket.
 struct Active {
     to_writer: mpsc::UnboundedSender<Arc<Record>>,
-    events: mpsc::Receiver<Result<Record, DilationError>>,
+    control: Arc<Control>,
+    /// Sequenced records sent to the writer and not yet taken by it (for `Inspect`).
+    backlog: Arc<std::sync::atomic::AtomicUsize>,
+    events: mpsc::Receiver<Result<(Record, Charge), DilationError>>,
     writer_failed: oneshot::Receiver<DilationError>,
     tasks: [JoinHandle<()>; 2],
     last_rx: Instant,
@@ -136,6 +163,59 @@ impl Drop for Active {
     /// the connection end, exactly as if the network had dropped it.
     fn drop(&mut self) {
         self.tasks.iter().for_each(JoinHandle::abort);
+    }
+}
+
+/// The unsequenced records waiting for the writer: at most one of each kind. A newer PING
+/// or PONG replaces an unsent one (only the latest ping is outstanding; Python's leader
+/// checks the PONG against it), and an ACK keeps the highest number, since an ACK retires
+/// everything up to its number.
+#[derive(Default)]
+struct Control {
+    slots: std::sync::Mutex<ControlSlots>,
+    /// Woken when a slot is filled.
+    wake: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct ControlSlots {
+    ping: Option<[u8; 4]>,
+    pong: Option<[u8; 4]>,
+    ack: Option<u32>,
+}
+
+impl Control {
+    fn update(&self, change: impl FnOnce(&mut ControlSlots)) {
+        change(&mut self.lock());
+        self.wake.notify_one();
+    }
+
+    /// Empties the slots, in the order they are written.
+    fn take(&self) -> Vec<Record> {
+        let mut slots = self.lock();
+        let ping = slots.ping.take().map(Record::Ping);
+        let pong = slots.pong.take().map(Record::Pong);
+        let ack = slots.ack.take().map(|seqnum| Record::Ack { seqnum });
+        [ping, pong, ack].into_iter().flatten().collect()
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> usize {
+        let slots = self.lock();
+        [
+            slots.ping.is_some(),
+            slots.pong.is_some(),
+            slots.ack.is_some(),
+        ]
+        .into_iter()
+        .filter(|full| *full)
+        .count()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ControlSlots> {
+        self.slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -157,7 +237,8 @@ enum Event {
 
 enum PhaseEvent {
     Candidate(L2Connection),
-    Record(Record),
+    /// A record and the receive-budget charge for the bytes it carries.
+    Record(Record, Charge),
     Lost(DilationError),
     PingDue,
 }
@@ -170,6 +251,8 @@ struct Manager {
     weak_commands: mpsc::WeakUnboundedSender<Command>,
     status: watch::Sender<DilationStatus>,
     window: Arc<Window>,
+    /// Inbound bytes we hold for the peer (see `budget.rs`).
+    budget: Arc<Budget>,
     my_side: String,
     version: String,
     key: [u8; 32],
@@ -180,7 +263,8 @@ struct Manager {
     inbound: Inbound,
     subchannels: HashMap<u32, Entry>,
     listeners: HashMap<String, mpsc::UnboundedSender<Subchannel>>,
-    pending_opens: HashMap<String, VecDeque<u32>>,
+    /// The peer's opens waiting for a listener, each with the charge for its name.
+    pending_opens: HashMap<String, VecDeque<(u32, Charge)>>,
     /// Subchannels whose inbound buffer is over its limit; while any is, we stop reading.
     full: HashSet<u32>,
     next_scid: u32,
@@ -352,7 +436,8 @@ impl Manager {
     async fn on_phase(&mut self, event: PhaseEvent) -> Result<(), DilationError> {
         match event {
             PhaseEvent::Candidate(connection) => self.select(connection).await,
-            PhaseEvent::Record(record) => self.on_record(record),
+            PhaseEvent::Record(record, charge) => self.on_record(record, charge),
+            PhaseEvent::Lost(err) if err.ends_dilation() => Err(err),
             PhaseEvent::Lost(err) => {
                 self.status
                     .send_modify(|s| s.last_loss = Some(err.to_string()));
@@ -375,9 +460,9 @@ impl Manager {
             }
         }
         let description = connection.description.clone();
-        let active = Active::spawn(connection);
+        let active = Active::spawn(connection, Arc::clone(&self.budget));
         for record in self.outbound.unacked() {
-            let _ = active.to_writer.send(Arc::clone(record));
+            active.push(Arc::clone(record));
         }
         self.phase = Phase::Connected(Box::new(active));
         self.status.send_modify(|s| s.connections_made += 1);
@@ -415,22 +500,25 @@ impl Manager {
             return self.connection_lost().await;
         }
         active.next_ping = Instant::now() + interval;
-        active.send(Record::Ping(rand::random()));
+        let id = rand::random();
+        active.control.update(|slots| slots.ping = Some(id));
         Ok(())
     }
 
-    fn on_record(&mut self, record: Record) -> Result<(), DilationError> {
+    fn on_record(&mut self, record: Record, charge: Charge) -> Result<(), DilationError> {
         if let Phase::Connected(active) = &mut self.phase {
             active.last_rx = Instant::now();
             if let Some(seqnum) = record.seqnum() {
                 // Always ACK, even a replay: the peer may have missed our first ACK.
-                active.send(Record::Ack { seqnum });
+                active.control.update(|slots| {
+                    slots.ack = Some(slots.ack.map_or(seqnum, |held| held.max(seqnum)));
+                });
                 if !self.inbound.accept(seqnum) {
                     return Ok(());
                 }
             }
             match &record {
-                Record::Ping(id) => active.send(Record::Pong(*id)),
+                Record::Ping(id) => active.control.update(|slots| slots.pong = Some(*id)),
                 Record::Ack { seqnum } => self.window.release(self.outbound.ack(*seqnum)),
                 _ => {}
             }
@@ -438,8 +526,8 @@ impl Manager {
         match record {
             Record::Open {
                 scid, subprotocol, ..
-            } => self.remote_open(scid, subprotocol),
-            Record::Data { scid, data, .. } => self.remote_data(scid, data),
+            } => self.remote_open(scid, subprotocol, charge)?,
+            Record::Data { scid, data, .. } => self.remote_data(scid, data, charge),
             Record::Close { scid, .. } => self.remote_close(scid),
             _ => {} // PING/PONG/ACK handled above; a late KCM is ignored, as upstream does
         }
@@ -484,6 +572,20 @@ impl Manager {
                 self.connection_lost().await?;
             }
             Command::Stop { .. } => unreachable!("handled by the main loop"),
+            #[cfg(test)]
+            Command::Inspect { reply } => {
+                let writer_backlog = match &self.phase {
+                    Phase::Connected(active) => {
+                        active.backlog.load(std::sync::atomic::Ordering::SeqCst)
+                            + active.control.pending()
+                    }
+                    _ => 0,
+                };
+                let _ = reply.send(Inspection {
+                    writer_backlog,
+                    replay_records: self.outbound.unacked().count(),
+                });
+            }
         }
         Ok(())
     }
@@ -502,6 +604,19 @@ impl Manager {
     fn local_open(&mut self, subprotocol: String) -> Result<Subchannel, DilationError> {
         if self.subchannels.len() >= MAX_SUBCHANNELS {
             return Err(DilationError::Protocol("too many open subchannels".into()));
+        }
+        // Refused here rather than in queue(), which would end dilation: the application
+        // can try again once the peer has acknowledged what is outstanding.
+        let cost = replay_cost(&Record::Open {
+            seqnum: 0,
+            scid: 0,
+            subprotocol: subprotocol.clone(),
+        });
+        if !self.window.has_control_room(cost) {
+            return Err(DilationError::Protocol(
+                "too many records are waiting for the peer's acknowledgement; try again later"
+                    .into(),
+            ));
         }
         let scid = self.next_scid;
         self.next_scid = scid
@@ -534,7 +649,7 @@ impl Manager {
             .ok_or_else(|| DilationError::Stopped("closing".into()))?;
         let (tx, rx) = mpsc::unbounded_channel();
         self.listeners.insert(subprotocol.clone(), tx);
-        for scid in self.pending_opens.remove(&subprotocol).unwrap_or_default() {
+        for (scid, _name_charge) in self.pending_opens.remove(&subprotocol).unwrap_or_default() {
             self.deliver(scid, subprotocol.clone());
         }
         Ok(SubchannelListener::new(subprotocol, rx, keepalive))
@@ -543,7 +658,7 @@ impl Manager {
     fn local_data(&mut self, scid: u32, data: Vec<u8>) -> Result<(), DilationError> {
         let writable = self.subchannels.get(&scid).is_some_and(|e| !e.local_closed);
         if !writable {
-            self.window.release(data.len());
+            self.window.release(data_cost(data.len()));
             return Ok(());
         }
         self.queue(|seqnum| Record::Data { seqnum, scid, data })
@@ -563,38 +678,70 @@ impl Manager {
         self.queue(|seqnum| Record::Close { seqnum, scid })
     }
 
-    /// Queues a sequenced record for reliable delivery and sends it now if connected.
+    /// Queues a sequenced record for reliable delivery and sends it now if connected. An
+    /// OPEN or CLOSE is charged to the replay budget here (a DATA payload was reserved by
+    /// its writer); running out of headroom means the peer has stopped acknowledging, and
+    /// is fatal (finding r2#2).
     fn queue(&mut self, make: impl FnOnce(u32) -> Record) -> Result<(), DilationError> {
         let record = self.outbound.push(make)?;
+        let is_data = matches!(*record, Record::Data { .. });
+        if !is_data && !self.window.charge_control(replay_cost(&record)) {
+            return Err(DilationError::Protocol(
+                "the peer is not acknowledging our records (replay budget spent)".into(),
+            ));
+        }
         if let Phase::Connected(active) = &self.phase {
-            let _ = active.to_writer.send(record);
+            active.push(record);
         }
         Ok(())
     }
 
-    fn remote_open(&mut self, scid: u32, subprotocol: String) {
+    fn remote_open(
+        &mut self,
+        scid: u32,
+        subprotocol: String,
+        name_charge: Charge,
+    ) -> Result<(), DilationError> {
         if self.subchannels.contains_key(&scid) || self.subchannels.len() >= MAX_SUBCHANNELS {
-            return; // a duplicate OPEN is ignored, as upstream ignores it
+            return Ok(()); // a duplicate OPEN is ignored, as upstream ignores it
         }
         self.subchannels
             .insert(scid, Entry::new(Shared::new(self.config.receive_buffer)));
+        if subprotocol.len() > MAX_SUBPROTOCOL_LEN {
+            return self.refuse(scid); // not a name anyone listens for; never kept waiting
+        }
         let listening = self
             .listeners
             .get(&subprotocol)
             .is_some_and(|tx| !tx.is_closed());
         if listening {
             self.deliver(scid, subprotocol);
-            return;
+            return Ok(());
         }
         let pending: usize = self.pending_opens.values().map(VecDeque::len).sum();
         if pending >= MAX_PENDING_OPENS {
-            let _ = self.local_close(scid); // refuse: CLOSE right back
-            return;
+            return self.refuse(scid);
         }
         self.pending_opens
             .entry(subprotocol)
             .or_default()
-            .push_back(scid);
+            .push_back((scid, name_charge));
+        Ok(())
+    }
+
+    /// Refuses the peer's subchannel `scid`: CLOSE right back, and no consumer for its
+    /// data. CLOSE is only a half-close, so the peer may keep sending DATA (some is often
+    /// already in flight); with no handle that could ever drain it, buffering it would
+    /// fill the buffer and pause every other subchannel for good (finding r2#3). Python's
+    /// `inbound.py` drops a refused entry the same way. The entry stays only so the
+    /// closing handshake can finish.
+    fn refuse(&mut self, scid: u32) -> Result<(), DilationError> {
+        if let Some(entry) = self.subchannels.get_mut(&scid) {
+            entry.handle_alive = false;
+            entry.shared.discard();
+        }
+        self.full.remove(&scid);
+        self.local_close(scid)
     }
 
     /// Hands an inbound subchannel to its listener (whose existence the caller checked).
@@ -614,14 +761,14 @@ impl Manager {
         }
     }
 
-    fn remote_data(&mut self, scid: u32, data: Vec<u8>) {
+    fn remote_data(&mut self, scid: u32, data: Vec<u8>, charge: Charge) {
         let Some(entry) = self.subchannels.get(&scid) else {
             return; // DATA for a subchannel we do not have is discarded, as upstream does
         };
         if !entry.handle_alive || entry.remote_closed {
             return;
         }
-        if entry.shared.push(data) {
+        if entry.shared.push(data, charge) {
             self.full.insert(scid);
         }
     }
@@ -690,7 +837,7 @@ async fn phase_event(phase: &mut Phase, paused: bool, leader: bool) -> PhaseEven
         Phase::Connecting(connector) => PhaseEvent::Candidate(connector.next_candidate().await),
         Phase::Connected(active) => tokio::select! {
             event = active.events.recv(), if !paused => match event {
-                Some(Ok(record)) => PhaseEvent::Record(record),
+                Some(Ok((record, charge))) => PhaseEvent::Record(record, charge),
                 Some(Err(err)) => PhaseEvent::Lost(err),
                 None => PhaseEvent::Lost(DilationError::Io("connection reader ended".into())),
             },
@@ -706,38 +853,49 @@ async fn phase_event(phase: &mut Phase, paused: bool, leader: bool) -> PhaseEven
 impl Active {
     /// Starts the reader and writer tasks for a selected connection. The leader's first
     /// ping goes out at once, as upstream's does.
-    fn spawn(connection: L2Connection) -> Active {
+    fn spawn(connection: L2Connection, budget: Arc<Budget>) -> Active {
         let L2Connection { reader, writer, .. } = connection;
         let (events_tx, events) = mpsc::channel(RECORD_QUEUE);
         let (to_writer, writer_rx) = mpsc::unbounded_channel();
+        let control = Arc::new(Control::default());
+        let backlog = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (failed_tx, writer_failed) = oneshot::channel();
         let now = Instant::now();
         Active {
             to_writer,
+            control: Arc::clone(&control),
+            backlog: Arc::clone(&backlog),
             events,
             writer_failed,
             tasks: [
-                tokio::spawn(read_records(reader, events_tx)),
-                tokio::spawn(write_records(writer, writer_rx, failed_tx)),
+                tokio::spawn(read_records(reader, events_tx, budget)),
+                tokio::spawn(write_records(
+                    writer, writer_rx, control, failed_tx, backlog,
+                )),
             ],
             last_rx: now,
             next_ping: now,
         }
     }
 
-    /// Sends an unsequenced record (PING, PONG, ACK) if the writer is still there.
-    fn send(&self, record: Record) {
-        let _ = self.to_writer.send(Arc::new(record));
+    /// Hands a sequenced record to the writer.
+    fn push(&self, record: Arc<Record>) {
+        if self.to_writer.send(record).is_ok() {
+            self.backlog
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
-/// Reader task: decrypted records to the manager, then the error that ended the connection.
+/// Reader task: decrypted records (with their budget charges) to the manager, then the
+/// error that ended the connection. Waits for budget room before reading each frame.
 async fn read_records(
     mut reader: RecordReader,
-    events: mpsc::Sender<Result<Record, DilationError>>,
+    events: mpsc::Sender<Result<(Record, Charge), DilationError>>,
+    budget: Arc<Budget>,
 ) {
     loop {
-        let next = reader.next().await;
+        let next = reader.next_charged(&budget).await;
         let failed = next.is_err();
         if events.send(next).await.is_err() || failed {
             return;
@@ -745,31 +903,46 @@ async fn read_records(
     }
 }
 
-/// Writer task: sends records in order, in batches, keeping only the last ACK of a batch
-/// (an ACK retires everything up to its number, so earlier ones add nothing).
+/// Writer task: whatever is in the control slots, then up to a batch of sequenced records
+/// in order, then a flush; repeated whenever either input has something.
 async fn write_records(
     mut writer: RecordWriter,
-    mut records: mpsc::UnboundedReceiver<Arc<Record>>,
+    mut sequenced: mpsc::UnboundedReceiver<Arc<Record>>,
+    control: Arc<Control>,
     failed: oneshot::Sender<DilationError>,
+    backlog: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let mut batch = Vec::with_capacity(WRITE_BATCH);
-    while records.recv_many(&mut batch, WRITE_BATCH).await > 0 {
-        let last_ack = batch
-            .iter()
-            .rposition(|r| matches!(**r, Record::Ack { .. }));
-        let mut result = Ok(());
-        for (i, record) in batch.drain(..).enumerate() {
-            if matches!(*record, Record::Ack { .. }) && Some(i) != last_ack {
-                continue;
-            }
-            result = writer.send(&record).await;
-            if result.is_err() {
-                break;
+    loop {
+        // Both branches are cancel-safe: a stored Notify permit survives, and recv_many
+        // takes nothing unless it returns.
+        tokio::select! {
+            biased;
+            () = control.wake.notified() => {}
+            taken = sequenced.recv_many(&mut batch, WRITE_BATCH) => {
+                if taken == 0 {
+                    return;
+                }
+                backlog.fetch_sub(taken, std::sync::atomic::Ordering::SeqCst);
             }
         }
-        if let Err(err) = result.and(writer.flush().await) {
+        if let Err(err) = write_batch(&mut writer, control.take(), batch.drain(..)).await {
             let _ = failed.send(err);
             return;
         }
     }
+}
+
+async fn write_batch(
+    writer: &mut RecordWriter,
+    control: Vec<Record>,
+    sequenced: impl Iterator<Item = Arc<Record>>,
+) -> Result<(), DilationError> {
+    for record in &control {
+        writer.send(record).await?;
+    }
+    for record in sequenced {
+        writer.send(&record).await?;
+    }
+    writer.flush().await
 }

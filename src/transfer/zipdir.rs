@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
-use super::beneath::Beneath;
+use super::beneath::{Beneath, PRIVATE_DIR_MODE};
 use super::temp::TempPath;
 
 /// Unix file-type bits of a zip entry's external attributes (`st_mode & S_IFMT`).
@@ -92,11 +92,17 @@ pub struct BuiltZip {
 /// Zips `dir` into a temporary file in `temp_dir`, checking `stop` as it goes (the temp file
 /// is removed if it fires). Blocking; run it off the async runtime.
 pub fn build_zip(dir: &Path, temp_dir: &Path, stop: StopCheck) -> Result<BuiltZip, ZipDirError> {
+    check(stop)?;
     let (temp, file) = TempPath::create_file(temp_dir, "wormhole-dir.zip")
         .map_err(io_err("creating a temporary zip file"))?;
     let mut entries = Vec::new();
-    let mut ancestors = HashSet::new();
-    collect_entries(dir, Path::new(""), &mut entries, &mut ancestors)?;
+    let mut walk = Walk {
+        root: dir,
+        out: &mut entries,
+        ancestors: HashSet::new(),
+        stop,
+    };
+    walk.collect_entries(Path::new(""))?;
 
     let mut writer = ZipWriter::new(io::BufWriter::new(file));
     let mut total_bytes = 0u64;
@@ -156,70 +162,75 @@ struct WalkEntry {
     size: u64,
 }
 
-/// Depth-first walk in name order (deterministic zips), following symlinks like Python's
-/// `walk(followlinks=True)`. `ancestors` holds the canonical directories on the current
-/// path: a symlink back to one of them is a loop and is cut, but a second name for a
-/// directory elsewhere (`alias -> real`) is walked again, as Python does (finding 11).
-fn collect_entries(
-    root: &Path,
-    relative: &Path,
-    out: &mut Vec<WalkEntry>,
-    ancestors: &mut HashSet<PathBuf>,
-) -> Result<(), ZipDirError> {
-    let here = root.join(relative);
-    let canonical =
-        fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
-    if !ancestors.insert(canonical.clone()) {
-        return Ok(());
-    }
-    let walked = collect_children(root, relative, &here, out, ancestors);
-    ancestors.remove(&canonical);
-    walked
+/// The state of one source-tree walk. Discovery can be the slow part (a huge tree, a slow
+/// filesystem, many directory aliases), so it polls `stop` before every directory and entry
+/// rather than only once zipping starts (finding r2#9).
+struct Walk<'a> {
+    root: &'a Path,
+    out: &'a mut Vec<WalkEntry>,
+    /// The canonical directories on the current path (see [`Walk::collect_entries`]).
+    ancestors: HashSet<PathBuf>,
+    stop: StopCheck<'a>,
 }
 
-/// The body of [`collect_entries`] for one directory: its empty-directory entry, files, and
-/// subdirectories.
-fn collect_children(
-    root: &Path,
-    relative: &Path,
-    here: &Path,
-    out: &mut Vec<WalkEntry>,
-    ancestors: &mut HashSet<PathBuf>,
-) -> Result<(), ZipDirError> {
-    let mut names: Vec<_> = fs::read_dir(here)
-        .map_err(io_err(format!("listing {}", here.display())))?
-        .map(|entry| entry.map(|e| e.file_name()))
-        .collect::<Result<_, _>>()
-        .map_err(io_err(format!("listing {}", here.display())))?;
-    names.sort();
-    if names.is_empty() && !relative.as_os_str().is_empty() {
-        let meta = fs::metadata(here).map_err(io_err(format!("reading {}", here.display())))?;
-        out.push(WalkEntry {
-            relative: relative.to_owned(),
-            is_dir: true,
-            mode: file_mode(&meta), // the directory's own mode, as Python sends it
-            size: 0,
-        });
+impl Walk<'_> {
+    /// Depth-first walk in name order (deterministic zips), following symlinks like Python's
+    /// `walk(followlinks=True)`. A symlink back to a directory in `ancestors` is a loop and
+    /// is cut, but a second name for a directory elsewhere (`alias -> real`) is walked
+    /// again, as Python does (finding 11).
+    fn collect_entries(&mut self, relative: &Path) -> Result<(), ZipDirError> {
+        check(self.stop)?;
+        let here = self.root.join(relative);
+        let canonical =
+            fs::canonicalize(&here).map_err(io_err(format!("reading {}", here.display())))?;
+        if !self.ancestors.insert(canonical.clone()) {
+            return Ok(());
+        }
+        let walked = self.collect_children(relative, &here);
+        self.ancestors.remove(&canonical);
+        walked
     }
-    for name in names {
-        let child = relative.join(&name);
-        let full = root.join(&child);
-        // metadata() follows symlinks, as upstream does.
-        let meta = fs::metadata(&full).map_err(io_err(format!("reading {}", full.display())))?;
-        if meta.is_dir() {
-            collect_entries(root, &child, out, ancestors)?;
-        } else if meta.is_file() {
-            out.push(WalkEntry {
-                relative: child,
-                is_dir: false,
-                mode: file_mode(&meta),
-                size: meta.len(),
+
+    /// The body of [`Walk::collect_entries`] for one directory: its empty-directory entry,
+    /// files, and subdirectories.
+    fn collect_children(&mut self, relative: &Path, here: &Path) -> Result<(), ZipDirError> {
+        let mut names: Vec<_> = fs::read_dir(here)
+            .map_err(io_err(format!("listing {}", here.display())))?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<Result<_, _>>()
+            .map_err(io_err(format!("listing {}", here.display())))?;
+        names.sort();
+        if names.is_empty() && !relative.as_os_str().is_empty() {
+            let meta = fs::metadata(here).map_err(io_err(format!("reading {}", here.display())))?;
+            self.out.push(WalkEntry {
+                relative: relative.to_owned(),
+                is_dir: true,
+                mode: file_mode(&meta), // the directory's own mode, as Python sends it
+                size: 0,
             });
         }
-        // Sockets, FIFOs and devices inside a directory are skipped: there is nothing
-        // meaningful to send.
+        for name in names {
+            check(self.stop)?;
+            let child = relative.join(&name);
+            let full = self.root.join(&child);
+            // metadata() follows symlinks, as upstream does.
+            let meta =
+                fs::metadata(&full).map_err(io_err(format!("reading {}", full.display())))?;
+            if meta.is_dir() {
+                self.collect_entries(&child)?;
+            } else if meta.is_file() {
+                self.out.push(WalkEntry {
+                    relative: child,
+                    is_dir: false,
+                    mode: file_mode(&meta),
+                    size: meta.len(),
+                });
+            }
+            // Sockets, FIFOs and devices inside a directory are skipped: there is nothing
+            // meaningful to send.
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(unix)]
@@ -335,6 +346,9 @@ pub struct Extracted {
     file_modes: Vec<(PathBuf, u32)>,
     /// Every directory under the root, with the zip's mode if it had an entry for it.
     dir_modes: BTreeMap<PathBuf, Option<u32>>,
+    /// What a plain `mkdir` gets here (`0777 & !umask`), for the root and the directories
+    /// the zip did not describe. Probed before any peer entry exists (finding r2#7).
+    default_dir_mode: u32,
 }
 
 impl Extracted {
@@ -353,9 +367,10 @@ impl Extracted {
             root,
             file_modes,
             dir_modes,
+            default_dir_mode,
         } = self;
         temp.persist(target, false)?;
-        restore_modes(&root, &file_modes, &dir_modes);
+        restore_modes(&root, &file_modes, &dir_modes, default_dir_mode);
         Ok(())
     }
 }
@@ -366,11 +381,11 @@ fn restore_modes(
     root: &Beneath,
     file_modes: &[(PathBuf, u32)],
     dir_modes: &BTreeMap<PathBuf, Option<u32>>,
+    default: u32,
 ) {
     for (path, mode) in file_modes {
         let _ = root.set_mode(path, sanitize_mode(*mode));
     }
-    let default = root.default_dir_mode().unwrap_or(0o755);
     let mut dirs: Vec<_> = dir_modes.iter().collect();
     dirs.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
     for (path, mode) in dirs {
@@ -412,11 +427,15 @@ pub fn extract_zip(
         parent.display()
     )))?;
     let root = Beneath::open(temp.path()).map_err(io_err("opening the staging directory"))?;
+    // Probed now, while staging is still empty and ours alone. If probing fails, stay
+    // private: a tree that is too closed is fixable, one exposed to other users is not.
+    let default_dir_mode = root.default_dir_mode().unwrap_or(PRIVATE_DIR_MODE);
     let mut extracted = Extracted {
         temp,
         root,
         file_modes: Vec::new(),
         dir_modes: BTreeMap::new(),
+        default_dir_mode,
     };
     let mut files = 0u64;
     let mut bytes_left = limits.max_bytes;
@@ -583,6 +602,42 @@ mod tests {
             fs::read_dir(out.path()).unwrap().count(),
             0,
             "staging removed"
+        );
+    }
+
+    /// Finding r2#9: directory discovery polls the stop check too. The tree ends in a
+    /// dangling symlink, which fails the walk; a stop that fires during discovery must win
+    /// with `Cancelled` instead of walking on to that error (or to the end of a huge tree).
+    #[cfg(unix)]
+    #[test]
+    fn discovery_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let src = tempfile::tempdir().unwrap();
+        let root = src.path().join("tree");
+        for n in 0..30 {
+            fs::create_dir_all(root.join(format!("d{n:02}/inner"))).unwrap();
+        }
+        std::os::unix::fs::symlink(root.join("missing"), root.join("zz-dangling")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let already = || true;
+        let err = build_zip(&root, tmp.path(), &already).unwrap_err();
+        assert!(
+            matches!(err, ZipDirError::Cancelled),
+            "already cancelled: {err}"
+        );
+
+        let checks = AtomicUsize::new(0);
+        let midway = || checks.fetch_add(1, Ordering::SeqCst) >= 5;
+        let err = build_zip(&root, tmp.path(), &midway).unwrap_err();
+        assert!(
+            matches!(err, ZipDirError::Cancelled),
+            "cancelled mid-walk: {err}"
+        );
+        assert_eq!(
+            fs::read_dir(tmp.path()).unwrap().count(),
+            0,
+            "temp zip removed"
         );
     }
 
@@ -1072,5 +1127,44 @@ mod tests {
         assert_eq!(mode_of(&dest.join("locked/inner")), default);
         assert_eq!(mode_of(&dest.join("locked/inner/x")), 0o644);
         assert_eq!(mode_of(&dest), default);
+    }
+
+    /// Finding r2#7: an archive entry named like the umask probe must not turn the published
+    /// tree world-readable. Runs in a child process under `umask 077` (changing the umask in
+    /// this multi-threaded test process would race the other tests): the root and implicit
+    /// directories must come out 0700, not the old 0755 fallback.
+    #[cfg(unix)]
+    #[test]
+    fn probe_named_entries_cannot_defeat_the_umask() {
+        const CHILD: &str = "WORMHOLE_UMASK_PROBE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg("umask 077; exec \"$0\" --exact --nocapture \"$1\"")
+                .arg(exe)
+                .arg("transfer::zipdir::tests::probe_named_entries_cannot_defeat_the_umask")
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "the umask 077 child failed");
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("probe.zip");
+        let with = |mode| SimpleFileOptions::default().unix_permissions(mode);
+        let mut zip = ZipWriter::new(File::create(&zip_path).unwrap());
+        zip.start_file(".wormhole-umask-probe", with(0o644))
+            .unwrap();
+        zip.write_all(b"p").unwrap();
+        zip.start_file("implicit/f", with(0o644)).unwrap();
+        zip.write_all(b"f").unwrap();
+        zip.finish().unwrap();
+        let out = extract_zip(&zip_path, tmp.path(), "d", ROOMY, &never).unwrap();
+        let dest = tmp.path().join("tree");
+        out.publish(&dest).unwrap();
+        assert_eq!(mode_of(&dest), 0o700, "root");
+        assert_eq!(mode_of(&dest.join("implicit")), 0o700, "implicit directory");
+        assert_eq!(fs::read(dest.join(".wormhole-umask-probe")).unwrap(), b"p");
     }
 }

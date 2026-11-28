@@ -101,7 +101,11 @@ data is retained or decrypted: the socket→client queue holds at most 64 MiB of
 socket task stops reading beyond that; frames are ≤ 32 MiB), messages parked during a command
 ≤ 64 MiB, the peer's side and phase strings ≤ 64 bytes, everything received **before the
 peer's pake ≤ 1 MiB**, the reorder buffers (application and `dilate-N` together) ≤ 64 MiB of
-ciphertext, and accumulated peer transit hints ≤ 256. Exceeding one is a protocol error.
+ciphertext. Transit hints are counted in **routes** (a direct hint is one, a relay hint one per
+nested route, finding r2#6): one relay hint keeps ≤ 16 distinct routes while parsing, one
+`transit` message ≤ 256 routes, and everything accumulated from the peer's messages ≤ 256
+routes, repeats stored once; the excess is dropped, not an error. Exceeding the others is a
+protocol error.
 
 Websocket keepalive matters: the Python server pings every 60 s and drops a client that has not
 answered for 600 s, and a file transfer can leave the wormhole idle far longer. So the client
@@ -234,9 +238,11 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   Publication never clobbers unless overwriting was chosen: the kernel's no-replace rename
   (`renameat2(RENAME_NOREPLACE)` / macOS `renamex_np(RENAME_EXCL)`, via rustix) decides
   atomically; elsewhere files are hard-linked into place (atomic too) and unlinked from the
-  temp name. **Still racy**: a directory on a Unix other than Linux/macOS, or on a filesystem
-  without no-replace rename, is checked then renamed (on Windows the rename itself refuses to
-  replace anything for a directory).
+  temp name. A **directory** with no atomic no-replace rename (a Unix other than Linux/macOS,
+  or a filesystem that answers `EINVAL`/`ENOTSUP`, e.g. some network mounts) is refused with
+  an unsupported-operation error rather than checked then renamed, which could replace an
+  empty directory created in between (finding r2#8); on Windows the rename itself refuses to
+  replace anything for a directory.
   Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
   devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
   soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear.
@@ -252,7 +258,9 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   files and directory entries get Python's `mode & 0o755`, directories last and deepest first;
   directories the zip did not describe, and the top-level directory, get a plain `mkdir`'s
   mode (`0777 & !umask`, found with a probe directory since reading the umask means setting
-  it). Two deliberate differences from Python: a file without Unix mode bits stays 0600
+  it; the probe runs in the empty staging directory before any entry is extracted, under a
+  random exclusive name, and if it fails the mode stays 0700, never a guessed 0755: finding
+  r2#7). Two deliberate differences from Python: a file without Unix mode bits stays 0600
   (Python chmods it to 0000), and nothing ever becomes more permissive than `mode & 0o755`.
   **Limits**: on Windows the handle-relative, no-follow walk falls back to ordinary paths;
   and the staging root itself is created and opened by path, so an adversary who can write
@@ -276,7 +284,7 @@ and wormhole-william `wormhole/send.go`, `recv.go`.
   `PendingWormhole::establish_until`, which watches the token through PAKE *and* key
   confirmation); after it, `errory`. A second Ctrl-C exits at once. Zipping and unzipping
   run on blocking threads that cannot be dropped, so they poll the token between entries and
-  64 KiB chunks, clean up their temp files, and are awaited; the receiver checks the token
+  64 KiB chunks (sending: from the first step of the source-tree walk onwards), clean up their temp files, and are awaited; the receiver checks the token
   again before publishing, so Ctrl-C during unpacking never leaves a directory behind.
 
 ## CLI contract
@@ -410,11 +418,15 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   delivers them in order). Each side first sends `please` with its random 8-byte hex
   dilation `side`; the **higher side leads** (byte-wise string compare, as Python). Then
   `connection-hints` (Python's hint JSON; direct hints for our listeners plus our relays),
-  `reconnect` (leader only) and `reconnecting` (follower only). Unknown types and hints in
+  `reconnect` (leader only) and `reconnecting` (follower only). One `connection-hints`
+  message contributes at most 64 distinct routes (nested relay routes counted). Unknown types and hints in
   the wrong state are ignored, as upstream ignores them.
 - **L2, connections**: per generation a `Connector` binds fresh listeners (transit's
   `Listeners`: IPv4 + IPv6-only sockets) and dials the peer's hints: direct at once, relays
-  2 s later if a direct hint was dialled (ours also wait when we listen). On each TCP
+  2 s later if a direct hint was dialled (ours also wait when we listen). Dials are capped
+  per generation (32 direct, 8 relay routes) and have their own capacity: inbound handshakes
+  are capped separately (32 at once, the excess closed on accept), so a flood of silent
+  inbound connections can neither block nor discard the peer's hints (finding r2#4). On each TCP
   stream: relay only — `please relay <hex HKDF(dilation_key, "transit_relay_token")> for
   side <dilation side>\n`, expect `ok\n`; then send `Magic-Wormhole Dilation Handshake v1
   Leader\n\n` (or `Follower`), expect the other; then Noise
@@ -423,15 +435,22 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   handshake payloads. Frames are `u32 BE length || body`; after the handshake a body is one
   record encrypted as consecutive Noise messages of ≤ 65535 bytes (65519 plaintext) with no
   inner lengths. We refuse frames over 32 MiB before reading them (the protocol allows
-  4 GiB; Python never chunks a subchannel write, so a Python app writing >32 MiB in one call
-  would be refused — real apps write socket-sized chunks). Handshakes time out after 60 s.
+  4 GiB). Python never chunks a subchannel write, so a Python app writing more than ~32 MiB
+  in one call (encryption adds 16 bytes per 64 KiB, so exactly 32 MiB is already over) sends
+  a record we refuse; that **ends dilation** with `DilationError::RecordTooLarge` (status
+  `stopped` says why) instead of reconnecting, since the peer would replay the same record
+  on every new connection forever (finding r2#5). Real apps write socket-sized chunks. Handshakes time out after 60 s.
 - **Selection**: the follower sends an empty KCM record right after its Noise reply. The
   leader takes the **first** connection whose KCM decrypts (as Python does), sends its own
   KCM on it, and drops the connector (closing every other attempt and listener). The
   follower takes the connection on which the leader's KCM arrives.
 - **L3, the selected connection**: a reader task (records → bounded queue → manager) and a
-  writer task (in-order batches; within a batch only the last ACK is sent, since an ACK
-  retires everything up to its number). Keepalive: the **leader** pings on connect and
+  writer task. The writer's sequenced input (OPEN/DATA/CLOSE, in order) is bounded by the
+  replay budget below; PING, PONG and ACK never queue up: they sit in one slot each, filled
+  by the manager and coalesced *before* anything is queued (the latest PING/PONG id, the
+  highest ACK, since an ACK retires everything up to its number), and the writer sends the
+  slots first. So a peer that sends PINGs while never reading makes us hold at most one
+  PONG (finding r2#2). Keepalive: the **leader** pings on connect and
   every `ping_interval` (30 s) and drops a connection that has delivered **no record** for
   two intervals; PING is answered with PONG. (Python's leader re-pings on every PONG and
   counts only PONGs; ours is the documented 30/60 s rule. Neither side sends unprovoked
@@ -444,7 +463,9 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
 - **L5, subchannels**: `Dilated::open(name)` (after the first connection) allocates an id
   (leader odd from 1, follower even from 2, step 2) and queues OPEN; the peer's OPEN goes
   to `Dilated::listen(name)`'s `SubchannelListener`, or waits (≤ 256 across names) until a
-  listener for that name appears. A `Subchannel` is `AsyncRead + AsyncWrite` with
+  listener for that name appears. Beyond that an OPEN is refused: CLOSE straight back, and
+  any DATA the peer still sends on it is discarded (no handle could ever read it, so
+  buffering it would pause every subchannel; finding r2#3). A `Subchannel` is `AsyncRead + AsyncWrite` with
   upstream's **half-close** semantics: `shutdown()`/drop sends CLOSE and reading continues;
   the peer's CLOSE is EOF and writing may continue; the entry is gone when both CLOSEs have
   crossed. Python's non-half-closeable protocols answer a CLOSE with CLOSE at once. DATA
@@ -459,13 +480,29 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   the leader starts its new connector only after `reconnecting`). Subchannels never
   notice, except as a pause. If the mailbox connection is lost, the current connection
   carries on; the next reconnection then fails dilation.
-- **Flow control**: writes reserve room in a shared **send window** (4 MiB of unACKed DATA
-  across all subchannels) and wait when it is full, which also bounds the replay queue
-  through a disconnection (Python's queue is unbounded). Reads drain per-subchannel
+- **Flow control**: writes reserve room in a shared **send window** (4 MiB of unACKed
+  records across all subchannels) and wait when it is full, which also bounds the replay
+  queue through a disconnection (Python's queue is unbounded). The window is the **replay
+  budget** and counts every queued record at its encoded size plus 64 bytes of overhead
+  (finding r2#2): DATA is reserved by its writer; OPEN and CLOSE, which the manager queues
+  and cannot make wait, may pass the window by a headroom (a quarter of it, at least
+  16 KiB), holding DATA back until ACKs arrive. Running out of headroom means the peer has
+  stopped acknowledging: a local `open()` fails (try later), and a CLOSE ends dilation
+  (`the peer is not acknowledging our records`). That stops a peer that keeps opening
+  subchannels we refuse or close and never ACKs our CLOSEs. Reads drain per-subchannel
   buffers; when any buffer passes `receive_buffer` (1 MiB) the manager stops reading the
   connection until it drains to half — upstream's "pause everything if any subchannel is
   full". Consequence, as in Python: an unaccepted or unread subchannel stalls the others
   (and the leader's keepalive, after two intervals).
+  **Receive budget** (finding r2#1): counts alone (64 queued records, 256 pending opens,
+  4096 subchannels) let a key-holding peer park gigabytes, so everything it can make us
+  hold shares one byte budget, `receive_budget` (64 MiB): records the reader has queued for
+  the manager (a frame being read is charged twice its length, since ciphertext and
+  plaintext briefly coexist), the names of opens waiting for a listener, and every
+  subchannel buffer. The charge is taken before a frame is read and travels with its bytes
+  (`budget.rs`), shrinking as the application reads and released when they are dropped;
+  when the budget is spent the reader stops reading the socket. A subprotocol name may be
+  at most 256 bytes; a longer OPEN is refused.
 - **API**: `dilation::enable`, `dilation::dilate(wormhole, DilationConfig) -> Dilated`
   (consumes the wormhole; later app messages are discarded), `Dilated::{when_dilated,
   open, listen, status, close}`, `DilationConfig {relays, listen, advertise_addresses,
@@ -527,6 +564,9 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
 ## Known limitations
 
 - No Tor hints yet (`tor-tcp-v1` hints are parsed and ignored).
-- Dilation is a library only: no CLI feature uses it yet. The deprecated control
+- Dilation is a library only: no CLI feature uses it yet.
+- Dilation cannot receive a single record over 32 MiB, which a Python application sends if
+  it writes more than ~32 MiB in one `transport.write()`: dilation stops with
+  `RecordTooLarge` (finding r2#5). Streaming such records is not implemented. The deprecated control
   channel, per-subchannel flow control and Tor hints are not implemented (upstream has
   the first two only as TODOs).

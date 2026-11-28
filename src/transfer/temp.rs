@@ -115,11 +115,10 @@ impl Drop for TempPath {
 ///   some network mounts) falls through to the next rule.
 /// - Elsewhere, and on that fallback, a regular file is hard-linked to `to` (`link` never
 ///   replaces, so it is atomic too) and then unlinked from `from`.
-/// - A directory with no atomic rename (other Unixes, or the fallback) is checked, then
-///   renamed: a racer creating `to` in between can still lose to us. On Windows that case is
-///   safe anyway, since `MoveFileExW` never replaces an existing directory or makes a
-///   directory replace a file; elsewhere it is the one remaining window, documented in
-///   DESIGN.md.
+/// - A directory with no atomic rename is refused with `Unsupported` on Unix (other Unixes,
+///   or the fallback), because nothing short of that primitive stops a racer's empty
+///   directory being replaced (finding r2#8). On Windows the plain rename is used: it never
+///   replaces an existing directory or makes a directory replace a file.
 fn rename_no_replace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
@@ -130,20 +129,49 @@ fn rename_no_replace(from: &Path, to: &Path, is_dir: bool) -> io::Result<()> {
             Err(err) => return Err(err.into()),
         }
     }
+    rename_without_atomic(from, to, is_dir, &|| {})
+}
+
+/// The no-atomic-rename half of [`rename_no_replace`]. `before_publish` runs just before
+/// the step that publishes; tests use it to play the racer.
+fn rename_without_atomic(
+    from: &Path,
+    to: &Path,
+    is_dir: bool,
+    before_publish: &dyn Fn(),
+) -> io::Result<()> {
     if !is_dir {
+        before_publish();
         fs::hard_link(from, to)?;
         // The data is published; a leftover temp name is only clutter, and Drop is disarmed
         // by our caller only on success, so remove it here and ignore failure.
         let _ = fs::remove_file(from);
         return Ok(());
     }
-    if fs::symlink_metadata(to).is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("refusing to overwrite {}", to.display()),
-        ));
-    }
+    before_publish();
+    publish_directory_without_atomic(from, to)
+}
+
+/// Windows: `MoveFileExW` never replaces an existing directory and never lets a directory
+/// replace a file, so the plain rename is already no-replace for a directory.
+#[cfg(windows)]
+fn publish_directory_without_atomic(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
+}
+
+/// Unix without an atomic no-replace rename: a plain `rename` silently replaces an empty
+/// directory created a moment earlier, and checking first only narrows that window
+/// (finding r2#8). Refuse instead of publishing with a weaker guarantee than we promise.
+#[cfg(not(windows))]
+fn publish_directory_without_atomic(_from: &Path, to: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "cannot safely create {}: this system or filesystem has no atomic no-replace \
+             rename for directories; receive into a local Linux or macOS filesystem instead",
+            to.display()
+        ),
+    ))
 }
 
 /// `.{stem}.{8 random hex}.part`; the stem is cut to keep the name well under NAME_MAX.
@@ -236,5 +264,37 @@ mod tests {
         fs::create_dir(&target).unwrap();
         assert!(temp.persist(&target, false).is_err());
         assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    }
+
+    /// Finding r2#8: without an atomic no-replace rename, publishing must never replace a
+    /// path another process creates at the last moment: a file loses to a racing file, and
+    /// a directory to a racing (empty) directory.
+    #[test]
+    fn fallback_never_replaces_a_racing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("final");
+        let (temp, mut file) = TempPath::create_file(dir.path(), "final").unwrap();
+        file.write_all(b"ours").unwrap();
+        let racer = || fs::write(&target, b"theirs").unwrap();
+        assert!(rename_without_atomic(temp.path(), &target, false, &racer).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+
+        let target = dir.path().join("tree");
+        let temp = TempPath::create_dir(dir.path(), "tree").unwrap();
+        fs::write(temp.path().join("inner"), b"x").unwrap();
+        let racer = || fs::create_dir(&target).unwrap();
+        let result = rename_without_atomic(temp.path(), &target, true, &racer);
+        assert!(result.is_err(), "the racer's directory was replaced");
+        #[cfg(unix)]
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            fs::read_dir(&target).unwrap().count(),
+            0,
+            "racer's dir intact"
+        );
+        assert!(
+            temp.path().join("inner").exists(),
+            "staging kept for cleanup"
+        );
     }
 }
