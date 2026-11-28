@@ -3,5 +3,7 @@
 
 mod events;
 pub mod plain;
+pub mod theme;
+pub mod tui;
 
 pub use events::{Direction, Event, OfferKind, TransitPath};

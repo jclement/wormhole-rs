@@ -6,7 +6,7 @@
 //! (`build_noise`, prologues). A frame is a 4-byte big-endian length followed by that many
 //! bytes; after the handshake each frame is one record, encrypted as consecutive Noise
 //! messages of at most 65535 bytes (65519 of plaintext), with no inner length fields. Noise
-//! itself is `snow` (DESIGN.md §dilation, decision 8); the leader is the initiator, and no
+//! itself is `snow` (DESIGN.md §dilation, decision 9); the leader is the initiator, and no
 //! Noise prologue is set (Python sets none).
 
 use snow::{HandshakeState, StatelessTransportState};

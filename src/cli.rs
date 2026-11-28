@@ -7,6 +7,7 @@
 //! a usage error (clap's convention), 130 when cancelled with Ctrl-C.
 
 mod lineedit;
+mod render;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -22,11 +23,14 @@ use wormhole::transfer::{
 };
 use wormhole::transit::TransitConfig;
 use wormhole::ui::plain::{PlainOptions, PlainRenderer, PlainRole};
+use wormhole::ui::tui::{self, Outcome, Role, TuiOptions};
 use wormhole::ui::{Event, OfferKind};
+
+use render::{CliPrompter, Renderer, TuiRenderer};
 
 /// `--version` output: the version and a tagline.
 const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
+    env!("WORMHOLE_VERSION"),
     " — get things from one computer to another, safely (magic-wormhole compatible)"
 );
 
@@ -182,30 +186,62 @@ async fn run(cli: Cli) -> i32 {
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             handle.cancel();
-            // A second Ctrl-C means "now": skip the tidy close.
+            // A second Ctrl-C means "now": skip the tidy close (but give the shell its cursor
+            // back if the TUI had hidden it; exit() runs no destructors).
             if tokio::signal::ctrl_c().await.is_ok() {
+                tui::restore_terminal();
                 std::process::exit(130);
             }
         }
     });
-    let renderer = make_renderer(&cli);
+    let renderer = make_renderer(&cli, &cancel);
     let result = dispatch(cli, &renderer, &cancel).await;
+    if let Err(err) = &result {
+        renderer.emit(Event::Failed(describe_error(err)));
+    }
+    let outcome = renderer.finish().await;
+    exit_code(&result, outcome.as_ref())
+}
+
+/// 0 on success, 130 when cancelled, 1 for any other failure. The TUI's view only matters when
+/// the transfer failed: if the panel ended as interrupted (Ctrl-C), the failure that followed
+/// is the cancellation winding down, so it is 130 like the plain path's `Cancelled`.
+fn exit_code(result: &Result<(), TransferError>, outcome: Option<&Outcome>) -> i32 {
     match result {
         Ok(()) => 0,
-        Err(err) => {
-            renderer.emit(Event::Failed(describe_error(&err)));
-            if matches!(err, TransferError::Cancelled) {
-                130
-            } else {
-                1
-            }
-        }
+        Err(TransferError::Cancelled) => 130,
+        Err(_) if outcome == Some(&Outcome::Interrupted) => 130,
+        Err(_) => 1,
     }
 }
 
-/// THE UI SWITCH POINT. Until `ui::tui` lands this is always the plain renderer; then:
-/// TUI when stdout is a terminal and neither `--plain`, `NO_COLOR` nor `CI` is set.
-fn make_renderer(cli: &Cli) -> PlainRenderer {
+/// THE UI SWITCH POINT: the TUI for `send`/`receive` when stdout is a terminal and neither
+/// `--plain`, `--hide-progress`, `CI` nor `TERM=dumb` says otherwise (`tui::should_use_tui`;
+/// `NO_COLOR` keeps the TUI and drops its colour). `ssh` always uses plain lines: its
+/// prompts and messages are printed directly. Everything non-interactive (pipes, the
+/// interop harness's `docker exec -T`) therefore gets the Python-exact plain output.
+fn make_renderer(cli: &Cli, cancel: &CancelToken) -> Renderer {
+    let tui_role = match &cli.command {
+        Command::Send(args) => Some((Role::Send, &args.common)),
+        Command::Receive(args) => Some((Role::Receive, &args.common)),
+        Command::Ssh(_) => None,
+    };
+    if let Some((role, common)) = tui_role
+        && tui::should_use_tui(cli.plain, common.hide_progress)
+    {
+        let opts = TuiOptions {
+            verify: common.verify,
+            qr: matches!(&cli.command, Command::Send(args) if qr_wanted(args)),
+            zero_mode: common.zeromode,
+            allocate: matches!(&cli.command, Command::Receive(args) if args.allocate),
+            ..TuiOptions::new(role)
+        };
+        return Renderer::Tui(TuiRenderer::new(opts, cancel.clone()));
+    }
+    Renderer::Plain(make_plain_renderer(cli))
+}
+
+fn make_plain_renderer(cli: &Cli) -> PlainRenderer {
     let (role, common, qr) = match &cli.command {
         Command::Send(args) => (PlainRole::Send, Some(&args.common), qr_wanted(args)),
         Command::Receive(args) if args.allocate => {
@@ -241,7 +277,7 @@ fn qr_wanted(args: &SendArgs) -> bool {
 
 async fn dispatch(
     cli: Cli,
-    renderer: &PlainRenderer,
+    renderer: &Renderer,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
     let listen = match &cli.command {
@@ -260,7 +296,10 @@ async fn dispatch(
     }
     let cwd =
         std::env::current_dir().map_err(TransferError::io("finding the current directory"))?;
-    let prompter = TerminalPrompter;
+    let prompter = CliPrompter {
+        inner: TerminalPrompter,
+        tui: renderer.tui(),
+    };
     match cli.command {
         Command::Send(args) => run_send(&config, args, cwd, renderer, &prompter, cancel).await,
         Command::Receive(args) => {
@@ -274,8 +313,8 @@ async fn run_send(
     config: &TransferConfig,
     args: SendArgs,
     cwd: PathBuf,
-    renderer: &PlainRenderer,
-    prompter: &TerminalPrompter,
+    renderer: &Renderer,
+    prompter: &CliPrompter<'_, TerminalPrompter>,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
     let code = match (args.common.zeromode, args.code) {
@@ -313,8 +352,8 @@ async fn run_receive(
     config: &TransferConfig,
     args: ReceiveArgs,
     cwd: PathBuf,
-    renderer: &PlainRenderer,
-    prompter: &TerminalPrompter,
+    renderer: &Renderer,
+    prompter: &CliPrompter<'_, TerminalPrompter>,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
     if !args.code.is_empty() && args.allocate {
@@ -362,7 +401,7 @@ async fn run_ssh(
     config: &TransferConfig,
     command: SshCommand,
     cancel: &CancelToken,
-    renderer: &PlainRenderer,
+    renderer: &Renderer,
 ) -> Result<(), TransferError> {
     match command {
         SshCommand::Invite { code_length, user } => {
@@ -594,6 +633,23 @@ mod tests {
         ));
         let cli = parse(&["recieve", "1-a-b"]);
         assert!(matches!(cli.command, Command::Receive(_)));
+    }
+
+    #[test]
+    fn exit_codes_match_the_plain_path_whatever_the_tui_saw() {
+        let failed = Err(TransferError::HashMismatch);
+        let cancelled = Err(TransferError::Cancelled);
+        assert_eq!(exit_code(&Ok(()), None), 0);
+        assert_eq!(exit_code(&Ok(()), Some(&Outcome::Interrupted)), 0);
+        assert_eq!(exit_code(&cancelled, None), 130);
+        assert_eq!(exit_code(&cancelled, Some(&Outcome::Interrupted)), 130);
+        assert_eq!(exit_code(&failed, None), 1);
+        assert_eq!(exit_code(&failed, Some(&Outcome::Failed("x".into()))), 1);
+        assert_eq!(
+            exit_code(&failed, Some(&Outcome::Interrupted)),
+            130,
+            "a failure while winding down from Ctrl-C is still a cancel"
+        );
     }
 
     #[test]
