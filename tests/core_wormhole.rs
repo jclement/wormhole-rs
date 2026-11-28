@@ -298,10 +298,10 @@ async fn pre_pake_flood_is_refused_not_buffered() {
             while let Some(Ok(frame)) = read.next().await {
                 let Ok(text) = frame.to_text() else { continue };
                 let value: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-                if value["type"] == "claimed" {
-                    if let Some(tx) = claimed_tx.take() {
-                        let _ = tx.send(value["mailbox"].as_str().unwrap_or("").to_owned());
-                    }
+                if value["type"] == "claimed"
+                    && let Some(tx) = claimed_tx.take()
+                {
+                    let _ = tx.send(value["mailbox"].as_str().unwrap_or("").to_owned());
                 }
             }
         });

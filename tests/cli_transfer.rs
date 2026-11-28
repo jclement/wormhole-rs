@@ -458,12 +458,13 @@ fn run_on_pty(
                 let _ = keyboard.write_all(b"\x1b[1;1R");
                 answered += 1;
             }
-            if let Some((wanted, keys)) = &trigger {
-                if !typed && text.contains(wanted.as_str()) {
-                    thread::sleep(Duration::from_millis(200)); // let raw mode settle
-                    let _ = keyboard.write_all(keys);
-                    typed = true;
-                }
+            if let Some((wanted, keys)) = &trigger
+                && !typed
+                && text.contains(wanted.as_str())
+            {
+                thread::sleep(Duration::from_millis(200)); // let raw mode settle
+                let _ = keyboard.write_all(keys);
+                typed = true;
             }
             let _ = keyboard.flush();
         }
