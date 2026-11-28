@@ -2,5 +2,6 @@
 //! renders them, chosen by whether stdout is a terminal. See DESIGN.md §"ui".
 
 mod events;
+pub mod plain;
 
 pub use events::{Direction, Event, OfferKind, TransitPath};

@@ -1,0 +1,529 @@
+//! Command-line parsing and wiring: clap definitions mirroring the Python client's flags
+//! (DESIGN.md §"CLI contract"), a terminal [`Prompter`], Ctrl-C handling, and the mapping
+//! from errors to messages and exit codes. Everything protocol-shaped lives in
+//! `wormhole::transfer`; this file only translates between it and a shell.
+//!
+//! Exit codes: 0 on success, 1 on any failure (wrong code, rejection, I/O, protocol), 2 on
+//! a usage error (clap's convention), 130 when cancelled with Ctrl-C.
+
+mod lineedit;
+
+use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+
+use wormhole::core::WormholeError;
+use wormhole::transfer::receive::{CodeSource, ReceiveOptions, receive};
+use wormhole::transfer::send::{SendOptions, SendWhat, send};
+use wormhole::transfer::{
+    CancelToken, EventSink, NameplateLister, Prompter, TransferConfig, TransferError, ssh,
+};
+use wormhole::transit::TransitConfig;
+use wormhole::ui::plain::{PlainOptions, PlainRenderer, PlainRole};
+use wormhole::ui::{Event, OfferKind};
+
+/// `--version` output: the version and a tagline.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " — get things from one computer to another, safely (magic-wormhole compatible)"
+);
+
+/// Create a Magic Wormhole and communicate through it.
+///
+/// Wormholes are created by speaking the same magic CODE in two different places at the
+/// same time. Wormholes are secure against anyone who doesn't use the same code.
+#[derive(Debug, Parser)]
+#[command(name = "wormhole-rs", version = VERSION)]
+pub struct Cli {
+    /// rendezvous relay to use
+    #[arg(long, global = true, value_name = "URL", env = "WORMHOLE_RELAY_URL",
+          default_value = wormhole::DEFAULT_MAILBOX_URL)]
+    relay_url: String,
+    /// transit relay to use
+    #[arg(long, global = true, value_name = "tcp:HOST:PORT", env = "WORMHOLE_TRANSIT_HELPER",
+          default_value = wormhole::DEFAULT_TRANSIT_RELAY)]
+    transit_helper: String,
+    /// appid to use
+    #[arg(long, global = true, value_name = "APPID")]
+    appid: Option<String>,
+    /// plain line output even on a terminal (the TUI's off switch)
+    #[arg(long, global = true)]
+    plain: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Send a text message, file, or directory
+    #[command(visible_alias = "tx")]
+    Send(SendArgs),
+    /// Receive a text message, file, or directory (from 'wormhole send')
+    #[command(visible_aliases = ["rx", "recv"], alias = "recieve")]
+    Receive(ReceiveArgs),
+    /// Facilitate sending/receiving SSH public keys
+    #[command(subcommand)]
+    Ssh(SshCommand),
+}
+
+/// Options `send` and `receive` share (upstream's `CommonArgs`).
+#[derive(Debug, Args)]
+struct CommonArgs {
+    /// enable no-code anything-goes mode
+    #[arg(short = '0')]
+    zeromode: bool,
+    /// length of code (in bytes/words)
+    #[arg(short = 'c', long, value_name = "NUMWORDS")]
+    code_length: Option<usize>,
+    /// display verification string (and wait for approval)
+    #[arg(short = 'v', long)]
+    verify: bool,
+    /// suppress progress-bar display
+    #[arg(long)]
+    hide_progress: bool,
+    /// (debug) open a listening socket for Transit (the default)
+    #[arg(long, overrides_with = "no_listen", hide = true)]
+    listen: bool,
+    /// (debug) don't open a listening socket for Transit (relay only)
+    #[arg(long, overrides_with = "listen")]
+    no_listen: bool,
+}
+
+#[derive(Debug, Args)]
+struct SendArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// human-generated code phrase
+    #[arg(long, value_name = "CODE")]
+    code: Option<String>,
+    /// text message to send, instead of a file. Use '-' to read from stdin.
+    #[arg(long, value_name = "MESSAGE", allow_hyphen_values = true)]
+    text: Option<String>,
+    /// Generate and show ASCII-based QR code. (the default) [env: WORMHOLE_QR]
+    #[arg(long, overrides_with = "no_qr")]
+    qr: bool,
+    /// Don't show the QR code.
+    #[arg(long, overrides_with = "qr")]
+    no_qr: bool,
+    /// the file or directory to send
+    what: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ReceiveArgs {
+    #[command(flatten)]
+    common: CommonArgs,
+    /// refuse file transfers, only accept text transfers
+    #[arg(short = 't', long)]
+    only_text: bool,
+    /// accept file transfer without asking for confirmation
+    #[arg(long, env = "WORMHOLE_ACCEPT_FILE")]
+    accept_file: bool,
+    /// The file or directory to create, overriding the name suggested by the sender. If
+    /// the directory exists already, the incoming transfer will be put inside it.
+    #[arg(short = 'o', long, value_name = "FILENAME|DIRNAME")]
+    output_file: Option<PathBuf>,
+    /// Allocate a fresh code (do not prompt for one)
+    #[arg(short = 'a', long)]
+    allocate: bool,
+    /// the code from the sender (prompted for, with tab completion, if omitted)
+    code: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SshCommand {
+    /// Add a public-key to a ~/.ssh/authorized_keys file
+    Invite {
+        /// length of code (in bytes/words)
+        #[arg(short = 'c', long, value_name = "NUMWORDS", default_value_t = 2)]
+        code_length: usize,
+        /// Add to USER's ~/.ssh/authorized_keys
+        #[arg(short = 'u', long, value_name = "USER")]
+        user: Option<String>,
+    },
+    /// Send your SSH public-key
+    ///
+    /// In response to a 'wormhole ssh invite' this will send the public-key you specify
+    /// (if there's only one in ~/.ssh/* that will be sent).
+    Accept {
+        code: String,
+        /// the public key file (or a directory to look for *.pub files in)
+        #[arg(short = 'F', long, value_name = "PATH")]
+        key_file: Option<PathBuf>,
+        /// Skip confirmation prompt to send key
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
+}
+
+/// Parses the command line, runs it, and returns the process exit code.
+pub fn main() -> i32 {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            eprintln!("ERROR: cannot start the async runtime: {err}");
+            return 1;
+        }
+    };
+    let code = runtime.block_on(run(cli));
+    // A prompt may still be blocked reading stdin after a Ctrl-C; don't wait for it.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    code
+}
+
+async fn run(cli: Cli) -> i32 {
+    let (handle, cancel) = CancelToken::new();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            handle.cancel();
+            // A second Ctrl-C means "now": skip the tidy close.
+            if tokio::signal::ctrl_c().await.is_ok() {
+                std::process::exit(130);
+            }
+        }
+    });
+    let renderer = make_renderer(&cli);
+    let result = dispatch(cli, &renderer, &cancel).await;
+    match result {
+        Ok(()) => 0,
+        Err(err) => {
+            renderer.emit(Event::Failed(describe_error(&err)));
+            if matches!(err, TransferError::Cancelled) { 130 } else { 1 }
+        }
+    }
+}
+
+/// THE UI SWITCH POINT. Until `ui::tui` lands this is always the plain renderer; then:
+/// TUI when stdout is a terminal and neither `--plain`, `NO_COLOR` nor `CI` is set.
+fn make_renderer(cli: &Cli) -> PlainRenderer {
+    let (role, common, qr) = match &cli.command {
+        Command::Send(args) => (PlainRole::Send, Some(&args.common), qr_wanted(args)),
+        Command::Receive(args) if args.allocate => (PlainRole::ReceiveAllocate, Some(&args.common), false),
+        Command::Receive(args) => (PlainRole::Receive, Some(&args.common), false),
+        Command::Ssh(SshCommand::Invite { .. }) => (PlainRole::SshInvite, None, false),
+        Command::Ssh(SshCommand::Accept { .. }) => (PlainRole::SshAccept, None, false),
+    };
+    PlainRenderer::new(PlainOptions {
+        role,
+        verify: common.is_some_and(|c| c.verify),
+        zero_mode: common.is_some_and(|c| c.zeromode),
+        qr,
+        hide_progress: common.is_none_or(|c| c.hide_progress),
+    })
+}
+
+/// `--qr` is the default; `--no-qr`, or `WORMHOLE_QR` set to a false value, turns it off
+/// (click's boolean env parsing: 0/false/no/off). An explicit `--qr` beats the env var.
+fn qr_wanted(args: &SendArgs) -> bool {
+    if args.no_qr {
+        return false;
+    }
+    if args.qr {
+        return true;
+    }
+    let env = std::env::var("WORMHOLE_QR").unwrap_or_default().to_ascii_lowercase();
+    !matches!(env.as_str(), "0" | "false" | "no" | "off" | "f" | "n")
+}
+
+async fn dispatch(cli: Cli, renderer: &PlainRenderer, cancel: &CancelToken) -> Result<(), TransferError> {
+    let listen = match &cli.command {
+        Command::Send(SendArgs { common, .. }) | Command::Receive(ReceiveArgs { common, .. }) => {
+            !common.no_listen
+        }
+        Command::Ssh(_) => true,
+    };
+    let mut transit = TransitConfig::default()
+        .with_relay(&cli.transit_helper)
+        .map_err(|err| TransferError::Usage(format!("{err}; expected tcp:HOST:PORT")))?;
+    transit.allow_direct = listen;
+    let mut config = TransferConfig::new(cli.relay_url.clone(), transit);
+    if let Some(appid) = &cli.appid {
+        config.appid = appid.clone();
+    }
+    let cwd = std::env::current_dir().map_err(TransferError::io("finding the current directory"))?;
+    let prompter = TerminalPrompter;
+    match cli.command {
+        Command::Send(args) => run_send(&config, args, cwd, renderer, &prompter, cancel).await,
+        Command::Receive(args) => run_receive(&config, args, cwd, renderer, &prompter, cancel).await,
+        Command::Ssh(command) => run_ssh(&config, command, cancel, renderer).await,
+    }
+}
+
+async fn run_send(
+    config: &TransferConfig,
+    args: SendArgs,
+    cwd: PathBuf,
+    renderer: &PlainRenderer,
+    prompter: &TerminalPrompter,
+    cancel: &CancelToken,
+) -> Result<(), TransferError> {
+    let code = match (args.common.zeromode, args.code) {
+        (true, Some(_)) => return Err(TransferError::Usage("-0 cannot be combined with --code".into())),
+        (true, None) => Some("0-".to_owned()),
+        (false, code) => code,
+    };
+    let what = match (args.text, args.what) {
+        (Some(text), _) if text == "-" => {
+            renderer.status("Reading text message from stdin..");
+            let mut text = String::new();
+            io::stdin()
+                .read_to_string(&mut text)
+                .map_err(TransferError::io("reading stdin"))?;
+            SendWhat::Text(text)
+        }
+        (Some(text), _) => SendWhat::Text(text),
+        (None, Some(path)) => SendWhat::Path(path),
+        (None, None) => SendWhat::Text(read_prompted_line("Text to send: ")?),
+    };
+    let options = SendOptions {
+        code,
+        code_length: args.common.code_length.unwrap_or(2),
+        verify: args.common.verify,
+        cwd,
+    };
+    send(config, what, &options, renderer, prompter, cancel).await
+}
+
+async fn run_receive(
+    config: &TransferConfig,
+    args: ReceiveArgs,
+    cwd: PathBuf,
+    renderer: &PlainRenderer,
+    prompter: &TerminalPrompter,
+    cancel: &CancelToken,
+) -> Result<(), TransferError> {
+    if !args.code.is_empty() && args.allocate {
+        return Err(TransferError::Usage("Cannot specify a code when using --allocate".into()));
+    }
+    if args.common.code_length.is_some() && !args.allocate {
+        return Err(TransferError::Usage("Must use --allocate with --code-length".into()));
+    }
+    if args.code.len() > 1 {
+        return Err(TransferError::Usage(format!(
+            "Pass either no code or just one code; you passed {}: {}",
+            args.code.len(),
+            args.code.join(", ")
+        )));
+    }
+    let code_length = args.common.code_length.unwrap_or(2);
+    let code = match (args.common.zeromode, args.code.into_iter().next()) {
+        (true, Some(_)) => return Err(TransferError::Usage("-0 cannot be combined with a code".into())),
+        (true, None) => CodeSource::Given("0-".into()),
+        (false, Some(code)) => CodeSource::Given(code),
+        (false, None) if args.allocate => CodeSource::Allocate { code_length },
+        (false, None) => CodeSource::Prompt { code_length },
+    };
+    let options = ReceiveOptions {
+        code,
+        accept_file: args.accept_file,
+        output: args.output_file,
+        only_text: args.only_text,
+        cwd,
+    };
+    receive(config, &options, renderer, prompter, cancel).await.map(drop)
+}
+
+async fn run_ssh(
+    config: &TransferConfig,
+    command: SshCommand,
+    cancel: &CancelToken,
+    renderer: &PlainRenderer,
+) -> Result<(), TransferError> {
+    match command {
+        SshCommand::Invite { code_length, user } => {
+            let plan = ssh::plan_invite(&ssh::ssh_dir_for(user.as_deref())?)?;
+            for note in &plan.notes {
+                println!("{note}");
+            }
+            let key = ssh::invite(config, &plan, code_length, renderer, cancel).await?;
+            println!(
+                "Appended key type='{}' id='{}' to '{}'",
+                key.kind,
+                key.key_id,
+                plan.authorized_keys.display()
+            );
+            Ok(())
+        }
+        SshCommand::Accept { code, key_file, yes } => {
+            let home = ssh::home_dir().unwrap_or_default();
+            let key = ssh::find_public_key(key_file.as_deref(), &home, choose_key)?;
+            println!("Sending public key type='{}' keyid='{}'", key.kind, key.key_id);
+            if !yes && !confirm(&format!("Really send public key '{}' ? [y/N]: ", key.key_id))? {
+                println!("Aborted!");
+                return Err(TransferError::Rejected("not sending the key".into()));
+            }
+            ssh::accept(config, &code, &key, renderer, cancel).await?;
+            println!("Key sent.");
+            Ok(())
+        }
+    }
+}
+
+/// Upstream's key menu: "Multiple public-keys found: ... Send which one?".
+fn choose_key(names: &[String]) -> Option<usize> {
+    let menu: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("  {i}: {n}")).collect();
+    loop {
+        let answer = read_prompted_line(&format!(
+            "Multiple public-keys found:\n{}\nSend which one?: ",
+            menu.join("\n")
+        ))
+        .ok()?;
+        if let Ok(index) = answer.trim().parse::<usize>()
+            && index < names.len()
+        {
+            return Some(index);
+        }
+    }
+}
+
+fn confirm(question: &str) -> Result<bool, TransferError> {
+    let answer = read_prompted_line(question)?;
+    Ok(answer.trim().to_ascii_lowercase().starts_with('y'))
+}
+
+/// Prints `prompt` on stderr and reads one line from stdin (without its newline). EOF is
+/// an error: there is no answer to act on.
+fn read_prompted_line(prompt: &str) -> Result<String, TransferError> {
+    eprint!("{prompt}");
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let read = io::stdin()
+        .lock()
+        .read_line(&mut line)
+        .map_err(TransferError::io("reading stdin"))?;
+    if read == 0 {
+        return Err(TransferError::Usage("no answer (end of input)".into()));
+    }
+    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
+}
+
+/// Python-style messages: `TransferError: ...` for transfer failures, `ERROR: ...` with
+/// upstream's wording for the well-known ones.
+fn describe_error(err: &TransferError) -> String {
+    match err {
+        TransferError::Wormhole(WormholeError::WrongCode) => "ERROR:  Key confirmation failed. Either you or your correspondent\n\
+             typed the code wrong, or a would-be man-in-the-middle attacker guessed\n\
+             incorrectly. Try sending the file again."
+            .into(),
+        TransferError::Wormhole(WormholeError::Server(reason)) if reason.contains("crowded") => {
+            "ERROR: Too many peers have attempted to connect to this mailbox. Try again with \
+             your intended peer, making sure you get a brand-new code and that it is \
+             transcribed correctly. If this keeps happening, it may be due to an attack."
+                .into()
+        }
+        TransferError::Wormhole(other) => format!("ERROR: {other}"),
+        TransferError::Transit(other) => format!("ERROR: {other}"),
+        TransferError::Cancelled => "ERROR: cancelled".into(),
+        TransferError::Usage(message) => format!("ERROR: {message}"),
+        other => format!("TransferError: {other}"),
+    }
+}
+
+/// Asks on the terminal. Every read runs on a blocking thread so the transfer's other
+/// tasks (and Ctrl-C) keep running.
+struct TerminalPrompter;
+
+impl Prompter for TerminalPrompter {
+    async fn confirm_verifier(&self, verifier: &str) -> bool {
+        let prompt = format!("Verifier {verifier}. ok? (yes/no): ");
+        blocking(move || loop {
+            match read_prompted_line(&prompt).map(|a| a.to_ascii_lowercase()) {
+                Ok(answer) if answer == "yes" => return true,
+                Ok(answer) if answer == "no" => return false,
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        })
+        .await
+    }
+
+    async fn accept_offer(&self, _offer: &OfferKind) -> bool {
+        blocking(|| match read_prompted_line("ok? (Y/n): ") {
+            Ok(answer) => answer.is_empty() || answer.to_ascii_lowercase().starts_with('y'),
+            Err(_) => false,
+        })
+        .await
+    }
+
+    async fn input_code(&self, lister: NameplateLister, code_length: usize) -> Option<String> {
+        blocking(move || {
+            let prompt = "Enter receive wormhole code: ";
+            if !io::stdin().is_terminal() {
+                return read_prompted_line(prompt).ok();
+            }
+            let complete = |line: &str| {
+                let nameplates = if line.contains('-') { Vec::new() } else { lister.list_blocking() };
+                wormhole::core::wordlist::complete_code(line, &nameplates, code_length)
+            };
+            let (code, used_tab) = lineedit::read_line(prompt, complete).ok()??;
+            if !used_tab {
+                eprintln!(" (note: you can use <Tab> to complete words)");
+            }
+            Some(code)
+        })
+        .await
+    }
+}
+
+/// Runs a blocking closure off the runtime; a panicked closure counts as "no".
+async fn blocking<T: Send + Default + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    tokio::task::spawn_blocking(f).await.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("wormhole-rs").chain(args.iter().copied())).unwrap()
+    }
+
+    #[test]
+    fn clap_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn python_flags_parse() {
+        let cli = parse(&[
+            "--relay-url", "ws://x:4000/v1", "--transit-helper", "tcp:r:4001", "send",
+            "--hide-progress", "--code", "7-a-b", "-v", "--no-listen", "--no-qr", "file.bin",
+        ]);
+        assert_eq!(cli.relay_url, "ws://x:4000/v1");
+        let Command::Send(args) = cli.command else { panic!() };
+        assert!(args.common.verify && args.common.hide_progress && args.common.no_listen && args.no_qr);
+        assert_eq!(args.code.as_deref(), Some("7-a-b"));
+        assert_eq!(args.what, Some(PathBuf::from("file.bin")));
+
+        let cli = parse(&["rx", "--accept-file", "-o", "out", "--only-text", "-0"]);
+        let Command::Receive(args) = cli.command else { panic!() };
+        assert!(args.accept_file && args.only_text && args.common.zeromode);
+        assert_eq!(args.output_file, Some(PathBuf::from("out")));
+
+        let cli = parse(&["send", "--text", "-"]);
+        let Command::Send(args) = cli.command else { panic!() };
+        assert_eq!(args.text.as_deref(), Some("-"));
+
+        let cli = parse(&["ssh", "accept", "4-x-y", "-y", "-F", "k.pub"]);
+        assert!(matches!(cli.command, Command::Ssh(SshCommand::Accept { yes: true, .. })));
+        let cli = parse(&["ssh", "invite", "-u", "bob", "-c", "3"]);
+        assert!(matches!(cli.command, Command::Ssh(SshCommand::Invite { code_length: 3, .. })));
+        let cli = parse(&["recieve", "1-a-b"]);
+        assert!(matches!(cli.command, Command::Receive(_)));
+    }
+
+    #[test]
+    fn errors_read_like_python() {
+        let wrong = describe_error(&TransferError::Wormhole(WormholeError::WrongCode));
+        assert!(wrong.starts_with("ERROR:  Key confirmation failed."));
+        assert_eq!(
+            describe_error(&TransferError::PeerError("transfer rejected".into())),
+            "TransferError: remote error, transfer abandoned: transfer rejected"
+        );
+        assert_eq!(describe_error(&TransferError::HashMismatch), "TransferError: Transfer failed (bad remote hash)");
+    }
+}
