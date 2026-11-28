@@ -171,7 +171,9 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
   peer direct hint start at once; relays (ours plus the peer's, de-duplicated) start
   `RELAY_DELAY` = 2 s later if there was any direct hint, else immediately, with a further 2 s
   per lower relay priority tier. Per-connection negotiation timeout 60 s; the whole race gives
-  up after 120 s. We cap peer-driven dials (32 direct, 8 relay).
+  up after 120 s. We cap peer-driven dials (32 direct, 8 relay) and concurrent inbound
+  handshakes (16; excess connections are closed on accept, so a flood of silent connections
+  cannot exhaust sockets or crowd out our outbound attempts).
 - **Relay**: first send `please relay <hex(HKDF(key, "transit_relay_token"))> for side <side>\n`,
   where `side` is **8 random bytes as 16 hex chars** (the relay requires `\w{16}`); expect
   `ok\n` (the relay may instead send `bad handshake\n` or `impatient\n`). The relay pairs

@@ -18,6 +18,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -43,6 +44,12 @@ const MAX_REPORTED_FAILURES: usize = 8;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// Listen backlog: enough for every peer hint plus the relay connecting at once.
 const LISTEN_BACKLOG: i32 = 64;
+/// At most this many inbound connections negotiate at once (finding 3). Anyone who can reach
+/// the listener can connect, code or no code, and a silent connection would otherwise hold a
+/// task and a socket for the whole handshake timeout. Excess connections are closed on
+/// accept; outbound attempts are not affected, so a flood cannot stop us reaching the peer.
+/// A real peer opens one inbound connection per hint of ours (a handful).
+const MAX_INBOUND_HANDSHAKES: usize = 16;
 
 /// One transit attempt for one role: create it (which starts listening), send
 /// [`message`](Transit::message) to the peer, then [`connect`](Transit::connect) with the
@@ -367,6 +374,18 @@ struct Race {
     handshake_timeout: Duration,
     failures: Vec<String>,
     failure_count: usize,
+    /// Inbound negotiations currently running, against [`MAX_INBOUND_HANDSHAKES`].
+    inbound_active: Arc<AtomicUsize>,
+}
+
+/// Holds one inbound slot for as long as its task lives; dropping it (task finished or
+/// aborted with the race) gives the slot back.
+struct InboundSlot(Arc<AtomicUsize>);
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Race {
@@ -377,6 +396,7 @@ impl Race {
             handshake_timeout,
             failures: Vec::new(),
             failure_count: 0,
+            inbound_active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -416,8 +436,15 @@ impl Race {
         });
     }
 
-    /// Negotiates on a connection our listener accepted.
+    /// Negotiates on a connection our listener accepted, unless [`MAX_INBOUND_HANDSHAKES`]
+    /// are already running: then the connection is dropped (closed) immediately.
     fn spawn_inbound(&mut self, mut stream: TcpStream, remote: SocketAddr) {
+        if self.inbound_active.load(Ordering::SeqCst) >= MAX_INBOUND_HANDSHAKES {
+            drop(stream);
+            return;
+        }
+        self.inbound_active.fetch_add(1, Ordering::SeqCst);
+        let slot = InboundSlot(Arc::clone(&self.inbound_active));
         let handshakes = Arc::clone(&self.handshakes);
         let limit = self.handshake_timeout;
         // Normalise any IPv4-mapped form (::ffff:a.b.c.d) to a.b.c.d for display.
@@ -427,6 +454,7 @@ impl Race {
             IpAddr::V4(ip) => format!("<-{ip}:{}", remote.port()),
         };
         self.tasks.spawn(async move {
+            let _slot = slot;
             negotiate_within(limit, &mut stream, &handshakes, false)
                 .await
                 .map_err(|e| (description.clone(), e))?;
