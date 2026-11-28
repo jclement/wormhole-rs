@@ -1,0 +1,10 @@
+
+   7-crossover-clockwork
+
+✓ connected, key confirmed
+
+✓─✓─✓─⠇─○  transfer
+↻ relay transit.magic-wormhole
+↓ holiday-photos/ · 37 files ·
+████████░░░░░░░░░░░░░░░░░  35%
+7.0 MiB / 20.0 MiB

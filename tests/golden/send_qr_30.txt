@@ -1,0 +1,7 @@
+
+   7-crossover-clockwork
+
+On the other computer, run:
+wormhole receive + the code
+✓─⠦─○─○─○  peer
+Waiting for the receiver

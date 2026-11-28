@@ -1,0 +1,12 @@
+╭ wormhole-rs · send ──────────── 0:00 ╮
+│                                      │
+│ waiting for a code…                  │
+│                                      │
+│                                      │
+│                                      │
+│ ⠙─○─○─○─○  mailbox                   │
+│ Connecting to the mailbox            │
+│                                      │
+│                                      │
+│                                      │
+╰──────────────────────────────────────╯

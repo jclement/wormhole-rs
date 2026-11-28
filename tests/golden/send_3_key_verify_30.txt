@@ -1,0 +1,7 @@
+
+   7-crossover-clockwork
+
+a3f0c1d2e4b5968778695a4b3c2d1e
+f0e1d2c3b4a5968778695a4b3c2d1e
+✓─✓─⠙─○─○  transit
+Opening a transit connection
