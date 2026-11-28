@@ -1,8 +1,9 @@
 # btop-style TUI mockup: review dumps
 
-Frames from `examples/tui_mockup` (fake data, no network): the **proposed** redesign of the
-send/receive TUI, not what ships today. One frame per scene, at the moment the scene says the
-most, at 100 and 60 columns.
+Frames from `examples/tui_mockup` (fake data, no network): the design review for the
+send/receive TUI, which now ships it (`src/ui/tui/view.rs`; the real screens differ in detail,
+see `tests/golden/`). One frame per scene, at the moment the scene says the most, at 100 and
+60 columns.
 
 - `<scene>-<width>.txt`: plain text (no colour), good for diffs.
 - `<scene>-<width>.ansi`: truecolor; `cat` it in a terminal to see the colours.

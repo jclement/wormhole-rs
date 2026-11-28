@@ -943,3 +943,64 @@ fn strip_sgr(text: &str) -> String {
     }
     out
 }
+
+// ---- Long values found in real use ----
+
+#[test]
+fn a_long_saved_path_is_shown_whole_and_an_ipv6_peer_keeps_its_port() {
+    let peer: SocketAddr = "[2604:3d09:148c:8b00:a105:9e6f:6bfb:16ff]:59576"
+        .parse()
+        .expect("literal address");
+    let path = "/private/tmp/claude-501/a-rather-long-directory-name/with/several/levels/big.bin";
+    let scenario = Scenario {
+        name: "long_values",
+        opts: opts(Role::Receive),
+        events: [
+            vec![
+                (0, mailbox()),
+                (300, Event::Code(CODE.into())),
+                (400, key()),
+            ],
+            vec![
+                (450, file_offer(Direction::Receiving)),
+                (
+                    500,
+                    Event::TransitConnected {
+                        path: TransitPath::Direct { peer },
+                        description: format!("<-{peer}"),
+                    },
+                ),
+            ],
+            progress_until(500, 12 * MIB, 12 * MIB),
+        ]
+        .concat(),
+        render_after_ms: 0,
+    };
+    let live = buffer_text(&render(&scenario, 100, true));
+    assert!(
+        live.contains("peer     [2604:3d09:148c…fb:16ff]:59576"),
+        "{live}"
+    );
+
+    let mut done = scenario;
+    done.events.push((
+        1_800,
+        Event::Done {
+            saved_to: Some(PathBuf::from(path)),
+            sha256: Some(SHA256.into()),
+        },
+    ));
+    for width in [60, 100] {
+        let text = buffer_text(&render(&done, width, true));
+        let joined: String = text
+            .lines()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
+        assert!(joined.contains(path), "the whole path at {width}:\n{text}");
+        assert!(
+            text.lines()
+                .all(|line| line.chars().count() <= usize::from(width)),
+            "{text}"
+        );
+    }
+}

@@ -213,8 +213,9 @@ where
     B: Backend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
-    let top = terminal.get_frame().area().y;
-    terminal.clear().map_err(io::Error::other)?;
+    let area = terminal.get_frame().area();
+    let top = area.y;
+    clear_rows(terminal, area)?;
     terminal
         .set_cursor_position((0, top))
         .map_err(io::Error::other)?;
@@ -292,7 +293,7 @@ where
     if current.height == rows {
         return Ok(());
     }
-    terminal.clear().map_err(io::Error::other)?;
+    clear_rows(terminal, current)?;
     terminal
         .set_cursor_position((0, current.y))
         .map_err(io::Error::other)?;
@@ -302,6 +303,27 @@ where
         viewport: Viewport::Inline(rows),
     };
     *terminal = Terminal::with_options(backend, options).map_err(io::Error::other)?;
+    Ok(())
+}
+
+/// Blanks the rows of `area` one line at a time. ratatui's own `clear` erases from the
+/// viewport's top to the end of the screen, which with the viewport on the screen's first row is
+/// a whole-screen clear, and tmux (`scroll-on-clear`, on by default) then copies the screen into
+/// its history: every screen the TUI showed would pile up in scrollback.
+fn clear_rows<B>(terminal: &mut Terminal<B>, area: Rect) -> io::Result<()>
+where
+    B: Backend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
+    let backend = terminal.backend_mut();
+    for row in area.top()..area.bottom() {
+        backend
+            .set_cursor_position((0, row))
+            .map_err(io::Error::other)?;
+        backend
+            .clear_region(ratatui::backend::ClearType::CurrentLine)
+            .map_err(io::Error::other)?;
+    }
     Ok(())
 }
 

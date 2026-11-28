@@ -437,8 +437,8 @@ impl LiveView<'_> {
     /// there is something to report.
     fn graph_footer(&self, room: usize) -> Option<String> {
         let state = self.state;
-        let peak = state.progress.history.peak();
         let average = state.average_speed(self.now)?;
+        let peak = peak_speed(state, Some(average));
         let both = format!("peak {} · avg {}", format_rate(peak), format_rate(average));
         let average = format!("avg {}", format_rate(average));
         [both, average]
@@ -458,10 +458,17 @@ impl LiveView<'_> {
             ))
             .render(area, buf);
         let inner = Panel::inner(area);
-        let dim = |text: String| vec![Span::styled(text, palette.tone(Tone::Dim))];
+        // Values are shortened in the middle to fit (an IPv6 peer keeps its port).
+        let room = usize::from(inner.width).saturating_sub(1 + LABEL);
+        let dim = |text: String| {
+            vec![Span::styled(
+                ellipsize(&text, room),
+                palette.tone(Tone::Dim),
+            )]
+        };
         let (peer_label, peer) = match &state.transit {
             Some(TransitPath::Direct { peer }) => ("peer", peer.to_string()),
-            Some(TransitPath::Relay { relay }) => ("via", printable(relay)),
+            Some(TransitPath::Relay { relay }) => ("via", relay_address(relay)),
             None => ("peer", "—".to_string()),
         };
         let peer_tone = if state.transit.is_some() {
@@ -474,7 +481,10 @@ impl LiveView<'_> {
             key_value(
                 palette,
                 peer_label,
-                vec![Span::styled(peer, palette.tone(peer_tone))],
+                vec![Span::styled(
+                    ellipsize(&peer, room),
+                    palette.tone(peer_tone),
+                )],
             ),
             key_value(palette, "code", dim(state.code.clone().unwrap_or_default())),
             self.key_row(palette),
@@ -547,7 +557,7 @@ impl LiveView<'_> {
                 path.push(Span::styled(format!(" {peer}"), palette.tone(Tone::Text)));
             }
             Some(TransitPath::Relay { relay }) => {
-                let relay = format!(" {}", printable(relay));
+                let relay = format!(" {}", relay_address(relay));
                 path.push(Span::styled(relay, palette.tone(Tone::Text)));
             }
             None => {}
@@ -1262,11 +1272,18 @@ fn speed_parts(state: &TuiState, now: Instant) -> Vec<String> {
     if let Some(speed) = state.average_speed(now) {
         parts.push(format!("avg {}", format_rate(speed)));
     }
-    let peak = state.progress.history.peak();
+    let peak = peak_speed(state, state.average_speed(now));
     if peak > 0.0 {
         parts.push(format!("peak {}", format_rate(peak)));
     }
     parts
+}
+
+/// The peak speed to report: the highest history sample, but never below the average. The
+/// samples are smoothed, so early in a steady transfer they can trail the exact average; the
+/// true peak is always at least the average, and a "peak" below it would read as a bug.
+fn peak_speed(state: &TuiState, average: Option<f64>) -> f64 {
+    state.progress.history.peak().max(average.unwrap_or(0.0))
 }
 
 /// `⚡ direct 192.168.1.20:52144` / `↻ relay transit.magic-wormhole.io:4001`.
@@ -1281,7 +1298,7 @@ fn path_segment(state: &TuiState, palette: &Palette) -> Option<Vec<Span<'static>
         TransitPath::Relay { relay } => (
             format!("{} relay ", glyphs.relay),
             Tone::Relay,
-            printable(relay),
+            relay_address(relay),
         ),
     };
     Some(vec![
@@ -1532,6 +1549,12 @@ fn plural(count: u64, noun: &str) -> String {
     }
 }
 
+/// A relay hint as people write it: `transit.magic-wormhole.io:4001`, without the `tcp:` that
+/// the hint format puts in front.
+fn relay_address(relay: &str) -> String {
+    printable(relay.strip_prefix("tcp:").unwrap_or(relay))
+}
+
 /// The host and port of a mailbox URL: `relay.magic-wormhole.io:4000`.
 fn server_name(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
@@ -1558,7 +1581,10 @@ fn wrap_segments(
 ) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line = Line::default();
-    for segment in segments {
+    for segment in segments
+        .into_iter()
+        .flat_map(|segment| hard_wrap(segment, width))
+    {
         let mut candidate = line.clone();
         if !candidate.spans.is_empty() {
             candidate.push_span(separator.clone());
@@ -1575,6 +1601,38 @@ fn wrap_segments(
         lines.push(line);
     }
     lines
+}
+
+/// A segment wider than `width` (a long path, a relay address on a narrow terminal, a URL in
+/// an error message) cut into pieces that fit, each character keeping its style, so the card
+/// shows all of it rather than clipping: a saved-to path is something people copy. Anything
+/// that fits passes through.
+fn hard_wrap(segment: Vec<Span<'static>>, width: u16) -> Vec<Vec<Span<'static>>> {
+    let width = usize::from(width.max(1));
+    if Line::from(segment.clone()).width() <= width {
+        return vec![segment];
+    }
+    let cells: Vec<(char, Style)> = segment
+        .iter()
+        .flat_map(|span| span.content.chars().map(move |c| (c, span.style)))
+        .collect();
+    // Cut by display columns, not characters: `⚡` takes two.
+    let mut pieces: Vec<Vec<Span<'static>>> = vec![Vec::new()];
+    let mut used = 0;
+    for (c, style) in cells {
+        let columns = Span::raw(c.to_string()).width();
+        if used + columns > width && used > 0 {
+            pieces.push(Vec::new());
+            used = 0;
+        }
+        used += columns;
+        let piece = pieces.last_mut().expect("never empty");
+        match piece.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(c),
+            _ => piece.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    pieces
 }
 
 /// Joins `segments` with `separator`, keeping as many leading segments as fit in `width`.

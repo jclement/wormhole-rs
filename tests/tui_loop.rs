@@ -353,5 +353,12 @@ async fn growing_at_the_bottom_of_the_screen_scrolls_without_leaving_copies() {
         .iter()
         .position(|row| row.starts_with("╭─┐ ✓ sent"))
         .expect("card");
-    assert!(rows[card + 4..].iter().all(String::is_empty), "{rows:#?}");
+    // The card's height depends on timing (a speed line only once the transfer took 100 ms);
+    // what matters is that nothing follows its bottom border.
+    let bottom = card
+        + rows[card..]
+            .iter()
+            .position(|row| row.starts_with('╰'))
+            .expect("the card's bottom border");
+    assert!(rows[bottom + 1..].iter().all(String::is_empty), "{rows:#?}");
 }
