@@ -93,15 +93,16 @@ pub async fn receive<P: Prompter>(
     let pending = match &options.code {
         CodeSource::Given(code) => cancel.guard(rendezvous.use_code(code)).await?,
         CodeSource::Allocate { code_length } => {
-            let pending = cancel.guard(rendezvous.allocate_code(*code_length)).await?;
-            events.emit(Event::Code(pending.code().to_owned()));
-            pending
+            cancel.guard(rendezvous.allocate_code(*code_length)).await?
         }
         CodeSource::Prompt { code_length } => {
             let code = prompt_for_code(&mut rendezvous, *code_length, prompter, cancel).await?;
             cancel.guard(rendezvous.use_code(&code)).await?
         }
     };
+    // Reported however the code was obtained, so the TUI shows it rather than "waiting for
+    // a code…"; the plain renderer prints it only for --allocate, as Python does.
+    events.emit(Event::Code(pending.code().to_owned()));
     let mut wormhole = establish(pending, events, cancel).await?;
     let result =
         receive_established(&mut wormhole, config, options, events, prompter, cancel).await;

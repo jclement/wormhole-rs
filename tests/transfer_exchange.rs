@@ -109,6 +109,38 @@ async fn text_message_round_trip() {
     assert!(listing(dir.path()).is_empty());
 }
 
+/// Polish P1: a receiver given its code (on the command line or at the prompt) reports it,
+/// so the TUI shows the code instead of "waiting for a code…".
+#[tokio::test]
+async fn receiver_reports_the_code_it_was_given() {
+    let servers = Servers::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = servers.config();
+    let (stx, mut srx) = events();
+    let (rtx, mut rrx) = events();
+    let cancel = CancelToken::never();
+    let yes = Scripted::accepting();
+    let options = send_options(dir.path());
+    let sender = send(
+        &config,
+        SendWhat::Text("hi".into()),
+        &options,
+        &stx,
+        &yes,
+        &cancel,
+    );
+    let recv = async {
+        let code = next_code(&mut srx).await;
+        let options = receive_options(dir.path(), CodeSource::Given(code.clone()));
+        (receive(&config, &options, &rtx, &yes, &cancel).await, code)
+    };
+    let (sent, (received, code)) = within(async { tokio::join!(sender, recv) }).await;
+    sent.unwrap();
+    received.unwrap();
+    let revents = drain(&mut rrx);
+    assert!(revents.contains(&Event::Code(code)), "{revents:?}");
+}
+
 async fn file_round_trip(relay_only: bool, name: &str, data: Vec<u8>) {
     let servers = Servers::start().await;
     let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
