@@ -1,5 +1,8 @@
-//! wormhole-rs binary entry point. Argument parsing lives in the cli module (phase 2).
+//! wormhole-rs binary entry point. Everything lives in the `cli` module (argument parsing,
+//! prompts, exit codes) and the `wormhole` library behind it.
+
+mod cli;
 
 fn main() {
-    println!("wormhole-rs {}", env!("CARGO_PKG_VERSION"));
+    std::process::exit(cli::main());
 }

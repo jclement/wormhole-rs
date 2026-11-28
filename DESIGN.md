@@ -179,34 +179,80 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
 
 ## transfer — application protocol
 
+Verified against upstream `cli/cmd_send.py`, `cmd_receive.py`, `cmd_ssh.py`, `xfer_util.py`
+and wormhole-william `wormhole/send.go`, `recv.go`.
+
 - Text: sender sends `{"offer": {"message": "..."}}`; receiver replies
   `{"answer": {"message_ack": "ok"}}`. No transit.
 - File: sender sends its `transit` message, then `{"offer": {"file": {"filename", "filesize"}}}`.
-  Receiver sends its `transit`, then `{"answer": {"file_ack": "ok"}}` (or `{"error": "transfer rejected"}`).
-  Data flows as records; receiver finally sends one record with `{"ack": "ok", "sha256": "<hex>"}`
-  of the bytes received, and the sender verifies it.
+  The receiver answers the sender's `transit` with its own as soon as it arrives (Python and
+  Go both send theirs before the answer), then `{"answer": {"file_ack": "ok"}}` or
+  `{"error": "transfer rejected"}` (also `"unknown mode"` / `"unknown offer type"`).
+  Data flows as 16 KiB records (Python's size; Go's is 16 KiB minus the tag; neither
+  receiver has a limit). The receiver finally sends one record
+  `{"ack": "ok", "sha256": "<hex>"}` of the bytes received; the sender fails on a mismatch
+  (or on any `ack` other than `ok`). A missing `sha256` is accepted, as Python does.
 - Directory: `{"offer": {"directory": {"mode": "zipfile/deflated", "dirname", "zipsize", "numbytes", "numfiles"}}}`;
-  answer `file_ack`; the payload is a zip.
-- **Receiver safety**: never write outside the target directory (reject absolute paths, `..`,
-  symlinks in zips), refuse to overwrite without `--force`/confirmation, check free space
-  against `filesize`, stop at exactly `filesize` bytes.
-- `wormhole ssh invite|accept`: follow upstream `cli/cmd_ssh.py` (the message shape and
-  authorized_keys handling), including its prompts and its refusal to proceed on oddities.
+  answer `file_ack`; the payload is a zip. `numfiles` counts regular files only and
+  `numbytes` sums their sizes (Python and Go agree). We build the zip in a temp file, as Go
+  does (Python streams a sized zip); symlinks are followed and empty directories kept, as
+  Python's `walk(followlinks=True, preserve_empty=True)` does.
+- A peer message may carry several keys; each is decoded independently (`error` first,
+  then `transit`, then `offer`/`answer`), and unknown keys are ignored.
+- **Receiver safety**: the sender's name is cut to its last component (`/` and `\`), and
+  `""`, `.`, `..` are refused. Destination rules are Python's `_decide_destname`: an
+  existing path is refused unless `-o` named an existing file (replaced only after the new
+  data is complete and verified) or an existing directory (the transfer goes inside it);
+  an existing directory is never replaced. Free space (`statvfs` via rustix) is checked
+  against `filesize` (or `numbytes + zipsize`). Exactly `filesize` bytes are accepted; more
+  is an error. Everything is written under a temporary name in the destination directory
+  and renamed into place only after verification, so errors and Ctrl-C leave nothing.
+  Zip entries: absolute paths, drive prefixes and `..` are refused; so are symlinks,
+  devices, FIFOs and sockets; duplicates are refused (`create_new`); extraction stops as
+  soon as more files than `numfiles` or more decompressed bytes than `numbytes` appear;
+  permission bits are restored as `mode & 0o755` (Python's rule).
+- `--only-text`: upstream parses it but ignores it; we refuse file/directory offers with
+  `transfer rejected`, as its help text promises.
+- `wormhole ssh invite|accept` (appid `lothar.com/wormhole/ssh-add`): the inviter allocates
+  and receives a text offer holding the key line, answers `message_ack`, and appends it to
+  `~/.ssh/authorized_keys` (dir 0700, file 0600, `O_APPEND`). Unlike upstream we refuse a
+  key that is not one printable line starting with an SSH key type and a base64 blob (no
+  smuggled second line or `command=` option), telling the accepter with an `error`.
+  `-u USER` resolves the home from `/etc/passwd` (only the current user on systems whose
+  accounts live elsewhere, e.g. macOS directory services). `-F` accepts a key file as well
+  as upstream's directory.
+- Cancellation: transfers race every wait against a `CancelToken`. Before the key is
+  established, cancelling closes the mailbox with mood `lonely` (via
+  `PendingWormhole::establish_until`); after it, `errory`. A second Ctrl-C exits at once.
 
 ## CLI contract
 
 Flags mirror the Python client so scripts and muscle memory carry over, and so the interop
 harness drives every implementation the same way: global `--relay-url`, `--transit-helper`
-(and the `WORMHOLE_RELAY_URL`/`WORMHOLE_TRANSIT_HELPER` env vars); `send [--code C]
-[--code-length N] [--text T|-] [--hide-progress] [-v/--verify] [--no-listen] [-0] [--qr] [WHAT]`;
-`receive [--accept-file] [-o PATH] [--only-text] [--allocate] [--hide-progress] [-v] [-0] [CODE]`;
-`ssh invite|accept`. In plain (non-TUI) mode the transit path line matches Python's exactly:
-`Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and `Receiving (...)..`, because
-the harness asserts on it.
+(and the `WORMHOLE_RELAY_URL`/`WORMHOLE_TRANSIT_HELPER` env vars), `--appid`, `--plain`;
+`send|tx [--code C] [-c/--code-length N] [--text T|-] [--hide-progress] [-v/--verify]
+[--no-listen] [-0] [--qr/--no-qr] [WHAT]`; `receive|rx|recv [--accept-file] [-o PATH]
+[-t/--only-text] [-a/--allocate] [--hide-progress] [-v] [-0] [-c N] [CODE]`;
+`ssh invite [-c N] [-u USER]`; `ssh accept CODE [-F PATH] [-y]`. Like Python, `--qr` is on
+by default (`WORMHOLE_QR=0` or `--no-qr` turns it off) and encodes
+`wormhole-transfer:<code>`, drawn with Python's half-block layout. `--accept-file` also
+reads `WORMHOLE_ACCEPT_FILE`. Differences: `--no-listen` means relay-only (our transit has
+no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
+(Python prints `repr()`), with control characters escaped only when stdout is a terminal.
+
+In plain (non-TUI) mode every status line matches Python's wording (`ui/plain.rs`), and the
+transit path line exactly: `Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and
+`Receiving (...)..`, because the harness asserts on it. Exit codes: 0 success, 1 failure,
+2 usage error (clap), 130 cancelled. The receive-code prompt has tab completion (nameplates
+fetched from the server on each Tab before the first `-`, then wordlist words) from a
+small crossterm line editor in `src/cli/lineedit.rs`.
 
 ## ui
 
-`transfer` reports progress through `ui::Event` on a channel; it never prints. The CLI picks
+`transfer` reports progress through `ui::Event`s sent to an `EventSink` (a channel, or the
+plain renderer directly, which keeps prompt and status lines in order); it never prints.
+Questions (accept the offer? verifier ok? the code) go through a `transfer::Prompter`, which
+the CLI implements on the terminal and tests script. The CLI picks
 `tui` when stdout is a TTY and `--plain`/`NO_COLOR`/`CI` is not set, otherwise `plain`.
 The TUI shows the code (large, copyable), connection state (mailbox → key → direct/relay
 transit), a progress gauge with throughput and ETA, and the verified sha256 at the end.

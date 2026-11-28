@@ -43,6 +43,12 @@ thiserror = "2"
 socket2 = "0.6"
 if-addrs = "0.15"
 anyhow = "1"
+# `--qr`: Project Nayuki's QR encoder, one file, no dependencies (DESIGN.md decision 7)
+qrcodegen = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+# safe statvfs for the receiver's free-space check; already in the tree via crossterm
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 proptest = "1"
