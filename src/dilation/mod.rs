@@ -83,6 +83,11 @@ pub struct DilationConfig {
     /// Buffered inbound bytes in any one subchannel before we stop reading the connection
     /// (upstream pauses the whole connection when any subchannel is full, and so do we).
     pub receive_buffer: usize,
+    /// Fixes our dilation side (normally 8 random bytes as hex), which decides the role:
+    /// `"ffffffffffffffff"` leads against any random peer, `"0000000000000000"` follows.
+    /// For interop tests only.
+    #[doc(hidden)]
+    pub side_for_tests: Option<String>,
 }
 
 impl Default for DilationConfig {
@@ -96,6 +101,7 @@ impl Default for DilationConfig {
             handshake_timeout: crate::transit::DEFAULT_HANDSHAKE_TIMEOUT,
             send_window: 4 * 1024 * 1024,
             receive_buffer: 1024 * 1024,
+            side_for_tests: None,
         }
     }
 }

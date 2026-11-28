@@ -84,7 +84,10 @@ pub fn spawn(
         weak_commands: commands_tx.downgrade(),
         commands,
         status,
-        my_side: hex::encode(rand::random::<[u8; 8]>()),
+        my_side: config
+            .side_for_tests
+            .clone()
+            .unwrap_or_else(|| hex::encode(rand::random::<[u8; 8]>())),
         version,
         key,
         role: None,
