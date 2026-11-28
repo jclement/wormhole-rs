@@ -508,6 +508,37 @@ async fn rendezvous_lists_nameplates_for_completion() {
     receiver.unwrap().close(Mood::Happy).await.unwrap();
 }
 
+/// Review finding 1: nameplates come from the server and end up printed as completion
+/// candidates; anything but a plain decimal nameplate is dropped before it gets that far.
+/// A hostile server is played by hand: it answers `list` with poisoned entries.
+#[tokio::test]
+async fn listed_nameplates_are_decimal_only() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let welcome = json!({"type": "welcome", "welcome": {}});
+        socket.send(Frame::text(welcome.to_string())).await.unwrap();
+        while let Some(Ok(frame)) = socket.next().await {
+            let Ok(text) = frame.to_text() else { continue };
+            let command: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            if command["type"] == "list" {
+                let reply = json!({"type": "nameplates", "nameplates": [
+                    {"id": "1"}, {"id": "\u{1b}]52;c;cHduZWQ=\u{7}"}, {"id": "12abc"},
+                    {"id": ""}, {"id": "4\u{1b}[2J"}, {"id": "17"},
+                ]});
+                socket.send(Frame::text(reply.to_string())).await.unwrap();
+            }
+        }
+    });
+    let mut rendezvous = Wormhole::connect(WormholeConfig::new(url)).await.unwrap();
+    assert_eq!(rendezvous.list_nameplates().await.unwrap(), vec!["1", "17"]);
+    server.abort();
+}
+
 #[tokio::test]
 async fn unreachable_server_is_an_io_error() {
     // Bind then drop a listener to get a port nothing listens on.

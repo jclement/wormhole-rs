@@ -294,6 +294,13 @@ reads `WORMHOLE_ACCEPT_FILE`. Differences: `--no-listen` means relay-only (our t
 no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
 (Python prints `repr()`), with control characters escaped only when stdout is a terminal.
 
+In plain mode, when stderr is a terminal, every status line has its control characters
+(except newline and tab) made visible before it is written: the MOTD, server and peer error
+text and a peer-chosen "written to" path cannot drive the terminal (finding 1); piped output
+is byte-exact. Nameplates listed by the server are kept only if they are 1–32 ASCII digits,
+since they are printed as completion candidates. `tests/cli_transfer.rs` checks the bytes
+that actually reach a pty.
+
 In plain (non-TUI) mode every status line matches Python's wording (`ui/plain.rs`), and the
 transit path line exactly: `Sending (->relay:tcp:host:port)..` / `Sending (<-ip:port)..` and
 `Receiving (...)..`, because the harness asserts on it. Exit codes: 0 success, 1 failure,

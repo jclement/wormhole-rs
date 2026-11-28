@@ -148,9 +148,13 @@ impl Rendezvous {
         self.mailbox.welcome()
     }
 
-    /// Nameplates currently in use on the server, for [`wordlist::complete_code`].
+    /// Nameplates currently in use on the server, for [`wordlist::complete_code`]. Only
+    /// plain decimal nameplates (at most [`MAX_NAMEPLATE_LEN`] digits) are kept: these come
+    /// from the server and are printed as completion candidates, so anything else (escape
+    /// sequences included) is dropped here (finding 1).
     pub async fn list_nameplates(&mut self) -> Result<Vec<String>, WormholeError> {
-        self.mailbox.list().await
+        let listed = self.mailbox.list().await?;
+        Ok(listed.into_iter().filter(|n| is_listable(n)).collect())
     }
 
     /// Allocates a nameplate and generates a code with `code_length` words after it.
@@ -175,6 +179,15 @@ impl Rendezvous {
             .to_owned();
         PendingWormhole::start(self.config, self.mailbox, nameplate, code.to_owned()).await
     }
+}
+
+/// Longest nameplate kept from a server listing; real ones are a few digits.
+pub const MAX_NAMEPLATE_LEN: usize = 32;
+
+/// A nameplate worth offering for completion: 1 to [`MAX_NAMEPLATE_LEN`] ASCII digits.
+fn is_listable(nameplate: &str) -> bool {
+    (1..=MAX_NAMEPLATE_LEN).contains(&nameplate.len())
+        && nameplate.bytes().all(|b| b.is_ascii_digit())
 }
 
 // ---- Stage 2: code known, waiting for the peer ----

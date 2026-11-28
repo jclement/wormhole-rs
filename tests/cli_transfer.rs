@@ -400,29 +400,28 @@ async fn ctrl_c_while_waiting_closes_the_mailbox() {
     assert_eq!(servers.mailbox.mailbox_count(wormhole::APPID), 0);
 }
 
-/// Review finding 17, end to end on a real terminal: Ctrl-C typed at the code prompt (raw
-/// mode, so a key and not SIGINT) exits 130, not 1 with "no code was entered". `script(1)`
-/// provides the pseudo-terminal, so no PTY crate or unsafe code is needed.
+// ---- On a real terminal ----
+
+/// Whether `script(1)` (our pseudo-terminal provider) is installed.
 #[cfg(unix)]
-#[test]
-fn ctrl_c_at_the_code_prompt_exits_130() {
-    if Command::new("script").arg("--version").output().is_err()
-        && !Path::new("/usr/bin/script").exists()
-    {
-        eprintln!("script(1) not available; skipping");
-        return;
-    }
-    // The runtime must outlive the test: the servers' tasks run on it.
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let servers = runtime.block_on(async { Servers::start().await });
-    let dir = tempfile::tempdir().unwrap();
+fn have_script() -> bool {
+    Path::new("/usr/bin/script").exists() || Path::new("/bin/script").exists()
+}
+
+/// Runs the binary with `args` on a pseudo-terminal (via `script(1)`, so no PTY crate or
+/// unsafe code), playing the terminal: cursor-position queries are answered, and when the
+/// output first contains `trigger.0`, the bytes `trigger.1` are typed. Returns the exit
+/// code and everything written to the terminal.
+#[cfg(unix)]
+fn run_on_pty(
+    cwd: &Path,
+    args: &[String],
+    trigger: Option<(&str, &[u8])>,
+) -> (Option<i32>, String) {
     // `script` copies its window size from its own stdin, a pipe here, so the pty would be
     // 0x0; set a real size inside it before starting the client.
-    let inner = format!(
-        "stty rows 24 cols 100 && exec '{BIN}' --relay-url '{}' --transit-helper '{}' receive",
-        servers.mailbox.url(),
-        servers.relay.url()
-    );
+    let quoted: Vec<String> = args.iter().map(|arg| format!("'{arg}'")).collect();
+    let inner = format!("stty rows 24 cols 100 && exec '{BIN}' {}", quoted.join(" "));
     let mut command = Command::new("script");
     if cfg!(target_os = "macos") {
         command.args(["-q", "/dev/null", "sh", "-c", &inner]);
@@ -431,67 +430,160 @@ fn ctrl_c_at_the_code_prompt_exits_130() {
         command.args(["-qefc", &inner, "/dev/null"]);
     }
     let mut child = command
-        .current_dir(dir.path())
+        .current_dir(cwd)
         .env_remove("WORMHOLE_RELAY_URL")
         .env_remove("WORMHOLE_TRANSIT_HELPER")
+        .env_remove("WORMHOLE_ACCEPT_FILE")
+        .env_remove("CI")
+        .env("TERM", "xterm-256color")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn script");
     let mut terminal = child.stdout.take().unwrap();
-    let stdin = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take().unwrap()));
-    let keyboard = std::sync::Arc::clone(&stdin);
-    let (seen_tx, seen_rx) = mpsc::channel();
+    let mut keyboard = child.stdin.take().unwrap();
+    let trigger = trigger.map(|(text, keys)| (text.to_owned(), keys.to_owned()));
     let reader = thread::spawn(move || {
-        let mut all = Vec::new();
-        let mut buf = [0u8; 4096];
-        let mut told = false;
-        let mut answered = 0;
+        let (mut all, mut buf) = (Vec::new(), [0u8; 4096]);
+        let (mut answered, mut typed) = (0, false);
         while let Ok(n) = terminal.read(&mut buf) {
             if n == 0 {
                 break;
             }
             all.extend_from_slice(&buf[..n]);
-            // Play the terminal: answer cursor-position queries (the TUI's inline viewport
-            // asks), or it gives up waiting.
-            let queries = String::from_utf8_lossy(&all).matches("\x1b[6n").count();
-            while answered < queries {
-                let mut keys = keyboard.lock().unwrap();
-                let _ = keys.write_all(b"\x1b[1;1R");
-                let _ = keys.flush();
+            let text = String::from_utf8_lossy(&all).into_owned();
+            // The TUI's inline viewport asks where the cursor is; answer or it gives up.
+            while answered < text.matches("\x1b[6n").count() {
+                let _ = keyboard.write_all(b"\x1b[1;1R");
                 answered += 1;
             }
-            if !told && String::from_utf8_lossy(&all).contains("Enter receive wormhole code") {
-                told = true;
-                let _ = seen_tx.send(());
+            if let Some((wanted, keys)) = &trigger {
+                if !typed && text.contains(wanted.as_str()) {
+                    thread::sleep(Duration::from_millis(200)); // let raw mode settle
+                    let _ = keyboard.write_all(keys);
+                    typed = true;
+                }
             }
+            let _ = keyboard.flush();
         }
         String::from_utf8_lossy(&all).into_owned()
     });
-    if seen_rx.recv_timeout(Duration::from_secs(20)).is_err() {
-        let _ = child.kill();
-        panic!(
-            "the code prompt never appeared; terminal output: {:?}",
-            reader.join().unwrap()
-        );
-    }
-    thread::sleep(Duration::from_millis(200)); // let the editor enter raw mode
-    {
-        let mut keys = stdin.lock().unwrap();
-        keys.write_all(b"\x03").unwrap();
-        keys.flush().unwrap();
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        assert!(Instant::now() < deadline, "did not exit after Ctrl-C");
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("did not exit on the pty");
+        }
         thread::sleep(Duration::from_millis(20));
     };
-    drop(stdin);
-    let output = reader.join().unwrap();
-    assert_eq!(status.code(), Some(130), "terminal output: {output:?}");
+    (status.code(), reader.join().unwrap())
+}
+
+/// The mailbox/relay flags for `servers`.
+#[cfg(unix)]
+fn server_args(servers: &Servers) -> Vec<String> {
+    vec![
+        "--relay-url".into(),
+        servers.mailbox.url(),
+        "--transit-helper".into(),
+        servers.relay.url(),
+    ]
+}
+
+/// Review finding 17, end to end on a real terminal: Ctrl-C typed at the code prompt (raw
+/// mode, so a key and not SIGINT) exits 130, not 1 with "no code was entered".
+#[cfg(unix)]
+#[test]
+fn ctrl_c_at_the_code_prompt_exits_130() {
+    if !have_script() {
+        eprintln!("script(1) not available; skipping");
+        return;
+    }
+    // The runtime must outlive the test: the servers' tasks run on it.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let servers = runtime.block_on(async { Servers::start().await });
+    let mut args = server_args(&servers);
+    args.push("receive".into());
+    let dir = tempfile::tempdir().unwrap();
+    let (code, output) = run_on_pty(
+        dir.path(),
+        &args,
+        Some(("Enter receive wormhole code", b"\x03")),
+    );
+    assert_eq!(code, Some(130), "terminal output: {output:?}");
     assert!(!output.contains("no code was entered"), "{output:?}");
+}
+
+/// Review finding 1: in plain mode on a terminal, server- and peer-controlled text (the
+/// MOTD, failure messages) must reach the terminal with its escape sequences neutralised.
+/// Checked on the bytes that actually reach a pty.
+#[cfg(unix)]
+#[test]
+fn plain_output_neutralises_server_escapes_on_a_terminal() {
+    if !have_script() {
+        eprintln!("script(1) not available; skipping");
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let servers = runtime.block_on(async { Servers::start().await });
+    // An OSC 52 clipboard write and a screen clear, smuggled into the MOTD.
+    servers
+        .mailbox
+        .set_motd(Some("hello\x1b]52;c;cHduZWQ=\x07\x1b[2Jworld"));
+    let mut args = server_args(&servers);
+    args.extend(["--plain".into(), "receive".into(), "9-not-there".into()]);
+    let dir = tempfile::tempdir().unwrap();
+    let (_code, output) = run_on_pty(dir.path(), &args, Some(("Server", b"\x03")));
+    assert!(output.contains("hello"), "{output:?}");
+    assert!(
+        !output.contains("\x1b]52"),
+        "OSC 52 reached the terminal: {output:?}"
+    );
+    assert!(
+        !output.contains("\x1b[2J"),
+        "CSI reached the terminal: {output:?}"
+    );
+}
+
+/// Review finding 1, peer-controlled half: a file name with escape sequences in it is shown
+/// quoted on the offer line, and the final "written to" line must not emit it raw either.
+#[cfg(unix)]
+#[test]
+fn plain_output_neutralises_peer_file_names_on_a_terminal() {
+    if !have_script() {
+        eprintln!("script(1) not available; skipping");
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let servers = runtime.block_on(async { Servers::start().await });
+    let (src, dst) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let evil = "evil\x1b[31mred\x1b]0;pwned\x07.txt";
+    fs::write(src.path().join(evil), b"payload").unwrap();
+    let sender = run(&servers, src.path(), &["send", "--no-qr", evil], None);
+    let mut seen = Vec::new();
+    let code = sender.wait_for("Wormhole code is: ", &mut seen);
+    let mut args = server_args(&servers);
+    args.extend([
+        "--plain".into(),
+        "receive".into(),
+        "--accept-file".into(),
+        code,
+    ]);
+    let (exit, output) = run_on_pty(dst.path(), &args, None);
+    let _ = sender.finish(seen);
+    assert_eq!(exit, Some(0), "{output:?}");
+    assert!(output.contains("Received file written to: "), "{output:?}");
+    assert!(
+        !output.contains("\x1b[31m"),
+        "raw CSI reached the terminal: {output:?}"
+    );
+    assert!(
+        !output.contains("\x1b]0;"),
+        "raw OSC reached the terminal: {output:?}"
+    );
+    assert_eq!(fs::read(dst.path().join(evil)).unwrap(), b"payload");
 }
