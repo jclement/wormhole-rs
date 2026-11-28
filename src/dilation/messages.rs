@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::DilationError;
 use crate::core::WormholeConfig;
-use crate::transit::hints::{DirectHint, Hint, RelayHint};
+use crate::transit::hints::{DirectHint, Hint, RelayHint, extend_bounded};
 
 /// The dilation versions we speak, most preferred first. Python names them after Earthsea
 /// wizards; `ged` is the only one so far.
@@ -18,8 +18,10 @@ pub const DILATION_VERSIONS: &[&str] = &["ged"];
 
 /// The longest `side` we accept in a peer's `please` (Python sends 16 hex characters).
 const MAX_SIDE_LEN: usize = 64;
-/// At most this many hints are taken from one `connection-hints` message.
-const MAX_HINTS_PER_MESSAGE: usize = 64;
+/// At most this many routes (direct hints plus nested relay routes) are taken from one
+/// `connection-hints` message; the connector dials at most 32 direct and 8 relay routes per
+/// generation, and hints are not accumulated across messages (finding r2#6).
+const MAX_ROUTES_PER_MESSAGE: usize = 64;
 
 /// Advertises dilation in `config`'s version message, exactly as Python's
 /// `wormhole.create(..., dilation=True)` does: `can-dilate` and `dilation-abilities` at the
@@ -124,20 +126,24 @@ impl L1Message {
     }
 }
 
-/// The usable hints of a `connection-hints` message: direct and relay hints, at most
-/// [`MAX_HINTS_PER_MESSAGE`], relay entries without any usable route dropped.
+/// The usable hints of a `connection-hints` message: direct and relay hints holding at most
+/// [`MAX_ROUTES_PER_MESSAGE`] distinct routes, Tor hints and relay entries without any
+/// usable route dropped.
 fn parse_hints(value: &Value) -> Vec<Hint> {
     let Some(list) = value.get("hints").and_then(Value::as_array) else {
         return Vec::new();
     };
-    list.iter()
+    let usable = list
+        .iter()
         .filter_map(Hint::from_json)
         .filter(|hint| match hint {
             Hint::Relay(RelayHint { hints }) => !hints.is_empty(),
-            _ => true,
-        })
-        .take(MAX_HINTS_PER_MESSAGE)
-        .collect()
+            Hint::Tor(_) => false,
+            Hint::Direct(_) => true,
+        });
+    let mut hints = Vec::new();
+    extend_bounded(&mut hints, usable, MAX_ROUTES_PER_MESSAGE);
+    hints
 }
 
 /// Splits hints into direct targets and relay routes.
@@ -246,5 +252,32 @@ mod tests {
         let (direct, relay) = partition_hints(&hints);
         assert_eq!(direct, vec![DirectHint::new("a", 1)]);
         assert!(relay.is_empty());
+    }
+
+    /// Finding r2#6: the per-message bound counts nested relay routes, not just outer hints.
+    #[test]
+    fn nested_relay_routes_are_bounded_per_message() {
+        /// Total routes held: one per direct/Tor hint, one per nested relay route.
+        fn route_total(hints: &[Hint]) -> usize {
+            hints
+                .iter()
+                .map(|hint| match hint {
+                    Hint::Relay(relay) => relay.hints.len(),
+                    _ => 1,
+                })
+                .sum()
+        }
+        let routes: Vec<Value> = (1..=5000)
+            .map(|port| json!({"type": "direct-tcp-v1", "hostname": "relay.example", "port": port}))
+            .collect();
+        let message = json!({"type": "connection-hints", "hints": [
+            {"type": "relay-v1", "hints": routes},
+        ]});
+        let hints = parse_hints(&message);
+        assert!(
+            route_total(&hints) <= MAX_ROUTES_PER_MESSAGE,
+            "{} routes kept",
+            route_total(&hints)
+        );
     }
 }

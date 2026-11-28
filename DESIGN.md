@@ -101,7 +101,11 @@ data is retained or decrypted: the socket→client queue holds at most 64 MiB of
 socket task stops reading beyond that; frames are ≤ 32 MiB), messages parked during a command
 ≤ 64 MiB, the peer's side and phase strings ≤ 64 bytes, everything received **before the
 peer's pake ≤ 1 MiB**, the reorder buffers (application and `dilate-N` together) ≤ 64 MiB of
-ciphertext, and accumulated peer transit hints ≤ 256. Exceeding one is a protocol error.
+ciphertext. Transit hints are counted in **routes** (a direct hint is one, a relay hint one per
+nested route, finding r2#6): one relay hint keeps ≤ 16 distinct routes while parsing, one
+`transit` message ≤ 256 routes, and everything accumulated from the peer's messages ≤ 256
+routes, repeats stored once; the excess is dropped, not an error. Exceeding the others is a
+protocol error.
 
 Websocket keepalive matters: the Python server pings every 60 s and drops a client that has not
 answered for 600 s, and a file transfer can leave the wormhole idle far longer. So the client
@@ -414,7 +418,8 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
   delivers them in order). Each side first sends `please` with its random 8-byte hex
   dilation `side`; the **higher side leads** (byte-wise string compare, as Python). Then
   `connection-hints` (Python's hint JSON; direct hints for our listeners plus our relays),
-  `reconnect` (leader only) and `reconnecting` (follower only). Unknown types and hints in
+  `reconnect` (leader only) and `reconnecting` (follower only). One `connection-hints`
+  message contributes at most 64 distinct routes (nested relay routes counted). Unknown types and hints in
   the wrong state are ignored, as upstream ignores them.
 - **L2, connections**: per generation a `Connector` binds fresh listeners (transit's
   `Listeners`: IPv4 + IPv6-only sockets) and dials the peer's hints: direct at once, relays
