@@ -55,3 +55,8 @@ codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = 3
+
+# Dependencies (crypto especially) built optimised even in dev/test, so the 64 MiB transit
+# tests and SPAKE2 don't crawl in debug builds. Our own crate stays debug for fast rebuilds.
+[profile.dev.package."*"]
+opt-level = 2
