@@ -360,7 +360,9 @@ event, so pre-transfer prompts ("Text to send:") and usage errors stay plain lin
 **Prompts suspend the panel** rather than being drawn inside it (`CliPrompter` in
 `src/cli/render.rs`): the panel is cleared, the cursor shown at its top row, the existing
 terminal prompter asks (line editor with nameplate/word tab completion for the code; `ok?
-(Y/n)` under a small boxed card naming the offer (`view::offer_card`, printed to stderr);
+(Y/n)` under a small boxed card naming the offer (`view::offer_card`, printed to stderr; it
+wraps between phrases, and inside a too-long name, so the size and file count always show,
+and is never wider than the terminal: unboxed below 20 columns);
 `Verifier <hex>. ok? (yes/no)`), and the panel
 re-anchors below the answer. Why: one tested line editor instead of a second one inside the
 panel, no raw mode for the whole run (the copy keys use cbreak mode, below, which the panel
@@ -398,11 +400,16 @@ fresh line under the half-answered prompt.
   (`InlineBackend::reopen`: a new stdout handle, or a copy of the test backend). The rows are
   cleared one by one, not "to end of screen": from the screen's first row that is a
   whole-screen clear, and tmux (`scroll-on-clear`, default on) copies the screen into history,
-  so every earlier screen would pile up in scrollback. Width changes are ratatui's autoresize.
+  so every earlier screen would pile up in scrollback. Width changes take the same path (before
+  ratatui's autoresize, which on a horizontal shrink clears the whole screen), clearing from
+  the old top to the screen's bottom since a narrower terminal may have rewrapped the old
+  frame downwards; so does re-anchoring after a prompt. What tmux itself pushes into history
+  when it rewraps on a shrink is outside any program's control.
 - **Width**: drawn in at most 100 columns (`MAX_WIDTH`) whatever the terminal: a wider graph
   is prettier but the eye travels further. Long names are shortened in the middle (keeping the
-  extension); when the name and the current speed do not both fit the graph's title, the speed
-  moves to the gauge row. Link-panel values are shortened in the middle too (an IPv6 peer
+  extension, measured in display columns so CJK names fit too); when even a shortened name
+  (12+ columns) and the current speed do not both fit the graph's title, the speed moves to
+  the gauge row, where it outranks the ETA. Link-panel values are shortened in the middle too (an IPv6 peer
   keeps its port).
 - **Colour depth** (`widgets::ColorDepth::detect`): a non-empty `NO_COLOR` → none (bold, dim
   and reverse only; the shapes carry the meaning); `COLORTERM=truecolor|24bit` → truecolor;

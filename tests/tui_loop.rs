@@ -7,11 +7,13 @@
 use std::future::{Future, pending};
 use std::time::{Duration, Instant};
 
-use ratatui::backend::{Backend, TestBackend};
+use ratatui::backend::{Backend, ClearType, TestBackend};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{self, UnboundedSender};
 use wormhole::ui::tui::widgets::{ColorDepth, Glyphs};
-use wormhole::ui::tui::{Control, Outcome, Role, Suspender, TuiOptions, TuiState, drive};
+use wormhole::ui::tui::{
+    Control, InlineBackend, Outcome, Role, Suspender, TuiOptions, TuiState, drive,
+};
 use wormhole::ui::{Direction, Event, OfferKind};
 
 const WIDTH: u16 = 60;
@@ -361,4 +363,145 @@ async fn growing_at_the_bottom_of_the_screen_scrolls_without_leaving_copies() {
             .position(|row| row.starts_with('╰'))
             .expect("the card's bottom border");
     assert!(rows[bottom + 1..].iter().all(String::is_empty), "{rows:#?}");
+}
+
+// ---- Terminal resizes never clear the whole screen ----
+
+/// A test backend the test and the loop share, so the test can resize the "terminal" while the
+/// loop runs, and which records every clear it is asked for.
+#[derive(Clone)]
+struct SharedBackend {
+    screen: std::sync::Arc<std::sync::Mutex<TestBackend>>,
+    clears: std::sync::Arc<std::sync::Mutex<Vec<ClearType>>>,
+}
+
+impl SharedBackend {
+    fn with<T>(&self, f: impl FnOnce(&mut TestBackend) -> T) -> T {
+        f(&mut self.screen.lock().expect("screen lock"))
+    }
+}
+
+impl Backend for SharedBackend {
+    type Error = <TestBackend as Backend>::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+    {
+        self.with(|b| b.draw(content))
+    }
+    fn append_lines(&mut self, n: u16) -> Result<(), Self::Error> {
+        self.with(|b| b.append_lines(n))
+    }
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.with(TestBackend::hide_cursor)
+    }
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.with(TestBackend::show_cursor)
+    }
+    fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+        self.with(TestBackend::get_cursor_position)
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+        &mut self,
+        position: P,
+    ) -> Result<(), Self::Error> {
+        let position = position.into();
+        self.with(|b| b.set_cursor_position(position))
+    }
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.clears.lock().expect("clears").push(ClearType::All);
+        self.with(Backend::clear)
+    }
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.clears.lock().expect("clears").push(clear_type);
+        self.with(|b| b.clear_region(clear_type))
+    }
+    fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+        self.screen.lock().expect("screen lock").size()
+    }
+    fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+        self.with(TestBackend::window_size)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.with(Backend::flush)
+    }
+}
+
+impl InlineBackend for SharedBackend {
+    fn reopen(&self) -> Self {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn narrowing_the_terminal_mid_transfer_never_clears_the_whole_screen() {
+    // tmux (`scroll-on-clear`) copies the screen into history on a whole-screen clear, so every
+    // frame before a resize would pile up in scrollback. Both transfer layouts are nine rows,
+    // so only the width changes here.
+    let mut screen = TestBackend::with_lines(["$ wormhole-rs send report.pdf"]);
+    screen.resize(100, SCREEN_ROWS);
+    screen.set_cursor_position((0, 1)).expect("test backend");
+    let backend = SharedBackend {
+        screen: std::sync::Arc::new(std::sync::Mutex::new(screen)),
+        clears: std::sync::Arc::default(),
+    };
+    let options = TerminalOptions {
+        viewport: Viewport::Inline(INITIAL_ROWS),
+    };
+    let mut terminal = Terminal::with_options(backend.clone(), options).expect("test backend");
+    let (sender, mut events) = mpsc::unbounded_channel();
+    let (_control_sender, mut control) = mpsc::unbounded_channel::<Control>();
+    let mut state = TuiState::new(opts(), Instant::now());
+    let resizer = backend.clone();
+    let script = async move {
+        let events = file_send_script();
+        for event in events.iter().take(6).cloned() {
+            sender.send(event).expect("loop alive");
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        resizer.with(|screen| screen.resize(70, SCREEN_ROWS));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        resizer.with(|screen| screen.resize(100, SCREEN_ROWS));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for event in events.into_iter().skip(6) {
+            sender.send(event).expect("loop alive");
+        }
+        std::mem::forget(sender);
+    };
+    let driving = drive(
+        &mut terminal,
+        &mut events,
+        &mut control,
+        &mut state,
+        pending(),
+    );
+    let (driven, ()) = tokio::join!(driving, script);
+    driven.expect("drive against the shared backend");
+    let clears = backend.clears.lock().expect("clears").clone();
+    assert!(
+        clears.iter().all(|clear| *clear == ClearType::CurrentLine),
+        "only line clears, never a whole-screen one: {clears:?}"
+    );
+    let rows = backend.with(|screen| {
+        let buf = screen.buffer();
+        buf.content
+            .chunks(usize::from(buf.area.width))
+            .map(|cells| {
+                cells
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+    });
+    // `TestBackend::resize` reshapes its buffer by index (a real terminal does not), so cells
+    // of the old frame can land on row 0's tail; the earlier output itself must survive.
+    assert!(
+        rows[0].starts_with("$ wormhole-rs send report.pdf"),
+        "{rows:#?}"
+    );
+    assert!(rows[1].starts_with("╭─┐ ✓ sent ┌"), "{rows:#?}");
 }

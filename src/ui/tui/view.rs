@@ -620,8 +620,15 @@ impl LiveView<'_> {
         const MIN_GAUGE: u16 = 10;
         // The current speed is here only when the graph's title had no room for it.
         let rate = rate.map(|rate| Span::styled(format!(" · {rate}"), palette.tone(Tone::Text)));
+        // A moved speed outranks the ETA: it is shown nowhere else.
         let candidates = [
-            [Some(percent.clone()), amounts.clone(), rate, tail.clone()],
+            [
+                Some(percent.clone()),
+                amounts.clone(),
+                rate.clone(),
+                tail.clone(),
+            ],
+            [Some(percent.clone()), amounts.clone(), rate, None],
             [Some(percent.clone()), amounts.clone(), tail, None],
             [Some(percent.clone()), amounts, None, None],
             [Some(percent), None, None, None],
@@ -662,18 +669,29 @@ impl GraphTitle {
         const MIN_NAME: usize = 4;
         let rate = state.progress.meter.rate(now).map(format_rate);
         let width = usize::from(width);
-        let left = role_arrow(state).chars().count() + BORDER_LABEL_COST;
+        // Everything in display columns, as `Panel` measures it: a CJK name is twice as wide
+        // as its character count.
+        let left = columns(role_arrow(state)) + BORDER_LABEL_COST;
         let right = rate
             .as_ref()
-            .map_or(0, |r| r.chars().count() + BORDER_LABEL_COST - 4);
+            .map_or(0, |r| columns(r) + BORDER_LABEL_COST - 4);
         let Some(name) = state.offer.as_ref().map(offer_name) else {
             return Self::split(None, rate, left + right < width);
         };
-        let with_name = left + " · ".len() + name.chars().count();
+        let separator = columns(" · ");
+        let with_name = left + separator + columns(&name);
         if with_name + right < width {
             return Self::split(Some(name), rate, true);
         }
-        let room = width.saturating_sub(left + " · ".len());
+        // A shortened name beside the speed, while that still leaves a useful part of it;
+        // otherwise the name alone (shortened if need be) and the speed on the gauge row.
+        /// The least of a name worth keeping beside the speed.
+        const MIN_NAME_WITH_RATE: usize = 12;
+        let room_with_rate = width.saturating_sub(left + separator + right + 1);
+        if rate.is_some() && room_with_rate >= MIN_NAME_WITH_RATE {
+            return Self::split(Some(ellipsize(&name, room_with_rate)), rate, true);
+        }
+        let room = width.saturating_sub(left + separator);
         let name = (room >= MIN_NAME).then(|| ellipsize(&name, room));
         Self::split(name, rate, false)
     }
@@ -1254,7 +1272,8 @@ fn done_card(
         tone: Tone::Ok,
         lines,
         footer: None,
-        sparkline: !state.progress.history.samples().is_empty(),
+        // An all-zero history (a transfer too short for a speed) would draw an empty row.
+        sparkline: state.progress.history.peak() > 0.0,
     }
 }
 
@@ -1373,25 +1392,44 @@ pub fn used_rows(buf: &Buffer, area: Rect) -> u16 {
 /// The incoming offer as a small card in ANSI, printed above the `ok? (Y/n)` line prompt
 /// while the panel is suspended, so the question stays in scrollback with its answer (as
 /// Python's does) but looks like the rest of the TUI. `width` is the terminal's.
+///
+/// The description wraps between its phrases (and inside a name too long for a row), so the
+/// size and file count are always there to decide on. The card is never wider than `width`:
+/// it goes straight to stderr, where nothing would clip it, and a too-wide row would wrap and
+/// tear the box apart. Below [`MIN_OFFER_CARD`] columns it drops the box.
 pub fn offer_card(kind: &OfferKind, palette: Palette, width: u16) -> String {
-    let width = width.clamp(20, MAX_WIDTH);
-    let area = Rect::new(0, 0, width, 3);
+    let width = width.clamp(1, MAX_WIDTH);
+    let boxed = width >= MIN_OFFER_CARD;
+    let text_width = if boxed { width - 4 } else { width };
+    let mut segments = offer_segments(kind, &palette);
+    if let Some(first) = segments.first_mut() {
+        first.insert(0, Span::styled("↓ ", palette.tone(Tone::Accent)));
+    }
+    let lines = wrap_segments(segments, dot(&palette), text_width);
+    let (border, x) = if boxed { (2, 2) } else { (0, 0) };
+    let area = Rect::new(0, 0, width, lines.len() as u16 + border);
     let mut buf = Buffer::empty(area);
-    Panel::new(palette)
-        .title(Line::from(vec![
-            Span::styled("wormhole-rs", palette.tone(Tone::Accent)),
-            Span::styled(" ↓ incoming", palette.tone(Tone::Dim)),
-        ]))
-        .footer(Span::styled(
-            "enter accepts · n declines",
-            palette.tone(Tone::Dim),
-        ))
-        .render(area, &mut buf);
-    let mut spans = vec![Span::styled("↓ ", palette.tone(Tone::Accent))];
-    spans.extend(describe_offer(kind, &palette));
-    put(&mut buf, 2, 1, width.saturating_sub(4), &Line::from(spans));
+    if boxed {
+        Panel::new(palette)
+            .title(Line::from(vec![
+                Span::styled("wormhole-rs", palette.tone(Tone::Accent)),
+                Span::styled(" ↓ incoming", palette.tone(Tone::Dim)),
+            ]))
+            .footer(Span::styled(
+                "enter accepts · n declines",
+                palette.tone(Tone::Dim),
+            ))
+            .render(area, &mut buf);
+    }
+    for (y, line) in (border / 2..).zip(&lines) {
+        put(&mut buf, x, y, text_width, line);
+    }
     buffer_to_ansi(&buf)
 }
+
+/// Below this many columns the offer card has no box: a border around a few cells of text
+/// would leave almost no room for the text.
+pub const MIN_OFFER_CARD: u16 = 20;
 
 // ---- Shared pieces ----
 
@@ -1452,21 +1490,42 @@ fn short_verifier(hex: &str) -> String {
     printable(&format!("{head}…{tail}"))
 }
 
-/// `text` in at most `max` characters, the middle replaced by `…` when it is longer: the start
+/// `text` in at most `max` display columns, the middle replaced by `…` when it is longer: the start
 /// and the end (a file's extension) are what tell names apart.
 fn ellipsize(text: &str, max: usize) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= max {
+    if columns(text) <= max {
         return text.to_string();
     }
+    let chars: Vec<char> = text.chars().collect();
+    // Take characters from one end while they fit in `budget` columns.
+    let take = |iter: &mut dyn Iterator<Item = &char>, budget: usize| {
+        let mut used = 0;
+        let mut taken = Vec::new();
+        for &c in iter {
+            let width = columns(&c.to_string());
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            taken.push(c);
+        }
+        taken
+    };
     if max < 3 {
-        return chars[..max].iter().collect();
+        return take(&mut chars.iter(), max).into_iter().collect();
     }
-    let tail = (max - 1) / 2;
-    let head = max - 1 - tail;
-    let start: String = chars[..head].iter().collect();
-    let end: String = chars[chars.len() - tail..].iter().collect();
+    let tail_budget = (max - 1) / 2;
+    let head_budget = max - 1 - tail_budget;
+    let start: String = take(&mut chars.iter(), head_budget).into_iter().collect();
+    let mut end = take(&mut chars.iter().rev(), tail_budget);
+    end.reverse();
+    let end: String = end.into_iter().collect();
     format!("{start}…{end}")
+}
+
+/// Display columns of `text`: two for wide glyphs (CJK, `⚡`), as the terminal draws them.
+fn columns(text: &str) -> usize {
+    Span::raw(text).width()
 }
 
 /// What the graph panel's title calls the transfer: the file or folder name.
@@ -1481,18 +1540,28 @@ fn offer_name(kind: &OfferKind) -> String {
 
 /// `report.pdf · 12.0 MiB`, `photos/ · 4 files · 12.0 MiB`, `text message · 42 bytes`.
 fn describe_offer(kind: &OfferKind, palette: &Palette) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (index, segment) in offer_segments(kind, palette).into_iter().enumerate() {
+        if index > 0 {
+            spans.push(dot(palette));
+        }
+        spans.extend(segment);
+    }
+    spans
+}
+
+/// The phrases of [`describe_offer`], to join with ` · ` or to wrap between.
+fn offer_segments(kind: &OfferKind, palette: &Palette) -> Vec<Vec<Span<'static>>> {
     let strong = palette.tone(Tone::Strong);
     let text = palette.tone(Tone::Text);
     match kind {
         OfferKind::Text { length } => vec![
-            Span::styled("text message", strong),
-            dot(palette),
-            Span::styled(plural(*length as u64, "byte"), text),
+            vec![Span::styled("text message", strong)],
+            vec![Span::styled(plural(*length as u64, "byte"), text)],
         ],
         OfferKind::File { name, size } => vec![
-            Span::styled(printable(name), strong),
-            dot(palette),
-            Span::styled(format_bytes(*size), text),
+            vec![Span::styled(printable(name), strong)],
+            vec![Span::styled(format_bytes(*size), text)],
         ],
         OfferKind::Directory {
             name,
@@ -1500,16 +1569,14 @@ fn describe_offer(kind: &OfferKind, palette: &Palette) -> Vec<Span<'static>> {
             file_count,
             ..
         } => vec![
-            Span::styled(format!("{}/", printable(name)), strong),
-            dot(palette),
-            Span::styled(plural(*file_count, "file"), text),
-            dot(palette),
-            Span::styled(format_bytes(*total_bytes), text),
+            vec![Span::styled(format!("{}/", printable(name)), strong)],
+            vec![Span::styled(plural(*file_count, "file"), text)],
+            vec![Span::styled(format_bytes(*total_bytes), text)],
         ],
-        OfferKind::SshKey { key_type } => vec![
+        OfferKind::SshKey { key_type } => vec![vec![
             Span::styled("ssh key ", strong),
             Span::styled(format!("({})", printable(key_type)), text),
-        ],
+        ]],
     }
 }
 

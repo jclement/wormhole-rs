@@ -57,8 +57,9 @@ pub use meter::{
 };
 pub use state::{CopyTarget, HISTORY_STEP, Outcome, Progress, Step, TuiState};
 pub use view::{
-    COPIED_FLASH, LiveLayout, LiveView, MAX_WIDTH, SIDE_BY_SIDE, Screen, SummaryView, live_height,
-    live_layout, offer_card, offer_text, qr_lines, screen, summary_height, used_rows,
+    COPIED_FLASH, LiveLayout, LiveView, MAX_WIDTH, MIN_OFFER_CARD, SIDE_BY_SIDE, Screen,
+    SummaryView, live_height, live_layout, offer_card, offer_text, qr_lines, screen,
+    summary_height, used_rows,
 };
 use widgets::{ColorDepth, Glyphs, Palette};
 

@@ -210,7 +210,7 @@ async fn lend_terminal<B>(
     mut interrupt: Pin<&mut impl Future<Output = ()>>,
 ) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let area = terminal.get_frame().area();
@@ -245,10 +245,12 @@ where
 }
 
 /// Starts a fresh inline viewport at the cursor's row (after `new_line`, if the cursor is
-/// mid-line), clearing it, so drawing resumes below whatever the prompt printed.
+/// mid-line), clearing it, so drawing resumes below whatever the prompt printed. A new terminal
+/// rather than ratatui's `resize`: that clears the whole screen when the width shrank while the
+/// prompt was up (see [`clear_rows`]).
 fn reanchor<B>(terminal: &mut Terminal<B>, new_line: bool) -> io::Result<()>
 where
-    B: Backend,
+    B: InlineBackend,
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     let backend = terminal.backend_mut();
@@ -259,11 +261,11 @@ where
             .map_err(io::Error::other)?;
         backend.append_lines(1).map_err(io::Error::other)?;
     }
-    let size = terminal.size().map_err(io::Error::other)?;
-    // For an inline viewport, resize re-reads the cursor and anchors the panel there.
-    terminal
-        .resize(Rect::new(0, 0, size.width, size.height))
-        .map_err(io::Error::other)
+    backend.flush().map_err(io::Error::other)?;
+    let rows = terminal.get_frame().area().height;
+    rebuild(terminal, rows)?;
+    let area = terminal.get_frame().area();
+    clear_rows(terminal, area)
 }
 
 fn draw_live<B>(terminal: &mut Terminal<B>, state: &TuiState, now: Instant) -> io::Result<()>
@@ -279,9 +281,14 @@ where
     Ok(())
 }
 
-/// Makes the inline viewport `rows` tall (or the whole screen, if that is less). A no-op when
-/// it already is; otherwise the old viewport is cleared and a new terminal is built on its top
-/// row, which scrolls the screen first if the new height does not fit below.
+/// Makes the inline viewport `rows` tall (or the whole screen, if that is less) and as wide as
+/// the screen. A no-op when it already is; otherwise the old viewport is cleared and a new
+/// terminal is built on its top row, which scrolls the screen first if the new height does not
+/// fit below.
+///
+/// Width changes come through here too, before ratatui's own autoresize sees them: on a
+/// horizontal shrink that clears the whole screen (and moves the viewport to the top), which
+/// tmux copies into history (see [`clear_rows`]).
 pub fn fit_viewport<B>(terminal: &mut Terminal<B>, rows: u16) -> io::Result<()>
 where
     B: InlineBackend,
@@ -290,14 +297,30 @@ where
     let screen = terminal.size().map_err(io::Error::other)?;
     let current = terminal.get_frame().area();
     let rows = rows.min(screen.height).max(1);
-    if current.height == rows {
+    if current.height == rows && current.width == screen.width {
         return Ok(());
     }
-    clear_rows(terminal, current)?;
+    // From the old top to the screen's bottom, not just the old viewport: a narrower terminal
+    // may have rewrapped the old frame's rows onto the rows below it.
+    let top = current.y.min(screen.height.saturating_sub(1));
+    clear_rows(
+        terminal,
+        Rect::new(0, top, screen.width, screen.height - top),
+    )?;
     terminal
-        .set_cursor_position((0, current.y))
+        .set_cursor_position((0, top))
         .map_err(io::Error::other)?;
     terminal.backend_mut().flush().map_err(io::Error::other)?;
+    rebuild(terminal, rows)
+}
+
+/// Replaces `terminal` with a new one whose inline viewport, `rows` tall, starts at the
+/// cursor's row.
+fn rebuild<B>(terminal: &mut Terminal<B>, rows: u16) -> io::Result<()>
+where
+    B: InlineBackend,
+    B::Error: std::error::Error + Send + Sync + 'static,
+{
     let backend = terminal.backend().reopen();
     let options = TerminalOptions {
         viewport: Viewport::Inline(rows),

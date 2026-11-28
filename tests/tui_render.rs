@@ -546,7 +546,7 @@ fn control_characters_in_peer_names_are_not_written_to_the_terminal() {
     assert!(text.contains("evil�]0;pwned�.txt"), "{text}");
     let text = buffer_text(&render(&scenario, 80, true));
     assert!(
-        text.contains("evil�]0;…ed�.txt"),
+        text.contains("evil�]0;…ned�.txt"),
         "shortened in the middle at 80:\n{text}"
     );
     let mut before_offer = scenario;
@@ -1003,4 +1003,145 @@ fn a_long_saved_path_is_shown_whole_and_an_ipv6_peer_keeps_its_port() {
             "{text}"
         );
     }
+}
+
+// ---- Review fixes ----
+
+/// Display columns of `text` (wide glyphs count two).
+fn columns(text: &str) -> usize {
+    ratatui::text::Line::raw(text.to_string()).width()
+}
+
+#[test]
+fn the_offer_card_wraps_a_long_name_and_keeps_the_size() {
+    use wormhole::ui::tui::offer_card;
+    use wormhole::ui::tui::widgets::Palette;
+    let name = format!("{}.tar.zst", "a".repeat(72));
+    let kind = OfferKind::File {
+        name: name.clone(),
+        size: 12 * MIB,
+    };
+    let card = offer_card(&kind, Palette::new(ColorDepth::Mono), 80);
+    let rows: Vec<String> = card.lines().map(strip_sgr).collect();
+    let inside: String = rows[1..rows.len() - 1]
+        .iter()
+        .map(|row| row.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(inside.contains(&name), "the whole name: {rows:#?}");
+    assert!(inside.contains("12.0 MiB"), "and the size: {rows:#?}");
+    assert!(rows.iter().all(|row| columns(row) <= 80), "{rows:#?}");
+    let directory = OfferKind::Directory {
+        name: "d".repeat(90),
+        zip_size: MIB,
+        total_bytes: 2 * MIB,
+        file_count: 37,
+    };
+    let card = offer_card(&directory, Palette::new(ColorDepth::Mono), 60);
+    let text: String = card.lines().map(strip_sgr).collect();
+    assert!(
+        text.contains("37 files") && text.contains("2.0 MiB"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_offer_card_is_never_wider_than_the_terminal() {
+    use wormhole::ui::tui::offer_card;
+    use wormhole::ui::tui::widgets::Palette;
+    let kind = OfferKind::File {
+        name: "report.pdf".into(),
+        size: 12 * MIB,
+    };
+    for width in [1, 5, 10, 19, 20, 40] {
+        let card = offer_card(&kind, Palette::new(ColorDepth::Mono), width);
+        let rows: Vec<String> = card.lines().map(strip_sgr).collect();
+        assert!(
+            rows.iter().all(|row| columns(row) <= usize::from(width)),
+            "at {width}: {rows:#?}"
+        );
+        let text: String = rows.concat();
+        assert!(
+            text.contains("12.0 MiB") || width < 10,
+            "at {width}: {rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_wide_character_name_moves_the_speed_to_the_gauge_rather_than_losing_it() {
+    let name = format!("{}.bin", "界".repeat(20));
+    let mut events = send_prefix();
+    events.extend([
+        (4_000, key()),
+        (
+            4_100,
+            Event::Offer {
+                direction: Direction::Sending,
+                kind: OfferKind::File {
+                    name,
+                    size: 12 * MIB,
+                },
+            },
+        ),
+        (4_600, direct()),
+    ]);
+    events.extend(progress_until(4_600, 5 * MIB, 12 * MIB));
+    let scenario = Scenario {
+        name: "wide_name",
+        opts: opts(Role::Send),
+        events,
+        render_after_ms: 0,
+    };
+    for width in [60, 80, 100] {
+        let text = buffer_text(&render(&scenario, width, true));
+        // The footer's peak/average does not count: the *current* speed must be in the
+        // title or on the gauge row.
+        let current = text
+            .lines()
+            .filter(|line| !line.starts_with('╰'))
+            .any(|line| line.contains("MiB/s"));
+        assert!(current, "the current speed somewhere at {width}:\n{text}");
+        assert!(
+            text.lines().all(|line| columns(line) <= usize::from(width)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_transfer_too_short_for_a_speed_has_no_empty_sparkline_row() {
+    let scenario = Scenario {
+        name: "instant",
+        opts: opts(Role::Send),
+        events: [
+            send_prefix(),
+            vec![
+                (4_000, key()),
+                (4_100, file_offer(Direction::Sending)),
+                (4_600, direct()),
+                (
+                    4_700,
+                    Event::Progress {
+                        done: 12 * MIB,
+                        total: 12 * MIB,
+                    },
+                ),
+                (
+                    4_710,
+                    Event::Done {
+                        saved_to: None,
+                        sha256: Some(SHA256.into()),
+                    },
+                ),
+            ],
+        ]
+        .concat(),
+        render_after_ms: 0,
+    };
+    let text = buffer_text(&render(&scenario, 80, true));
+    let blank_inside = text.lines().any(|line| {
+        line.starts_with('│') && line.trim_matches(|c| c == '│' || c == ' ').is_empty()
+    });
+    assert!(!blank_inside, "{text}");
 }
