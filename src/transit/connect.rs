@@ -53,34 +53,32 @@ pub struct Transit {
     /// 8 random bytes as hex; tells the relay our two connections apart from the peer's.
     side: String,
     config: TransitConfig,
-    listener: Option<TcpListener>,
+    listeners: Option<Listeners>,
     our_direct_hints: Vec<DirectHint>,
 }
 
 impl Transit {
-    /// Prepares a transit for `role`. Unless direct connections are disabled this binds an
-    /// ephemeral listening port (dual-stack IPv6+IPv4 where the OS allows, else IPv4), so the
-    /// hints in [`message`](Self::message) are valid from now on. Connections that arrive
-    /// before [`connect`](Self::connect) wait in the kernel's backlog.
+    /// Prepares a transit for `role`. Unless direct connections are disabled this binds
+    /// ephemeral listening ports (IPv4, plus IPv6 where the host has it), so the hints in
+    /// [`message`](Self::message) are valid from now on. Connections that arrive before
+    /// [`connect`](Self::connect) wait in the kernel's backlog.
     pub async fn new(role: TransitRole, config: TransitConfig) -> Result<Transit, TransitError> {
         let side = hex::encode(rand::random::<[u8; 8]>());
-        let (listener, our_direct_hints) = if config.allow_direct {
-            let (listener, dual_stack) =
-                bind_listener().map_err(|e| TransitError::io("opening a listening socket", e))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| TransitError::io("reading the listening port", e))?
-                .port();
+        let (listeners, our_direct_hints) = if config.allow_direct {
+            let listeners = Listeners::bind(0)?;
             let addresses = config
                 .advertise_addresses
                 .clone()
-                .unwrap_or_else(|| local_addresses(dual_stack));
+                .unwrap_or_else(|| local_addresses(listeners.v6_port.is_some()));
             let hints = addresses
                 .into_iter()
-                .filter(|ip| dual_stack || ip.is_ipv4())
-                .map(|ip| DirectHint::new(ip.to_string(), port))
+                .filter_map(|ip| {
+                    listeners
+                        .port_for(ip)
+                        .map(|port| DirectHint::new(ip.to_string(), port))
+                })
                 .collect();
-            (Some(listener), hints)
+            (Some(listeners), hints)
         } else {
             (None, Vec::new())
         };
@@ -88,7 +86,7 @@ impl Transit {
             role,
             side,
             config,
-            listener,
+            listeners,
             our_direct_hints,
         })
     }
@@ -111,12 +109,9 @@ impl Transit {
         }
     }
 
-    /// The port we listen on, if we listen. Mostly for tests and diagnostics.
+    /// The IPv4 port we listen on, if we listen. Mostly for tests and diagnostics.
     pub fn listening_port(&self) -> Option<u16> {
-        self.listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
+        self.listeners.as_ref().map(|l| l.v4_port)
     }
 
     /// Races every way of reaching the peer and returns the winning connection as a
@@ -129,7 +124,7 @@ impl Transit {
         peer: &TransitMessage,
     ) -> Result<RecordPipe, TransitError> {
         let attempts = plan_attempts(&self.config, peer);
-        if attempts.is_empty() && self.listener.is_none() {
+        if attempts.is_empty() && self.listeners.is_none() {
             return Err(TransitError::NoConnection(
                 "no usable hints and not listening (direct and relay both unavailable)".into(),
             ));
@@ -151,11 +146,11 @@ impl Transit {
                             Err(error) => race.record_failure(error.to_string()),
                         }
                     }
-                    if race.tasks.is_empty() && self.listener.is_none() {
+                    if race.tasks.is_empty() && self.listeners.is_none() {
                         return Err(TransitError::NoConnection(race.summary()));
                     }
                 }
-                accepted = accept(self.listener.as_ref()), if self.listener.is_some() => match accepted {
+                accepted = accept(self.listeners.as_ref()), if self.listeners.is_some() => match accepted {
                     Ok((stream, remote)) => race.spawn_inbound(stream, remote),
                     Err(error) => {
                         race.record_failure(format!("accepting a connection: {error}"));
@@ -192,22 +187,75 @@ impl Transit {
 
 // ---- Listening ----
 
-/// Binds an ephemeral port: dual-stack `[::]:0` with `IPV6_V6ONLY` off if the OS allows,
-/// otherwise `0.0.0.0:0`. Returns the listener and whether it accepts IPv6.
-fn bind_listener() -> std::io::Result<(TcpListener, bool)> {
-    match bind_socket(Domain::IPV6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))) {
-        Ok(listener) => Ok((listener, true)),
-        Err(_) => Ok((
-            bind_socket(Domain::IPV4, SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?,
-            false,
-        )),
+/// Our listening sockets: always IPv4, plus an IPv6-only socket when the host has IPv6.
+///
+/// Deliberately **not** one dual-stack `[::]` socket. When the kernel picks an ephemeral port
+/// for a dual-stack socket it only checks IPv6 bindings, so on macOS it hands out ports that
+/// another process holds on an IPv4 address such as `127.0.0.1` (measured: 398 of 20000
+/// binds landed on one of 400 ports held on 127.0.0.1; IPv4 `0.0.0.0:0` binds: 0). IPv4
+/// connections to that port then reach the other process, and our hint points at a
+/// stranger. This was the intermittent 30 s interop failure: Python dialled our
+/// `127.0.0.1:P` hint and got `HTTP/1.1 400 Bad Request` from a local web server. A real
+/// IPv4 socket gets the kernel's full IPv4 conflict check.
+#[derive(Debug)]
+struct Listeners {
+    v4: TcpListener,
+    v4_port: u16,
+    v6: Option<TcpListener>,
+    v6_port: Option<u16>,
+}
+
+impl Listeners {
+    /// Binds the IPv4 listener on `port` (0 = ephemeral; tests pass a fixed port) and, best
+    /// effort, an IPv6-only listener on an ephemeral port of its own (its port need not match:
+    /// each hint carries its port).
+    fn bind(port: u16) -> Result<Listeners, TransitError> {
+        let open = |e| TransitError::io("opening a listening socket", e);
+        let v4 = bind_socket(
+            Domain::IPV4,
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)),
+        )
+        .map_err(open)?;
+        let v4_port = v4.local_addr().map_err(open)?.port();
+        let v6 = bind_socket(Domain::IPV6, SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).ok();
+        let v6_port = v6
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port());
+        Ok(Listeners {
+            v4,
+            v4_port,
+            v6,
+            v6_port,
+        })
+    }
+
+    /// The port a hint for `ip` should carry, or `None` if we cannot accept that family.
+    fn port_for(&self, ip: IpAddr) -> Option<u16> {
+        match ip {
+            IpAddr::V4(_) => Some(self.v4_port),
+            IpAddr::V6(_) => self.v6_port,
+        }
+    }
+
+    /// Accepts from whichever listener has a connection first.
+    async fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        match &self.v6 {
+            Some(v6) => tokio::select! {
+                accepted = self.v4.accept() => accepted,
+                accepted = v6.accept() => accepted,
+            },
+            None => self.v4.accept().await,
+        }
     }
 }
 
+/// Binds a listening socket. IPv6 sockets are IPv6-only (see [`Listeners`] for why). No
+/// `SO_REUSEADDR`: we never want to share a port.
 fn bind_socket(domain: Domain, address: SocketAddr) -> std::io::Result<TcpListener> {
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     if domain == Domain::IPV6 {
-        socket.set_only_v6(false)?;
+        socket.set_only_v6(true)?;
     }
     socket.bind(&address.into())?;
     socket.listen(LISTEN_BACKLOG)?;
@@ -215,10 +263,10 @@ fn bind_socket(domain: Domain, address: SocketAddr) -> std::io::Result<TcpListen
     TcpListener::from_std(socket.into())
 }
 
-/// Accepts from `listener`; never resolves without one (its select branch is disabled then).
-async fn accept(listener: Option<&TcpListener>) -> std::io::Result<(TcpStream, SocketAddr)> {
-    match listener {
-        Some(listener) => listener.accept().await,
+/// Accepts from `listeners`; never resolves without any (its select branch is disabled then).
+async fn accept(listeners: Option<&Listeners>) -> std::io::Result<(TcpStream, SocketAddr)> {
+    match listeners {
+        Some(listeners) => listeners.accept().await,
         None => std::future::pending().await,
     }
 }
@@ -366,7 +414,7 @@ impl Race {
     fn spawn_inbound(&mut self, mut stream: TcpStream, remote: SocketAddr) {
         let handshakes = Arc::clone(&self.handshakes);
         let limit = self.handshake_timeout;
-        // A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d; show them as a.b.c.d.
+        // Normalise any IPv4-mapped form (::ffff:a.b.c.d) to a.b.c.d for display.
         let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
         let description = match remote.ip() {
             IpAddr::V6(ip) => format!("<-[{ip}]:{}", remote.port()),
@@ -616,13 +664,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn listener_accepts_ipv4_on_dual_stack() {
+    async fn listeners_accept_ipv4_and_ipv6_loopback() {
         let transit = Transit::new(TransitRole::Receiver, TransitConfig::default())
             .await
             .expect("transit");
-        let port = transit.listening_port().expect("port");
-        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        let listeners = transit.listeners.as_ref().expect("listening");
+        TcpStream::connect((Ipv4Addr::LOCALHOST, listeners.v4_port))
             .await
-            .expect("IPv4 loopback reaches our listener");
+            .expect("IPv4 loopback reaches our IPv4 listener");
+        if let Some(v6_port) = listeners.v6_port {
+            TcpStream::connect((Ipv6Addr::LOCALHOST, v6_port))
+                .await
+                .expect("IPv6 loopback reaches our IPv6 listener");
+        }
+    }
+
+    /// Enough ephemeral binds to sweep the whole ephemeral range at least once (macOS
+    /// allocates sequentially over 49152–65535; Linux's default range is 28232 ports).
+    const RANGE_SWEEP: usize = 30_000;
+
+    /// Counts how many of `RANGE_SWEEP` kernel-chosen ports for `domain` (dual-stack if
+    /// `dual`) land on a port in `held`.
+    fn ephemeral_collisions(domain: Domain, dual: bool, held: &[u16]) -> usize {
+        let address = match domain {
+            Domain::IPV4 => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+            _ => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+        };
+        (0..RANGE_SWEEP)
+            .filter(|_| {
+                let socket =
+                    Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+                if dual {
+                    socket.set_only_v6(false).expect("dual-stack");
+                }
+                socket.bind(&address.into()).expect("ephemeral bind");
+                let port = socket
+                    .local_addr()
+                    .ok()
+                    .and_then(|a| a.as_socket())
+                    .map(|a| a.port());
+                port.is_some_and(|p| held.contains(&p))
+            })
+            .count()
+    }
+
+    /// Regression test for the intermittent 30 s interop hang. A local web server held
+    /// 127.0.0.1:P, our dual-stack listener was handed P anyway, and Python dialling our
+    /// 127.0.0.1:P hint got the web server. Our IPv4 listener socket must never land on a
+    /// port held on 127.0.0.1, even when the kernel sweeps past every held port.
+    #[tokio::test]
+    async fn ephemeral_ipv4_ports_avoid_ports_held_on_loopback() {
+        let strangers: Vec<_> = (0..64)
+            .map(|_| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stranger"))
+            .collect();
+        let held: Vec<u16> = strangers
+            .iter()
+            .map(|s| s.local_addr().expect("addr").port())
+            .collect();
+        for _ in 0..RANGE_SWEEP {
+            let ours = Listeners::bind(0).expect("bind our listeners");
+            assert!(
+                !held.contains(&ours.v4_port),
+                "our IPv4 listener was given port {}, which a stranger holds on 127.0.0.1",
+                ours.v4_port
+            );
+        }
+        // The shape we used to bind, for the record: on macOS it lands on held ports.
+        let dual = ephemeral_collisions(Domain::IPV6, true, &held);
+        println!(
+            "dual-stack [::]:0 landed on a held 127.0.0.1 port {dual} times in {RANGE_SWEEP} binds"
+        );
     }
 }

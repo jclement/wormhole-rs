@@ -25,11 +25,16 @@ from wormhole.transit import TransitReceiver, TransitSender
 def main(reactor, role, key_hex, relay, no_listen):
     cls = TransitSender if role == "sender" else TransitReceiver
     transit = cls(None if relay == "-" else relay, no_listen=(no_listen == "1"), reactor=reactor)
+    # Set the key before get_connection_hints() starts the listener, as upstream's own CLI
+    # effectively does (cmd_receive sets it first; cmd_send sets it in the same reactor turn,
+    # before the peer can have the hints). Setting it later lets our connections reach a
+    # keyless listener, which hangs them without a handshake and hides real bugs behind a
+    # single remaining path.
+    transit.set_transit_key(unhexlify(key_hex))
     hints = yield transit.get_connection_hints()
     print(json.dumps({"abilities-v1": transit.get_connection_abilities(), "hints-v1": hints}), flush=True)
     line = yield threads.deferToThread(sys.stdin.readline)
     transit.add_connection_hints(json.loads(line).get("hints-v1", []))
-    transit.set_transit_key(unhexlify(key_hex))
     pipe = yield transit.connect()
     print(json.dumps({"connected": pipe.describe()}), flush=True)
     while True:
