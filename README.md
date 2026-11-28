@@ -6,8 +6,13 @@ Python `wormhole`, wormhole-william (Go), and the apps built on them. It uses th
 servers by default, so the person on the other end can use any of them.
 
 ```sh
-brew install jclement/tap/wormhole-rs     # once released; or grab a binary from Releases
+brew install --cask jclement/tap/wormhole-rs                                     # macOS with Homebrew
+curl -fsSL https://raw.githubusercontent.com/jclement/wormhole-rs/main/install.sh | sh   # any macOS / Linux
+mise use -g github:jclement/wormhole-rs                                          # with mise
 ```
+
+Windows: grab the zip from [Releases](https://github.com/jclement/wormhole-rs/releases).
+More on each, and on checking what you downloaded: [Installing](#installing).
 
 ```sh
 wormhole-rs send holiday-photos.zip       # prints a code like 7-crossover-clockwork (+ a QR code)
@@ -39,7 +44,7 @@ get plain lines in the Python client's format.
   `update`, is rustls), and every peer- or server-controlled length,
   path and string is bounded or validated: zip-slip, zip bombs, terminal escapes, clobbering. The
   receiver writes to a temp name and only renames once the sha256 is verified.
-- **Small and fast.** One static binary of about 2.5 MiB. Transit moves around 120 MiB/s on
+- **Small and fast.** One static binary of about 3.5 MiB. Transit moves around 120 MiB/s on
   loopback.
 - **Dilation** (the durable, multiplexed, reconnecting connection) is implemented as a library
   layer and tested against Python's `dilate()`. It is not yet used by any CLI command.
@@ -58,6 +63,31 @@ Python flags work as-is (`--code`, `--code-length`, `--verify`, `--accept-file`,
 | `--qr` / `--no-qr` | `WORMHOLE_QR` | on (send) |
 | `--plain` | | TUI on a terminal (`NO_COLOR` keeps the TUI, uncoloured) |
 | | `WORMHOLE_NO_UPDATE_CHECK` | unset: check for a newer release at most once a day (set to `1` to turn off) |
+
+## Installing
+
+`install.sh` picks the archive for your OS and CPU (Linux x86_64/arm64/armv7, macOS
+Intel/Apple silicon, native even from a Rosetta shell), refuses it unless its SHA-256 matches
+the release's `checksums.txt`, and, if `cosign` is installed, also unless `checksums.txt`
+carries a signature from this repository's release workflow for that exact tag. The binary
+goes in `~/.local/bin` (`/usr/local/bin` as root) via write-then-rename, and the script tells
+you if that directory is not on your PATH or another `wormhole-rs` comes first. It is POSIX
+`sh` (dash, busybox ash, bash) and needs `curl` or `wget`, `tar`, and `sha256sum`, `shasum`
+or `openssl`.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/jclement/wormhole-rs/main/install.sh | sh -s -- --version 0.2.0 --dir /usr/local/bin
+# or download it, read it, then: sh install.sh --help
+```
+
+| Option | Env | Default |
+|---|---|---|
+| `--version X.Y.Z` | `WORMHOLE_RS_VERSION` | latest release |
+| `--dir PATH` | `WORMHOLE_RS_INSTALL_DIR` | `~/.local/bin`, or `/usr/local/bin` as root |
+| `--no-sudo` | `WORMHOLE_RS_NO_SUDO=1` | uses `sudo` only if the directory is not writable |
+
+A copy installed this way updates itself with `wormhole-rs update`. Each release also carries
+the `install.sh` it was published with.
 
 ## Updating
 
@@ -110,6 +140,7 @@ cargo run --example tui_demo   # see the TUI without a peer
 | `build` | Release build |
 | `test` | Unit, property, KAT and in-process integration tests; no network, no docker |
 | `test:interop` | Cross-implementation matrix in docker (`interop/run.sh`; see its header for knobs) |
+| `test:install` | `install.sh` against a fake local release (python3, no network) |
 | `lint` / `fmt` | Read-only checks / format |
 | `check` | lint + test |
 | `snapshot` | GoReleaser dry run: every platform binary into `dist/` |
@@ -121,7 +152,7 @@ Tests that talk to a real Python implementation are `#[ignore]`d (they need `uv`
 
 Releases: pushing a `vX.Y.Z` tag runs `.github/workflows/ci.yml` → GoReleaser on a macOS runner:
 static Linux (x86_64, arm64, armv7), macOS (x86_64, arm64) and Windows (x86_64) binaries,
-cosign-signed checksums, and a cask in `jclement/homebrew-tap`.
+cosign-signed checksums, `install.sh`, and a cask in `jclement/homebrew-tap`.
 
 Architecture, wire-protocol notes and decisions: [DESIGN.md](DESIGN.md).
 

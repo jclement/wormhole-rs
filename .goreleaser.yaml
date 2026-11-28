@@ -75,3 +75,6 @@ changelog:
 release:
   github: { owner: jclement, name: wormhole-rs }
   prerelease: auto
+  # Also served from main via raw.githubusercontent.com; this copy matches the release.
+  extra_files:
+    - glob: ./install.sh
