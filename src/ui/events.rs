@@ -15,8 +15,18 @@ pub enum Direction {
 /// How the transit connection was made; rendered like Python's `(->relay:tcp:h:p)` / `(<-ip:port)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransitPath {
-    Direct { peer: SocketAddr },
-    Relay { relay: String },
+    Direct {
+        peer: SocketAddr,
+    },
+    Relay {
+        relay: String,
+    },
+    /// Through Tor, to a relay or to the peer's public address (`tcp:host:port`). Never
+    /// shown as direct.
+    Tor {
+        via_relay: bool,
+        address: String,
+    },
 }
 
 /// What is being transferred, as offered by the sender.

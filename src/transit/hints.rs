@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 pub const DIRECT_TCP_V1: &str = "direct-tcp-v1";
 /// Hint type for a transit relay, reachable via its nested direct hints.
 pub const RELAY_V1: &str = "relay-v1";
-/// Hint type for a TCP connection made through Tor. Parsed, never used: we have no Tor support.
+/// Hint type for a TCP connection made through Tor. Tried only with a Tor dialer; we never offer one.
 pub const TOR_TCP_V1: &str = "tor-tcp-v1";
 
 /// DNS names are at most 253 characters; anything longer in a peer hint is garbage.
@@ -92,7 +92,7 @@ pub struct RelayHint {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Hint {
     Direct(DirectHint),
-    /// Kept so a message round-trips, but never connected to (no Tor support yet).
+    /// Only connected to with a Tor dialer.
     Tor(DirectHint),
     Relay(RelayHint),
 }
@@ -149,8 +149,8 @@ fn parse_tcp_hint(object: &Map<String, Value>) -> Option<DirectHint> {
     })
 }
 
-/// Parses a `relay-v1` hint. Only nested `direct-tcp-v1` routes are kept: a Tor route to a
-/// relay is as unusable to us as any other Tor hint. A relay with no usable route is dropped,
+/// Parses a `relay-v1` hint. Only nested `direct-tcp-v1` routes are kept: no client sends
+/// Tor routes to a relay (Python would dial one over Tor). A relay with no usable route is dropped,
 /// as Python's `add_connection_hints` does.
 /// At most [`MAX_RELAY_ROUTES`] distinct routes are kept.
 fn parse_relay_hint(object: &Map<String, Value>) -> Option<RelayHint> {

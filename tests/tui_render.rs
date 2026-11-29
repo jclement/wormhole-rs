@@ -258,6 +258,33 @@ fn scenarios() -> Vec<Scenario> {
             render_after_ms: 60,
         },
         Scenario {
+            name: "send_tor_relay",
+            opts: send.clone(),
+            events: send_transferring(tor(true)),
+            render_after_ms: 60,
+        },
+        Scenario {
+            name: "send_tor_peer",
+            opts: send.clone(),
+            events: send_transferring(tor(false)),
+            render_after_ms: 60,
+        },
+        Scenario {
+            name: "send_tor_done",
+            opts: send.clone(),
+            events: send_transferring(tor(true))
+                .into_iter()
+                .chain([(
+                    9_000,
+                    Event::Done {
+                        saved_to: None,
+                        sha256: Some(SHA256.into()),
+                    },
+                )])
+                .collect(),
+            render_after_ms: 0,
+        },
+        Scenario {
             name: "receive_3_done",
             opts: receive.clone(),
             events: receive_directory()
@@ -320,6 +347,20 @@ fn scenarios() -> Vec<Scenario> {
         render_after_ms: 0,
     });
     all
+}
+
+fn tor(via_relay: bool) -> Event {
+    let (prefix, host) = match via_relay {
+        true => ("tor->relay:", "transit.magic-wormhole.io:4001"),
+        false => ("tor->", "203.0.113.7:40000"),
+    };
+    Event::TransitConnected {
+        path: TransitPath::Tor {
+            via_relay,
+            address: format!("tcp:{host}"),
+        },
+        description: format!("{prefix}tcp:{host}"),
+    }
 }
 
 fn receive_directory() -> Vec<(u64, Event)> {
@@ -845,6 +886,25 @@ fn a_relay_transfer_draws_its_graph_and_gauge_in_amber() {
     let direct_fill = gauge_row(&direct);
     assert!(!direct_fill.is_empty());
     assert!(!direct_fill.iter().copied().any(warm), "{direct_fill:?}");
+}
+
+#[test]
+fn a_tor_transfer_says_tor_and_never_direct() {
+    for (name, label) in [
+        ("send_tor_relay", "tor → relay"),
+        ("send_tor_peer", "tor → peer"),
+        ("send_tor_done", "tor → relay"),
+    ] {
+        for width in [40, 60, 80, 120] {
+            let golden = std::fs::read_to_string(format!("tests/golden/{name}_{width}.txt"))
+                .expect("golden file");
+            assert!(
+                !golden.contains("direct") && !golden.contains('⚡'),
+                "{golden}"
+            );
+            assert!(width < 80 || golden.contains(label), "{golden}");
+        }
+    }
 }
 
 // ---- Heights ----

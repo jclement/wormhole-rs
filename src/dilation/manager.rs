@@ -405,6 +405,7 @@ impl Manager {
             listen: self.config.listen,
             advertise_addresses: self.config.advertise_addresses.clone(),
             relay_delay: self.config.relay_delay,
+            dialer: self.wormhole.dialer().clone(),
         };
         let (connector, hints) = Connector::start(params, settings)?;
         self.phase = Phase::Connecting(Box::new(connector));

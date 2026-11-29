@@ -22,7 +22,6 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -30,6 +29,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::WormholeError;
+use crate::net::{Dialer, Stream, Trust};
 
 /// How long to wait for the server to answer a command (`allocated`, `claimed`, `closed`, ...)
 /// or to complete the websocket handshake. The server answers in milliseconds; this only
@@ -237,7 +237,39 @@ pub fn random_side() -> String {
 
 // ---- Client ----
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocketStream<MaybeTlsStream<Stream>>;
+
+/// Dials the server and runs the websocket handshake (and TLS for `wss://`). This is what
+/// tokio-tungstenite's `connect_async` does, except that our dialer opens the connection: the
+/// server's certificate is still checked against the URL's host name.
+async fn open_socket(
+    dialer: &Dialer,
+    url: &str,
+) -> Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::error::{Error, UrlError};
+
+    let request = url.into_client_request()?;
+    let uri = request.uri();
+    let host = uri.host().ok_or(Error::Url(UrlError::NoHostName))?;
+    // An IPv6 literal is bracketed in a URL but not in an address.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = match (uri.port_u16(), uri.scheme_str()) {
+        (Some(port), _) => port,
+        (None, Some("wss")) => 443,
+        (None, Some("ws")) => 80,
+        _ => return Err(Error::Url(UrlError::UnsupportedUrlScheme)),
+    };
+    let stream = dialer.connect(host, port, Trust::Configured).await?;
+    stream.set_nodelay();
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    let (socket, _response) =
+        tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
+            .await?;
+    Ok(socket)
+}
 
 /// A connected, bound mailbox-server session. Commands are sent in order; replies are awaited
 /// one at a time, and peer messages arriving meanwhile are queued for [`Self::next_message`].
@@ -258,12 +290,19 @@ pub struct MailboxClient {
 }
 
 impl MailboxClient {
-    /// Connects to `url`, waits for the server's `welcome`, and binds to `appid` as `side`.
-    /// A `welcome` carrying `error` is fatal and returned as [`WormholeError::Server`].
-    pub async fn connect(url: &str, appid: &str, side: &str) -> Result<Self, WormholeError> {
+    /// Connects to `url` through `dialer`, waits for the server's `welcome`, and binds to
+    /// `appid` as `side`. A `welcome` carrying `error` is fatal and returned as
+    /// [`WormholeError::Server`].
+    pub async fn connect(
+        dialer: &Dialer,
+        url: &str,
+        appid: &str,
+        side: &str,
+    ) -> Result<Self, WormholeError> {
         // Boxed: the websocket handshake future is large, and nesting it inline in one more
         // async layer overflowed the 2 MiB stack of a debug test thread.
         Box::pin(Self::connect_with_budget(
+            dialer,
             url,
             appid,
             side,
@@ -274,16 +313,14 @@ impl MailboxClient {
 
     /// [`Self::connect`] with an explicit inbound byte budget (tests use a tiny one).
     async fn connect_with_budget(
+        dialer: &Dialer,
         url: &str,
         appid: &str,
         side: &str,
         inbound_budget: usize,
     ) -> Result<Self, WormholeError> {
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_FRAME_BYTES))
-            .max_frame_size(Some(MAX_FRAME_BYTES));
-        let handshake = tokio_tungstenite::connect_async_with_config(url, Some(config), true);
-        let (socket, _response) = tokio::time::timeout(RESPONSE_TIMEOUT, handshake)
+        let limit = dialer.patience(RESPONSE_TIMEOUT);
+        let socket = tokio::time::timeout(limit, open_socket(dialer, url))
             .await
             .map_err(|_| WormholeError::Io(format!("connecting to {url}: timed out")))?
             .map_err(|err| WormholeError::Io(format!("connecting to {url}: {err}")))?;
@@ -820,9 +857,10 @@ mod tests {
             // Keep the socket open until the client is done.
             while socket.next().await.is_some() {}
         });
-        let mut client = MailboxClient::connect_with_budget(&url, "app", "me", 3 * BODY_HEX)
-            .await
-            .unwrap();
+        let mut client =
+            MailboxClient::connect_with_budget(&Dialer::direct(), &url, "app", "me", 3 * BODY_HEX)
+                .await
+                .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         let queued = client.inbound.len();
         assert!(

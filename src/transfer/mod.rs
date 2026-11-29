@@ -41,7 +41,8 @@ pub struct TransferConfig {
     /// Application id for send/receive (`--appid`, normally [`crate::APPID`]). The transit
     /// key is always derived from [`crate::APPID`], as upstream's "BUG339" requires.
     pub appid: String,
-    /// Transit relay and direct/relay policy (`--transit-helper`, `--no-listen`).
+    /// Transit relay and direct/relay policy (`--transit-helper`, `--no-listen`). Its dialer
+    /// makes the mailbox connection as well, so the two cannot be on different networks.
     pub transit: TransitConfig,
 }
 
@@ -67,6 +68,9 @@ pub enum TransferError {
     /// The receiver's sha256 does not match what we sent.
     #[error("Transfer failed (bad remote hash)")]
     HashMismatch,
+    /// `--tor`: Tor is not available. Nothing was connected without it.
+    #[error(transparent)]
+    Tor(#[from] crate::tor::TorError),
     /// Local I/O: reading what to send, or writing what was received.
     #[error("{context}: {source}")]
     Io {
@@ -289,8 +293,15 @@ impl TransferConfig {
     }
 
     pub(crate) fn wormhole_config(&self) -> crate::core::WormholeConfig {
+        self.wormhole_config_for(&self.appid)
+    }
+
+    /// The mailbox settings for `appid` (`wormhole ssh` has its own). Always the transit
+    /// dialer: build every transfer's `WormholeConfig` here.
+    pub(crate) fn wormhole_config_for(&self, appid: &str) -> crate::core::WormholeConfig {
         let mut config = crate::core::WormholeConfig::new(self.mailbox_url.clone());
-        config.appid = self.appid.clone();
+        config.appid = appid.to_owned();
+        config.dialer = self.transit.dialer.clone();
         config
     }
 }
@@ -353,6 +364,14 @@ pub(crate) fn transit_event(path: &crate::transit::ConnectionPath) -> Event {
     use crate::transit::PathKind;
     use crate::ui::TransitPath;
     let path_event = match path.kind {
+        kind if path.via_tor => TransitPath::Tor {
+            via_relay: kind == PathKind::Relay,
+            address: path
+                .description
+                .trim_start_matches("tor->")
+                .trim_start_matches("relay:")
+                .to_owned(),
+        },
         PathKind::Direct => TransitPath::Direct {
             peer: path
                 .remote

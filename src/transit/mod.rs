@@ -29,6 +29,8 @@ use std::time::Duration;
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+use crate::net::Dialer;
+
 pub(crate) use connect::Listeners;
 pub use connect::Transit;
 pub use hints::{
@@ -105,6 +107,9 @@ pub struct TransitConfig {
     pub allow_relay: bool,
     /// Addresses to advertise instead of discovering the interfaces' (tests use loopback).
     pub advertise_addresses: Option<Vec<std::net::IpAddr>>,
+    /// How to connect. With a Tor dialer we never listen or advertise an address, and only
+    /// public peer hints are tried.
+    pub dialer: Dialer,
     pub relay_delay: Duration,
     pub handshake_timeout: Duration,
     pub connect_timeout: Duration,
@@ -121,6 +126,7 @@ impl Default for TransitConfig {
             allow_direct: true,
             allow_relay: true,
             advertise_addresses: None,
+            dialer: Dialer::direct(),
             relay_delay: DEFAULT_RELAY_DELAY,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -153,11 +159,15 @@ pub enum PathKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionPath {
     pub kind: PathKind,
+    /// Whether the connection goes through Tor (to the peer or to the relay, as `kind` says).
+    pub via_tor: bool,
     /// The TCP peer: the other client for direct connections, the relay server otherwise.
+    /// `None` over Tor, where the TCP peer is only the local proxy.
     pub remote: Option<SocketAddr>,
     /// True if the peer connected to our listener rather than we to it.
     pub inbound: bool,
-    /// Python-style description: `->tcp:host:port`, `->relay:tcp:host:port`, `<-ip:port`.
+    /// Python-style description: `->tcp:host:port`, `->relay:tcp:host:port`, `<-ip:port`,
+    /// with `tor` in front of an outbound one made through Tor.
     pub description: String,
 }
 
@@ -166,6 +176,7 @@ impl ConnectionPath {
     pub(crate) fn for_tests() -> Self {
         ConnectionPath {
             kind: PathKind::Direct,
+            via_tor: false,
             remote: None,
             inbound: false,
             description: "test".into(),

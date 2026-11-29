@@ -34,6 +34,8 @@ hkdf = "0.12"
 # beyond tinyvec)
 unicode-normalization = "0.1"
 sha2 = "0.10"
+# Tor control-port SAFECOOKIE authentication (already in the tree via hkdf)
+hmac = "0.12"
 rand = "0.8"
 # directories travel as zip/deflate, like the Python client
 zip = { version = "9", default-features = false, features = ["deflate"] }

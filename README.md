@@ -55,11 +55,71 @@ get plain lines in the Python client's format.
   layer and tested against Python's `dilate()`. It is not yet used by any CLI command.
 
 Python flags work as-is (`--code`, `--code-length`, `--verify`, `--accept-file`, `-o`,
-`--only-text`, `--allocate`, `-0`, `--no-listen`, `--qr/--no-qr`), so scripts carry over.
+`--only-text`, `--allocate`, `-0`, `--no-listen`, `--qr/--no-qr`, `--tor`, `--launch-tor`,
+`--tor-control-port`), so scripts carry over.
 
-One difference: `receive --verify` asks you to confirm the full verifier, as `send --verify`
+One difference ([Tor](#tor) has a few more): `receive --verify` asks you to confirm the full verifier, as `send --verify`
 does, before it shows a text, offers a file or sends your addresses (`--accept-file` does not
 skip this). Python only prints it. Scripts that use it must answer `yes` on stdin.
+
+## Tor
+
+```sh
+wormhole-rs send --tor file.zip       # use a Tor that is already running (tor, or Tor Browser)
+wormhole-rs receive --tor             # the other side may use --tor or not
+wormhole-rs send --launch-tor file.zip   # start a private Tor just for this transfer (needs `tor`)
+wormhole-rs send --tor-control-port=tcp:127.0.0.1:9251 file.zip
+```
+
+`send`, `receive` and both `ssh` commands take these options. `--tor` asks the usual control
+ports (`/var/run/tor/control`, then 9051 and 9151 on 127.0.0.1) where Tor's SOCKS port is, and
+otherwise tries SOCKS on 9050, then 9150. `--launch-tor` runs the `tor` on your PATH with its
+own temporary files, ignoring your torrc, and stops it afterwards. Expect it to take up to a
+minute to start. It is not available on Windows, where `--tor` works with a running Tor.
+
+**If Tor cannot be used, the command fails: wormhole-rs never falls back to connecting without
+Tor.** This covers the connections wormhole-rs makes itself, not files on network drives (see
+below). With any of these options:
+
+- The mailbox and all file data go through Tor, and Tor looks up the host names. Nothing
+  listens for connections, and your addresses are not sent to the other side.
+- Data goes through the relay, or through Tor to the other side's public address if it offers
+  one. Private and local addresses it offers are ignored.
+- The background check for a new version does not run. (`wormhole-rs update` has no Tor option
+  and always connects directly.)
+- Each run uses its own Tor circuits, separate from your other applications' (unless your
+  Tor's SOCKS port turns off `IsolateSOCKSAuth` or prefers no authentication).
+
+**What Tor hides:** your IP address, from the servers and from the other side; and which
+servers you use, from your own network, which sees only that you use Tor.
+
+**What it does not hide:**
+
+- The default mailbox connection is `ws://`, without TLS. The Tor exit relay and the mailbox
+  server see that you use magic-wormhole, the nameplate (the number in the code), and when and
+  how much you send. They do not see the rest of the code. Texts, file names and files stay
+  end-to-end encrypted, and a relay that changes the data makes the transfer fail.
+- The other side, and the transit relay, see the size and timing of what you send. The other
+  side also sees what it contains, including file names.
+- Someone who can watch both ends of the connection may be able to match them by timing.
+- If only one side uses Tor, only that side's address is hidden.
+- **Files on network drives are not covered.** Your operating system opens the files and
+  folders you use: what you send (and anything its symlinks lead to), where you save, SSH keys,
+  and your home, cache and temporary folders. If one is on a network share or mount (such as
+  `\\server\share`, a mapped drive, NFS or an automounted folder), the OS connects to that
+  server directly, not through Tor, and Windows may offer it your credentials. Use local
+  files if that matters.
+
+Differences from Python: `--launch-tor` and `--tor-control-port` work without `--tor` (Python
+then ignores them and connects without Tor), and a control port is an IP address, `localhost`
+or a Unix socket, because looking up any other name would not go through Tor. Control ports
+with a password are not supported; those with a cookie or no authentication are. `--tor` by
+itself reads a cookie only from `/run/tor/control.authcookie` (Debian) or
+`~/.tor/control_auth_cookie` (Tor's default, and Homebrew's), and never on Windows; otherwise it
+moves on to the SOCKS ports. With `--tor-control-port` you are trusting that port: it may name a
+cookie in any folder (on Windows, on any drive letter), as long as the file has one of those two
+names, and a Unix socket at any path. The OS opens those paths too, so only name a port you
+trust.
 
 ## Configuration
 
@@ -70,6 +130,7 @@ skip this). Python only prints it. Scripts that use it must answer `yes` on stdi
 | `--appid` | | `lothar.com/wormhole/text-or-file-xfer` |
 | `--accept-file` | `WORMHOLE_ACCEPT_FILE` | off |
 | `--qr` / `--no-qr` | `WORMHOLE_QR` | on (send) |
+| `--tor`, `--launch-tor`, `--tor-control-port` | | off (see [Tor](#tor)) |
 | `--plain` | | TUI on a terminal (`NO_COLOR` keeps the TUI, uncoloured) |
 | | `WORMHOLE_NO_UPDATE_CHECK` | unset: check for a newer release at most once a day (set to `1` to turn off) |
 
@@ -117,7 +178,7 @@ install alone. In a container it refuses: pull a new image instead. Development 
 On a terminal, a transfer may also check for a newer release in the background (at most once a
 day, cached under `$XDG_CACHE_HOME/wormhole-rs/`, never delaying a transfer). If there is one,
 the summary and `--version` show `v0.1.0 (v0.2.0 available — wormhole-rs update)`. It never runs
-with `--plain`, in pipes, or with `WORMHOLE_NO_UPDATE_CHECK=1`; the only thing sent is the
+with `--plain`, in pipes, with any [Tor](#tor) option, or with `WORMHOLE_NO_UPDATE_CHECK=1`; the only thing sent is the
 request, with `User-Agent: wormhole-rs/<version>`.
 
 **Verifying a release yourself.** Releases are signed with cosign (keyless, from the release

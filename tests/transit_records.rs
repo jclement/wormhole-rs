@@ -16,6 +16,7 @@ fn path() -> ConnectionPath {
     ConnectionPath {
         kind: PathKind::Direct,
         remote: None,
+        via_tor: false,
         inbound: false,
         description: "test".into(),
     }

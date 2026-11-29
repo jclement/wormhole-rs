@@ -24,7 +24,7 @@ use super::messages::{Answer, Offer, PeerMessage, answer_message, error_message,
 use super::{
     CancelToken, EventSink, TransferConfig, TransferError, close_with, establish, report_welcome,
 };
-use crate::core::{Wormhole, WormholeConfig};
+use crate::core::Wormhole;
 use crate::ui::{Direction, Event, OfferKind};
 
 /// The application id upstream uses for ssh key exchange.
@@ -139,8 +139,7 @@ pub async fn accept(
     events: &dyn EventSink,
     cancel: &CancelToken,
 ) -> Result<(), TransferError> {
-    let mut wormhole_config = WormholeConfig::new(config.mailbox_url.clone());
-    wormhole_config.appid = SSH_APPID.into();
+    let wormhole_config = config.wormhole_config_for(SSH_APPID);
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });
@@ -267,8 +266,7 @@ pub async fn invite(
     events: &dyn EventSink,
     cancel: &CancelToken,
 ) -> Result<PublicKey, TransferError> {
-    let mut wormhole_config = WormholeConfig::new(config.mailbox_url.clone());
-    wormhole_config.appid = SSH_APPID.into();
+    let wormhole_config = config.wormhole_config_for(SSH_APPID);
     events.emit(Event::ConnectingMailbox {
         url: config.mailbox_url.clone(),
     });

@@ -12,11 +12,13 @@ mod update;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 
 use wormhole::core::WormholeError;
+use wormhole::tor::{self, TorMode, TorProcess};
 use wormhole::transfer::receive::{CodeSource, ReceiveOptions, receive};
 use wormhole::transfer::send::{SendOptions, SendWhat, send};
 use wormhole::transfer::{
@@ -109,10 +111,59 @@ struct CommonArgs {
     no_listen: bool,
 }
 
+/// Options of every command that makes a wormhole (upstream's `TorArgs`).
+#[derive(Debug, Default, Args)]
+struct TorArgs {
+    /// use Tor when connecting (not for files on network drives; see the README)
+    #[arg(long)]
+    tor: bool,
+    /// launch Tor, rather than use existing control/socks port (implies --tor)
+    #[arg(long, conflicts_with = "tor_control_port")]
+    launch_tor: bool,
+    /// endpoint descriptor for a Tor control port you trust, e.g. tcp:127.0.0.1:9051 (implies
+    /// --tor)
+    #[arg(long, value_name = "ENDPOINT")]
+    tor_control_port: Option<String>,
+}
+
+impl TorArgs {
+    /// Which Tor to use, or `None` to connect directly. Upstream ignores `--launch-tor` and
+    /// `--tor-control-port` without `--tor`, and so connects in the clear. Someone who gives
+    /// either one wants Tor, so here both imply it.
+    fn mode(&self) -> Result<Option<TorMode>, TransferError> {
+        Ok(match &self.tor_control_port {
+            Some(endpoint) => Some(TorMode::ControlPort(tor::parse_control_endpoint(endpoint)?)),
+            None if self.launch_tor => Some(TorMode::Launch),
+            None => self.tor.then_some(TorMode::Find),
+        })
+    }
+
+    /// Whether any option asks for Tor, valid or not. Nothing optional may use the network
+    /// then.
+    fn requested(&self) -> bool {
+        self.tor || self.launch_tor || self.tor_control_port.is_some()
+    }
+}
+
+/// The Tor launched for this run, if any. Shared with the Ctrl-C handler: `exit` runs no
+/// destructors, so whoever ends the process must empty this first.
+type TorSlot = Arc<Mutex<Option<TorProcess>>>;
+
+/// Stops the Tor we launched, if any, and deletes its files.
+fn stop_tor(slot: &TorSlot) {
+    // Dropped, and so stopped, when this function returns.
+    let _process = slot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+}
+
 #[derive(Debug, Args)]
 struct SendArgs {
     #[command(flatten)]
     common: CommonArgs,
+    #[command(flatten)]
+    tor: TorArgs,
     /// human-generated code phrase
     #[arg(long, value_name = "CODE")]
     code: Option<String>,
@@ -133,6 +184,8 @@ struct SendArgs {
 struct ReceiveArgs {
     #[command(flatten)]
     common: CommonArgs,
+    #[command(flatten)]
+    tor: TorArgs,
     /// refuse file transfers, only accept text transfers
     #[arg(short = 't', long)]
     only_text: bool,
@@ -160,6 +213,8 @@ enum SshCommand {
         /// Add to USER's ~/.ssh/authorized_keys
         #[arg(short = 'u', long, value_name = "USER")]
         user: Option<String>,
+        #[command(flatten)]
+        tor: TorArgs,
     },
     /// Send your SSH public-key
     ///
@@ -173,7 +228,23 @@ enum SshCommand {
         /// Skip confirmation prompt to send key
         #[arg(short = 'y', long)]
         yes: bool,
+        #[command(flatten)]
+        tor: TorArgs,
     },
+}
+
+impl Command {
+    /// The Tor options, for the commands that have them.
+    fn tor(&self) -> Option<&TorArgs> {
+        match self {
+            Command::Send(args) => Some(&args.tor),
+            Command::Receive(args) => Some(&args.tor),
+            Command::Ssh(SshCommand::Invite { tor, .. } | SshCommand::Accept { tor, .. }) => {
+                Some(tor)
+            }
+            Command::Update(_) => None,
+        }
+    }
 }
 
 /// Parses the command line, runs it, and returns the process exit code.
@@ -219,6 +290,8 @@ async fn run(cli: Cli) -> i32 {
     }
     let (handle, cancel) = CancelToken::new();
     let prompt_cancel = handle.clone();
+    let tor_slot = TorSlot::default();
+    let signal_slot = Arc::clone(&tor_slot);
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             handle.cancel();
@@ -226,21 +299,22 @@ async fn run(cli: Cli) -> i32 {
             // back if the TUI had hidden it; exit() runs no destructors).
             if tokio::signal::ctrl_c().await.is_ok() {
                 tui::restore_terminal();
+                stop_tor(&signal_slot);
                 std::process::exit(130);
             }
         }
     });
     let renderer = make_renderer(&cli, &cancel);
-    // The update notice rides along with TUI runs only (a terminal, never --plain or a pipe),
-    // and is shown only if its background check is done by the time the summary is.
-    let notice = (renderer.tui().is_some()
+    // Shown only if its background check is done by the time the summary is.
+    let notice = (wants_update_notice(&cli.command, renderer.tui().is_some())
         && wormhole::update::notice::notice_allowed_here(
             wormhole::update::CURRENT_VERSION,
             true,
             cli.plain,
         ))
     .then(update::NoticeCheck::start);
-    let result = dispatch(cli, &renderer, &cancel, prompt_cancel).await;
+    let result = dispatch(cli, &renderer, &cancel, prompt_cancel, &tor_slot).await;
+    stop_tor(&tor_slot);
     if let Err(err) = &result {
         renderer.emit(Event::Failed(describe_error(err)));
     }
@@ -251,6 +325,13 @@ async fn run(cli: Cli) -> i32 {
         eprintln!("{text}");
     }
     exit_code(&result, outcome.as_ref())
+}
+
+/// Whether this run may check for an update in the background: only with the TUI (a terminal,
+/// never `--plain` or a pipe), and never when Tor was asked for, because the check connects
+/// to GitHub directly and would show it the user's own address.
+fn wants_update_notice(command: &Command, has_tui: bool) -> bool {
+    has_tui && !command.tor().is_some_and(TorArgs::requested)
 }
 
 /// 0 on success, 130 when cancelled, 1 for any other failure. The TUI's view only matters when
@@ -332,6 +413,7 @@ async fn dispatch(
     renderer: &Renderer,
     cancel: &CancelToken,
     prompt_cancel: CancelHandle,
+    tor_slot: &TorSlot,
 ) -> Result<(), TransferError> {
     let listen = match &cli.command {
         Command::Send(SendArgs { common, .. }) | Command::Receive(ReceiveArgs { common, .. }) => {
@@ -343,6 +425,15 @@ async fn dispatch(
         .with_relay(&cli.transit_helper)
         .map_err(|err| TransferError::Usage(format!("{err}; expected tcp:HOST:PORT")))?;
     transit.allow_direct = listen;
+    // Before anything else can connect, and a failure ends the run: never fall back.
+    if let Some(mode) = cli.command.tor().map(TorArgs::mode).transpose()?.flatten() {
+        let status = |line: &str| renderer.notice(line);
+        let started = cancel.guard(tor::start(&mode, &status)).await?;
+        transit.dialer = started.dialer;
+        *tor_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = started.process;
+    }
     let mut config = TransferConfig::new(cli.relay_url.clone(), transit);
     if let Some(appid) = &cli.appid {
         config.appid = appid.clone();
@@ -462,7 +553,9 @@ async fn run_ssh(
     renderer: &Renderer,
 ) -> Result<(), TransferError> {
     match command {
-        SshCommand::Invite { code_length, user } => {
+        SshCommand::Invite {
+            code_length, user, ..
+        } => {
             let plan = ssh::plan_invite(&ssh::ssh_dir_for(user.as_deref())?)?;
             for note in &plan.notes {
                 println!("{note}");
@@ -480,6 +573,7 @@ async fn run_ssh(
             code,
             key_file,
             yes,
+            ..
         } => {
             let home = ssh::home_dir().unwrap_or_default();
             let key = ssh::find_public_key(key_file.as_deref(), &home, choose_key)?;
@@ -563,6 +657,7 @@ fn describe_error(err: &TransferError) -> String {
         }
         TransferError::Wormhole(other) => format!("ERROR: {other}"),
         TransferError::Transit(other) => format!("ERROR: {other}"),
+        TransferError::Tor(other) => format!("ERROR: {other}"),
         TransferError::Cancelled => "ERROR: cancelled".into(),
         TransferError::Usage(message) => format!("ERROR: {message}"),
         other => format!("TransferError: {other}"),
@@ -703,6 +798,63 @@ mod tests {
         ));
         let cli = parse(&["recieve", "1-a-b"]);
         assert!(matches!(cli.command, Command::Receive(_)));
+    }
+
+    #[test]
+    fn every_tor_option_means_tor() {
+        let mode = |args: &[&str]| parse(args).command.tor().unwrap().mode().unwrap();
+        let port = tor::parse_control_endpoint("tcp:127.0.0.1:9251").unwrap();
+        for command in [
+            &["send", "--text", "x"][..],
+            &["receive", "1-a-b"],
+            &["ssh", "invite"],
+            &["ssh", "accept", "1-a-b"],
+        ] {
+            let with = |extra: &[&'static str]| [command, extra].concat();
+            assert_eq!(mode(command), None);
+            assert_eq!(mode(&with(&["--tor"])), Some(TorMode::Find));
+            assert_eq!(mode(&with(&["--launch-tor"])), Some(TorMode::Launch));
+            assert_eq!(
+                mode(&with(&["--tor", "--launch-tor"])),
+                Some(TorMode::Launch)
+            );
+            assert_eq!(
+                mode(&with(&["--tor-control-port=tcp:127.0.0.1:9251"])),
+                Some(TorMode::ControlPort(port.clone()))
+            );
+        }
+        // An unusable value is an error, never "no Tor", and still counts as asking for Tor.
+        let cli = parse(&["send", "--tor", "--tor-control-port="]);
+        assert!(cli.command.tor().unwrap().mode().is_err());
+        assert!(cli.command.tor().unwrap().requested());
+    }
+
+    #[test]
+    fn the_update_check_never_runs_with_any_tor_option() {
+        let wanted = |args: &[&str]| wants_update_notice(&parse(args).command, true);
+        assert!(wanted(&["send", "x"]) && wanted(&["receive"]));
+        assert!(!wants_update_notice(&parse(&["send", "x"]).command, false));
+        for command in ["send", "receive"] {
+            for option in ["--tor", "--launch-tor", "--tor-control-port=nonsense"] {
+                assert!(!wanted(&[command, option]), "{command} {option}");
+            }
+        }
+    }
+
+    #[test]
+    fn tor_options_that_make_no_sense_are_usage_errors() {
+        for args in [
+            &[
+                "send",
+                "--tor",
+                "--launch-tor",
+                "--tor-control-port=tcp:127.0.0.1:9051",
+            ][..],
+            &["update", "--tor"],
+        ] {
+            let args = std::iter::once("wormhole-rs").chain(args.iter().copied());
+            assert_eq!(Cli::try_parse_from(args).unwrap_err().exit_code(), 2);
+        }
     }
 
     #[test]

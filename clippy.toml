@@ -1,0 +1,15 @@
+# Every outbound connection of a wormhole goes through net::Dialer, so that a connection of
+# ours cannot bypass --tor. (The OS opening files on network mounts is out of scope.) These open a socket or use the resolver directly. Outside tests, each exception
+# carries an #[allow] and says why it is safe.
+disallowed-methods = [
+  { path = "tokio::net::TcpStream::connect", reason = "use net::Dialer" },
+  { path = "tokio::net::TcpSocket::connect", reason = "use net::Dialer" },
+  { path = "tokio::net::UnixStream::connect", reason = "use net::Endpoint" },
+  { path = "tokio::net::lookup_host", reason = "would look a name up outside Tor" },
+  { path = "std::net::TcpStream::connect", reason = "use net::Dialer" },
+  { path = "std::net::TcpStream::connect_timeout", reason = "use net::Dialer" },
+  { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "would look a name up outside Tor" },
+  { path = "tokio_tungstenite::connect_async", reason = "use net::Dialer and client_async_tls_with_config" },
+  { path = "tokio_tungstenite::connect_async_with_config", reason = "use net::Dialer and client_async_tls_with_config" },
+  { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "use net::Dialer and client_async_tls_with_config" },
+]

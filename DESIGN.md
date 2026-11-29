@@ -27,12 +27,22 @@ stdout is a terminal, plain lines when it is not).
                        ▼                 ▲
                     core/  ── derive_key("{appid}/transit-key") ──┘
        wordlist · code · SPAKE2 · phase crypto · mailbox (websocket) · Wormhole
+
+    net::Dialer ── every outbound connection of core, transit and dilation (direct, or Tor)
 ```
 
 ```
 src/
   lib.rs            constants (APPID, default servers), module map
   main.rs, cli.rs   entry point and clap definitions
+  net/
+    mod.rs          Dialer (direct or Tor only), Trust, Endpoint, Stream
+    socks.rs        SOCKS5 CONNECT client
+    address.rs      which peer-offered targets may be handed to Tor
+  tor/
+    mod.rs          find a running Tor, or start one; --tor-control-port syntax
+    control.rs      control-port client (SAFECOOKIE or NULL authentication)
+    launch.rs       --launch-tor: a private Tor process (Unix)
   core/
     wordlist.rs     PGP wordlist (even/odd), code generation, tab completion
     crypto.rs       HKDF helpers, phase-key derivation, secretbox seal/open
@@ -167,7 +177,8 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
 - Both sides send a `"transit"` message: `abilities-v1` = `[{"type": "direct-tcp-v1"}, {"type": "relay-v1"}]`
   and `hints-v1` = direct hints `{"type": "direct-tcp-v1", "priority": 0.0, "hostname", "port"}` plus
   `{"type": "relay-v1", "hints": [<direct-tcp-v1 hints for the relay>]}`. Unknown and malformed
-  hints are skipped individually (Python does the same); `tor-tcp-v1` is parsed and ignored.
+  hints are skipped individually (Python does the same); `tor-tcp-v1` is dialled only over
+  Tor (see "Tor").
   The relay command-line syntax is `tcp:host:port[:priority=F]`, IPv6 as `tcp:[addr]:port`.
 - **Our direct hints**: upstream scrapes `ip addr`/`ifconfig` output for IPv4 only, drops
   127.0.0.1, falls back to 127.0.0.1 if nothing is left, and listens IPv4-only. In a slim
@@ -209,7 +220,100 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
   `{"transit": ...}`) → `connect(&TransitKey, &peer_message)` → `RecordPipe`
   (`send_record`, `receive_record`, `into_split`, `close`, `path()` — direct/relay, remote
   address, and Python's description `->tcp:h:p` / `->relay:tcp:h:p` / `<-ip:port`).
-  `TransitConfig` can disable direct (relay-only) or relay (direct-only).
+  `TransitConfig` can disable direct (relay-only) or relay (direct-only), and holds the
+  `Dialer`, which also makes a transfer's mailbox connection.
+
+## Tor
+
+Upstream: `tor_manager.py`, `transit.py` `_build_listener`/`_connect`, `_hints.py`, and
+txtorcon for what those call. Neither Python nor we host onion services. **With Tor
+requested, every failure is an error, and no connection we make falls back to a direct
+one.** (Files on network mounts are out of scope; see "Out of scope: files" below.)
+
+- **One dialer.** `net::Dialer` is direct or a SOCKS proxy; it is passed by value, with no
+  global state. `TransitConfig::dialer` is the only place a transfer sets it:
+  `TransferConfig::wormhole_config_for` copies it for the mailbox (send, receive, ssh), and
+  dilation takes its wormhole's. `clippy.toml` forbids the socket-opening and resolver
+  functions elsewhere (tests excepted). The exceptions carry an `#[allow]`: the dialer's
+  direct arm, `Endpoint::connect` (reaching Tor itself, always by address or path), and
+  `update`'s HTTP client, which has no Tor option and whose background check does not run
+  when any Tor option is given (`cli::wants_update_notice`).
+- **Names** go to the proxy as names. `wss://` runs TLS inside the Tor stream and checks the
+  certificate as before. Connecting to the mailbox may take 120 s rather than 30 s.
+- **No listener, no interface lookup, no direct hints of ours**, in transit or dilation.
+  Peer hints: public `direct-tcp-v1` and `tor-tcp-v1` ones are dialled (dilation drops the
+  latter while parsing); then relays, as usual. Paths read `tor->tcp:h:p`,
+  `tor->tor:h:p` and `tor->relay:tcp:h:p` as in Python, and the TUI says `tor → relay` or
+  `tor → peer`, in the relay's amber. Tor routes nested in a relay hint are still dropped: no
+  client sends them.
+- **Trust.** A *peer's* target must be public (`net/address.rs`): not in IANA's
+  special-purpose IPv4 blocks; IPv6 only in 2000::/3 without its special blocks, 6to4 and
+  Teredo (so no IPv4-mapped or NAT64 address); and not a single-label name, a local one
+  (`.local`, `.internal`, ...), an old numeric spelling of IPv4 (`127.1`), or a `.exit` name,
+  which would choose the exit relay. `.onion` is allowed. txtorcon checks numeric addresses
+  only. Refused targets are removed before the dial limits and the relay delay are worked
+  out, and the dialer checks again. The *user's* own mailbox and relay go to Tor as given,
+  private or not: the user chose them and may run a private Tor network or address mapping,
+  Tor refuses internal addresses by default, and they are still never dialled directly.
+- **SOCKS5.** Random credentials per run put our streams on their own circuits
+  (`IsolateSOCKSAuth`, on by default); no-auth is offered too. Replies have a bounded size,
+  nothing past them is read, and the local steps have 10 s.
+- **Finding Tor.** As upstream, but each candidate SOCKS port must answer a SOCKS greeting
+  before anything else happens. An explicit control port is final. We ask for the actual
+  listeners (`GETINFO net/listeners/socks`) and, unlike txtorcon, never change a running
+  Tor's configuration to add one. A control port can only point us to a Unix socket, loopback,
+  or its own address, so it cannot route us through a proxy elsewhere. `--tor-control-port`
+  takes IP literals and `localhost`, which need no lookup. `--launch-tor` and
+  `--tor-control-port` exclude each other and **imply `--tor`**. Upstream ignores both
+  without `--tor`, and so connects in the clear, which is the worst way to read such a
+  command line.
+- **Control port.** Lines, replies and waits are bounded, and its text is escaped and cut to
+  200 characters. Authentication is NULL or SAFECOOKIE. Plain COOKIE would hand the contents
+  of whatever 32-byte file the port names to whoever is listening; with SAFECOOKIE they must
+  first prove that they know them. The file must be a regular file, not a symlink
+  (`O_NOFOLLOW` on Unix), of exactly 32 bytes. Passwords are not supported.
+- **Paths a control port names** (the cookie, and a Unix SOCKS socket). Any local program can
+  listen on 9051 or 9151, and just looking a path up can connect outside Tor, to a host the
+  port chooses: with autofs's `-hosts` map, `/net/<host>/control_auth_cookie` contacts
+  `<host>`. So the decision is made from the text alone, before any filesystem call, and
+  nothing is canonicalized.
+  - *Ports we find ourselves*: the path must equal one of `KnownPaths` character for
+    character, which also rules out `..` and lookalikes. Otherwise that port fails and the
+    search goes on, to the SOCKS ports in the end. Each entry was checked on 2026-11-29:
+    `/run/tor/control.authcookie` and `/run/tor/socks` are set by Debian's
+    `tor-service-defaults-torrc` (0.4.9.15-0+deb13u1). `$HOME/.tor/control_auth_cookie` is
+    Tor's default (`get_data_directory` in `config.c`, and
+    `get_controller_cookie_file_name` in `control_auth.c`); Homebrew's service runs plain
+    `tor`, so it uses that too. Tor Browser has none: its folder depends on where it is
+    installed, and by default it uses a random password. `HOME` comes from the environment,
+    as in Tor, since asking the user database could query a directory server. The Windows
+    list is empty, so no cookie is read there.
+  - *`--tor-control-port`*: the user named the port and trusts it, so any absolute path with
+    one of Tor's two cookie names is allowed (on Windows with a drive letter, since opening
+    `\\server\share` connects to that server), and so is any absolute Unix socket path. This
+    does not protect against that port: it could name a path on a mapped drive, a network
+    mount, or behind a linked folder. A failure is still an error.
+  - *A Tor we launched*: only our own cookie file, and its own listeners.
+- **Out of scope: files.** `--tor` covers the sockets wormhole-rs opens. The OS opens the
+  paths the user chooses (what to send and the symlinks in it, the output, SSH keys, and the
+  home, cache and temporary folders), and if one is on a network share or mount, the OS
+  connects to that server directly. `~/.tor` in a network-mounted home folder is such a
+  path. Detecting this reliably would need filesystem checks for each platform, which can
+  themselves cause the traffic, so it is documented instead (README, "Tor").
+- **`--launch-tor`** runs `tor` from PATH without a shell, with two empty torrc files of ours
+  and everything else in a new 0700 directory; the ports are `127.0.0.1:auto` and the
+  control port needs the cookie. Progress is polled from `status/bootstrap-phase`, for up to
+  180 s. The `LaunchedTor` guard kills and reaps Tor and deletes the directory on success,
+  error and the first Ctrl-C; the second Ctrl-C, which exits without running destructors,
+  empties the guard's slot first. If we are killed outright, `TAKEOWNERSHIP` (Tor exits when
+  our control connection closes) and `__OwningControllerProcess` stop Tor, but the directory
+  stays. Tor gets its own process group, so the terminal's Ctrl-C does not cut off our
+  goodbye to the mailbox. Windows is refused: we cannot set or check the directory's
+  permissions there without `unsafe`.
+- **Tests.** `net/` and `tor/` have unit tests against `testing/tor.rs`, a fake SOCKS proxy
+  and control port. `tests/tor_transfer.rs` runs transfers whose servers exist only behind
+  the fake proxy, under `.invalid` names. `tests/tor_cli.rs` runs the binary, with a shell
+  script standing in for `tor`. Nothing in CI uses the real Tor network.
 
 ## transfer — application protocol
 
@@ -304,7 +408,8 @@ harness drives every implementation the same way: global `--relay-url`, `--trans
 `send|tx [--code C] [-c/--code-length N] [--text T|-] [--hide-progress] [-v/--verify]
 [--no-listen] [-0] [--qr/--no-qr] [WHAT]`; `receive|rx|recv [--accept-file] [-o PATH]
 [-t/--only-text] [-a/--allocate] [--hide-progress] [-v] [-0] [-c N] [CODE]`;
-`ssh invite [-c N] [-u USER]`; `ssh accept CODE [-F PATH] [-y]`. Like Python, `--qr` is on
+`ssh invite [-c N] [-u USER]`; `ssh accept CODE [-F PATH] [-y]`; and on all four
+`[--tor] [--launch-tor | --tor-control-port ENDPOINT]`. Like Python, `--qr` is on
 by default (`WORMHOLE_QR=0` or `--no-qr` turns it off) and encodes
 `wormhole-transfer:<code>`, drawn with Python's half-block layout. `--accept-file` also
 reads `WORMHOLE_ACCEPT_FILE`. Differences: `receive --verify` asks for a `yes` to the full
@@ -312,7 +417,8 @@ verifier before reading or sending anything after key confirmation (Python only 
 a text or an accept prompt can appear before anyone has compared; no wire change: "no" is an
 ordinary `error` message; on either side, a refusal or disconnect by the peer is only noticed
 once our own question is answered, because nothing from an unconfirmed peer is acted on); `--no-listen` means relay-only (our transit has
-no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
+no "dial but don't listen" mode, except over Tor); either of the last two Tor options implies
+`--tor` (see "Tor"); received text is printed raw
 (Python prints `repr()`), with control characters escaped only when stdout is a terminal.
 
 In plain mode, when stderr is a terminal, every status line has its control characters
@@ -524,7 +630,8 @@ Asset names are GoReleaser's `wormhole-rs_<ver>_<os>_<arch>` (`armv7` for 32-bit
 checksums, and `tests/update_flow.rs` checks every mapped target against it.
 
 **Notice.** Only on TUI runs (stdout a terminal, not `--plain`/`--hide-progress`/CI) and
-`--version` on a terminal, only for release builds, never with `WORMHOLE_NO_UPDATE_CHECK` set.
+`--version` on a terminal, only for release builds, never with `WORMHOLE_NO_UPDATE_CHECK` set, and on transfers never
+with a Tor option (the check connects directly).
 The cache `$XDG_CACHE_HOME/wormhole-rs/update-check.json` (else `~/.cache/…`, Windows
 `%LOCALAPPDATA%`) records `checked_at` and the latest tag; a network check runs at most once per
 24 h, failures included, in a background task with a 10 s timeout. The attempt is written to
@@ -737,10 +844,20 @@ driven by one `select!` over handle commands, the mailbox, and the current phase
    `WORMHOLE_RS_DOWNLOADER` exist for the
    offline tests (`tests/install/run.sh`), which serve a fake release with stub binaries and
    put a fake `cosign` on PATH to exercise both signature outcomes.
+12. **Tor through our own SOCKS5 and control-port clients, not `arti`** (2026-11-29). `arti`
+   would add a whole Tor implementation and a very large dependency tree to a 3.5 MiB
+   binary, when Python's feature, and what users have, is a running `tor`. We need only SOCKS5
+   CONNECT and five control commands, which are small, have no `unsafe`, and are easy to
+   bound and test. The one new direct dependency, `hmac`, for SAFECOOKIE, was already in
+   Cargo.lock through `hkdf`. The release binary grew by about 100 KB. `clippy.toml` enforces
+   the "only the dialer connects" rule because a review cannot be relied on to notice
+   one direct dial among many later changes.
 
 ## Known limitations
 
-- No Tor hints yet (`tor-tcp-v1` hints are parsed and ignored).
+- Tor: no onion services (nor does Python host any), so two `--tor` sides always use the
+  relay; `--launch-tor` is Unix-only; killing the process outright (not Ctrl-C) during
+  `--launch-tor` leaves its temporary directory behind.
 - Dilation is a library only: no CLI feature uses it yet.
 - Dilation cannot receive a single record over 32 MiB, which a Python application sends if
   it writes more than ~32 MiB in one `transport.write()`: dilation stops with
