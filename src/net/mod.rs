@@ -156,8 +156,10 @@ pub type BoxWrite = Box<dyn AsyncWrite + Send + Unpin>;
 impl Stream {
     /// Turns Nagle's algorithm off, best effort; Unix sockets have none.
     pub fn set_nodelay(&self) {
-        if let Stream::Tcp(stream) = self {
-            let _ = stream.set_nodelay(true);
+        match self {
+            Stream::Tcp(stream) => drop(stream.set_nodelay(true)),
+            #[cfg(unix)]
+            Stream::Unix(_) => {}
         }
     }
 
