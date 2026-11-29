@@ -287,6 +287,26 @@ mod tests {
         }
     }
 
+    /// Not visible end to end: a peer that also uses Tor would never dial the leaked address.
+    #[tokio::test]
+    async fn over_tor_nothing_listens_and_only_relays_are_offered() {
+        let socks = crate::testing::tor::FakeSocks::start(crate::testing::tor::Script::NoAuth);
+        let proxy = crate::net::socks::SocksProxy::new(socks.await.endpoint());
+        let relay = RelayHint {
+            hints: vec![DirectHint::new("relay.wormhole-test.invalid", 4001)],
+        };
+        let settings = Settings {
+            relays: vec![relay.clone()],
+            dialer: Dialer::tor(proxy),
+            ..settings(true)
+        };
+        let (mut connector, hints) = Connector::start(params(Role::Leader), settings).unwrap();
+        assert!(connector.listeners.is_none());
+        assert_eq!(hints, [Hint::Relay(relay)]);
+        connector.got_hints(&[Hint::Direct(DirectHint::new("192.168.1.5", 80))]);
+        assert!(!connector.made_direct, "a private hint is not dialled");
+    }
+
     #[tokio::test]
     async fn leader_and_follower_find_each_other_directly() {
         let (mut leader, leader_hints) =

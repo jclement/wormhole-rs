@@ -150,11 +150,11 @@ type TorSlot = Arc<Mutex<Option<TorProcess>>>;
 
 /// Stops the Tor we launched, if any, and deletes its files.
 fn stop_tor(slot: &TorSlot) {
-    let process = slot
+    // Dropped, and so stopped, when this function returns.
+    let _process = slot
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .take();
-    drop(process);
 }
 
 #[derive(Debug, Args)]
