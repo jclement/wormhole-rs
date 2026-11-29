@@ -1,5 +1,8 @@
 //! Every outbound connection a wormhole makes goes through a [`Dialer`].
 //!
+//! This covers the sockets we open. The OS opens files, and if one is on a network mount, it
+//! connects to that server by itself (README, "Tor").
+//!
 //! A dialer is either direct (ordinary TCP, the OS resolver) or Tor (a SOCKS5 proxy, names
 //! resolved at the far end). It is a value passed through the configs, never global state:
 //! `TransitConfig::dialer` supplies a transfer's mailbox connection too, and a dilated wormhole

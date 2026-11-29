@@ -227,7 +227,8 @@ magic-wormhole-transit-relay `transit_server.py`/`server_state.py`; KATs in
 
 Upstream: `tor_manager.py`, `transit.py` `_build_listener`/`_connect`, `_hints.py`, and
 txtorcon for what those call. Neither Python nor we host onion services. **With Tor
-requested, every failure is an error; nothing falls back to a direct connection.**
+requested, every failure is an error, and no connection we make falls back to a direct
+one.** (Files on network mounts are out of scope; see "Out of scope: files" below.)
 
 - **One dialer.** `net::Dialer` is direct or a SOCKS proxy; it is passed by value, with no
   global state. `TransitConfig::dialer` is the only place a transfer sets it:
@@ -269,11 +270,36 @@ requested, every failure is an error; nothing falls back to a direct connection.
 - **Control port.** Lines, replies and waits are bounded, and its text is escaped and cut to
   200 characters. Authentication is NULL or SAFECOOKIE. Plain COOKIE would hand the contents
   of whatever 32-byte file the port names to whoever is listening; with SAFECOOKIE they must
-  first prove that they know them. The file must have one of Tor's own cookie names and an
-  absolute path (on Windows with a drive letter, since opening `\\server\share` connects
-  to that server outside Tor), and be a regular file, not a symlink, of exactly 32 bytes. For
-  a Tor we launched, only our own cookie file is read. Custom cookie names and passwords are
-  not supported.
+  first prove that they know them. The file must be a regular file, not a symlink
+  (`O_NOFOLLOW` on Unix), of exactly 32 bytes. Passwords are not supported.
+- **Paths a control port names** (the cookie, and a Unix SOCKS socket). Any local program can
+  listen on 9051 or 9151, and just looking a path up can connect outside Tor, to a host the
+  port chooses: with autofs's `-hosts` map, `/net/<host>/control_auth_cookie` contacts
+  `<host>`. So the decision is made from the text alone, before any filesystem call, and
+  nothing is canonicalized.
+  - *Ports we find ourselves*: the path must equal one of `KnownPaths` character for
+    character, which also rules out `..` and lookalikes. Otherwise that port fails and the
+    search goes on, to the SOCKS ports in the end. Each entry was checked on 2026-11-29:
+    `/run/tor/control.authcookie` and `/run/tor/socks` are set by Debian's
+    `tor-service-defaults-torrc` (0.4.9.15-0+deb13u1). `$HOME/.tor/control_auth_cookie` is
+    Tor's default (`get_data_directory` in `config.c`, and
+    `get_controller_cookie_file_name` in `control_auth.c`); Homebrew's service runs plain
+    `tor`, so it uses that too. Tor Browser has none: its folder depends on where it is
+    installed, and by default it uses a random password. `HOME` comes from the environment,
+    as in Tor, since asking the user database could query a directory server. The Windows
+    list is empty, so no cookie is read there.
+  - *`--tor-control-port`*: the user named the port and trusts it, so any absolute path with
+    one of Tor's two cookie names is allowed (on Windows with a drive letter, since opening
+    `\\server\share` connects to that server), and so is any absolute Unix socket path. This
+    does not protect against that port: it could name a path on a mapped drive, a network
+    mount, or behind a linked folder. A failure is still an error.
+  - *A Tor we launched*: only our own cookie file, and its own listeners.
+- **Out of scope: files.** `--tor` covers the sockets wormhole-rs opens. The OS opens the
+  paths the user chooses (what to send and the symlinks in it, the output, SSH keys, and the
+  home, cache and temporary folders), and if one is on a network share or mount, the OS
+  connects to that server directly. `~/.tor` in a network-mounted home folder is such a
+  path. Detecting this reliably would need filesystem checks for each platform, which can
+  themselves cause the traffic, so it is documented instead (README, "Tor").
 - **`--launch-tor`** runs `tor` from PATH without a shell, with two empty torrc files of ours
   and everything else in a new 0700 directory; the ports are `127.0.0.1:auto` and the
   control port needs the cookie. Progress is polled from `status/bootstrap-phase`, for up to

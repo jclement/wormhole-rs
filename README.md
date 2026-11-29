@@ -77,8 +77,9 @@ otherwise tries SOCKS on 9050, then 9150. `--launch-tor` runs the `tor` on your 
 own temporary files, ignoring your torrc, and stops it afterwards. Expect it to take up to a
 minute to start. It is not available on Windows, where `--tor` works with a running Tor.
 
-**If Tor cannot be used, the command fails. It never connects without Tor.** With any of these
-options:
+**If Tor cannot be used, the command fails: wormhole-rs never falls back to connecting without
+Tor.** This covers the connections wormhole-rs makes itself, not files on network drives (see
+below). With any of these options:
 
 - The mailbox and all file data go through Tor, and Tor looks up the host names. Nothing
   listens for connections, and your addresses are not sent to the other side.
@@ -102,12 +103,23 @@ servers you use, from your own network, which sees only that you use Tor.
   side also sees what it contains, including file names.
 - Someone who can watch both ends of the connection may be able to match them by timing.
 - If only one side uses Tor, only that side's address is hidden.
+- **Files on network drives are not covered.** Your operating system opens the files and
+  folders you use: what you send (and anything its symlinks lead to), where you save, SSH keys,
+  and your home, cache and temporary folders. If one is on a network share or mount (such as
+  `\\server\share`, a mapped drive, NFS or an automounted folder), the OS connects to that
+  server directly, not through Tor, and Windows may offer it your credentials. Use local
+  files if that matters.
 
 Differences from Python: `--launch-tor` and `--tor-control-port` work without `--tor` (Python
 then ignores them and connects without Tor), and a control port is an IP address, `localhost`
 or a Unix socket, because looking up any other name would not go through Tor. Control ports
-with a password are not supported; those with a cookie or no authentication are. A cookie
-file must have one of Tor's usual names (`control_auth_cookie` or `control.authcookie`).
+with a password are not supported; those with a cookie or no authentication are. `--tor` by
+itself reads a cookie only from `/run/tor/control.authcookie` (Debian) or
+`~/.tor/control_auth_cookie` (Tor's default, and Homebrew's), and never on Windows; otherwise it
+moves on to the SOCKS ports. With `--tor-control-port` you are trusting that port: it may name a
+cookie in any folder (on Windows, on any drive letter), as long as the file has one of those two
+names, and a Unix socket at any path. The OS opens those paths too, so only name a port you
+trust.
 
 ## Configuration
 

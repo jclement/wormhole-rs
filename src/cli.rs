@@ -114,13 +114,14 @@ struct CommonArgs {
 /// Options of every command that makes a wormhole (upstream's `TorArgs`).
 #[derive(Debug, Default, Args)]
 struct TorArgs {
-    /// use Tor when connecting
+    /// use Tor when connecting (not for files on network drives; see the README)
     #[arg(long)]
     tor: bool,
     /// launch Tor, rather than use existing control/socks port (implies --tor)
     #[arg(long, conflicts_with = "tor_control_port")]
     launch_tor: bool,
-    /// endpoint descriptor for Tor control port, e.g. tcp:127.0.0.1:9051 (implies --tor)
+    /// endpoint descriptor for a Tor control port you trust, e.g. tcp:127.0.0.1:9051 (implies
+    /// --tor)
     #[arg(long, value_name = "ENDPOINT")]
     tor_control_port: Option<String>,
 }

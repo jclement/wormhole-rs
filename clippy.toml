@@ -1,5 +1,5 @@
-# Every outbound connection of a wormhole goes through net::Dialer, so that --tor can never be
-# bypassed. These open a socket or use the resolver directly. Outside tests, each exception
+# Every outbound connection of a wormhole goes through net::Dialer, so that a connection of
+# ours cannot bypass --tor. (The OS opening files on network mounts is out of scope.) These open a socket or use the resolver directly. Outside tests, each exception
 # carries an #[allow] and says why it is safe.
 disallowed-methods = [
   { path = "tokio::net::TcpStream::connect", reason = "use net::Dialer" },

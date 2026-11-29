@@ -290,8 +290,9 @@ pub struct MailboxClient {
 }
 
 impl MailboxClient {
-    /// Connects to `url` through `dialer`, waits for the server's `welcome`, and binds to `appid` as `side`.
-    /// A `welcome` carrying `error` is fatal and returned as [`WormholeError::Server`].
+    /// Connects to `url` through `dialer`, waits for the server's `welcome`, and binds to
+    /// `appid` as `side`. A `welcome` carrying `error` is fatal and returned as
+    /// [`WormholeError::Server`].
     pub async fn connect(
         dialer: &Dialer,
         url: &str,

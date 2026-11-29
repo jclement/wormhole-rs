@@ -8,8 +8,13 @@
 //! - Only `SAFECOOKIE` is used, never the older `COOKIE`, which hands the file's contents to
 //!   whoever is listening. With `SAFECOOKIE` the other side must first prove that it knows the
 //!   contents, and only an HMAC ever leaves this process.
-//! - A file is opened only if [`CookiePolicy`] allows its path, and used only if it is a
-//!   regular file (not a symlink) of exactly 32 bytes.
+//! - [`CookiePolicy`] decides from the text of the path alone, before any filesystem call.
+//!   Even looking a path up can cause network traffic outside Tor: with autofs, anything
+//!   under `/net/<host>/` contacts that host. So a port we found by ourselves can only name
+//!   files on a fixed list. A port the user named is trusted further.
+//! - An allowed file is used only if it is a regular file (not a symlink) of exactly 32
+//!   bytes. If the user's home folder is on a network mount, so is the cookie in it, and the
+//!   OS reads it over that mount, like any file the user has there.
 //! - The contents never appear in an error or in `Debug` output.
 
 use std::io::Read;
@@ -42,7 +47,10 @@ const CLIENT_HASH_KEY: &[u8] = b"Tor safe cookie authentication controller-to-se
 /// Which cookie file may be read.
 #[derive(Debug)]
 pub enum CookiePolicy {
-    /// A running Tor: an absolute local path whose file name is one that Tor uses.
+    /// A port we found by ourselves: one of these paths, character for character.
+    Listed(Vec<PathBuf>),
+    /// A port the user named: an absolute path whose file name is one that Tor uses. On
+    /// Windows it must start with a drive letter.
     WellKnownName,
     /// A Tor we launched: this file, whatever the port says.
     Exactly(PathBuf),
@@ -210,12 +218,28 @@ impl ControlConnection {
 // ---- Cookie authentication ----
 
 /// The cookie file to read: ours for a Tor we launched, otherwise the one the port named, if
-/// the policy allows that path.
+/// the policy allows that path. Compares text only and must never touch the filesystem (see
+/// the module docs), so nothing is canonicalized either.
 fn cookie_path(policy: &CookiePolicy, named: Option<&str>) -> Result<PathBuf, String> {
     let named = match policy {
         CookiePolicy::Exactly(path) => return Ok(path.clone()),
-        CookiePolicy::WellKnownName => named.ok_or("it did not name its cookie file")?,
+        CookiePolicy::Listed(_) | CookiePolicy::WellKnownName => {
+            named.ok_or("it did not name its cookie file")?
+        }
     };
+    if let CookiePolicy::Listed(listed) = policy {
+        // `OsStr`, because `Path` ignores repeated slashes and `.` when it compares.
+        return listed
+            .iter()
+            .find(|path| path.as_os_str() == named)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "its cookie file is not at a known place, so it was not read: \"{}\"",
+                    printable(named)
+                )
+            });
+    }
     let path = Path::new(named);
     let known_name = path
         .file_name()
@@ -250,6 +274,8 @@ fn is_on_a_disk(_path: &Path) -> bool {
 /// Reads a cookie: a regular file of exactly 32 bytes. On Unix it is opened without following
 /// a symlink and without blocking, so a FIFO cannot hang us.
 fn read_cookie(path: &Path) -> Result<[u8; COOKIE_LEN], String> {
+    #[cfg(test)]
+    tests::record_read(path)?;
     let shown = printable(&path.to_string_lossy());
     let cannot_read = |err: std::io::Error| {
         let hint = match err.kind() {
@@ -445,12 +471,84 @@ fn unescape(after: &[u8]) -> Option<(u8, usize)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::testing::tor::{FakeControl, closed_endpoint};
     use proptest::prelude::*;
 
     const COOKIE: [u8; COOKIE_LEN] = [0x5a; COOKIE_LEN];
+
+    thread_local! {
+        /// Every path [`read_cookie`] was called with on this thread, which is the whole of a
+        /// `#[tokio::test]` (its runtime is single-threaded).
+        static READS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Runs first in [`read_cookie`], before any filesystem call. It refuses `/net`, so even a
+    /// build with the path check broken cannot trigger a real automount in a test.
+    pub(super) fn record_read(path: &Path) -> Result<(), String> {
+        READS.with_borrow_mut(|reads| reads.push(path.to_owned()));
+        match path.starts_with("/net") {
+            true => Err("tests never touch /net".into()),
+            false => Ok(()),
+        }
+    }
+
+    /// The paths read on this thread so far.
+    pub(in crate::tor) fn reads() -> Vec<PathBuf> {
+        READS.with_borrow(Clone::clone)
+    }
+
+    /// Both proofs for fixed inputs. The fake server uses [`cookie_mac`] too, so on its own it
+    /// would agree with a wrong one. The expected values come from Python:
+    ///
+    /// ```python
+    /// cookie, client, server = bytes(range(32)), bytes(range(32, 64)), bytes(range(64, 96))
+    /// for way in ("server-to-controller", "controller-to-server"):
+    ///     key = f"Tor safe cookie authentication {way} hash".encode()
+    ///     print(hmac.new(key, cookie + client + server, hashlib.sha256).hexdigest())
+    /// ```
+    #[test]
+    fn safecookie_proofs_match_python() {
+        const SERVER: &str = "3c8780ab52365c0d080750447e5f64dabc00428c6c434579c2043e18c1f85389";
+        const CLIENT: &str = "b47642df2d5abb84f69e6d02d41bed6b44aee33e69562528a82166fc98bc0b1e";
+        let bytes = |from: u8| -> [u8; 32] { std::array::from_fn(|i| from + i as u8) };
+        let (cookie, client, server) = (bytes(0), bytes(32), bytes(64));
+        let reply = |hash: &str| {
+            let nonce = hex::encode(server);
+            [format!(
+                "AUTHCHALLENGE SERVERHASH={hash} SERVERNONCE={nonce}"
+            )]
+        };
+        let proof = answer_challenge(&cookie, &client, &reply(SERVER)).unwrap();
+        assert_eq!(hex::encode(proof), CLIENT);
+        assert!(answer_challenge(&cookie, &client, &reply(CLIENT)).is_err());
+    }
+
+    #[test]
+    fn listed_paths_match_only_character_for_character() {
+        let listed = CookiePolicy::Listed(vec!["/run/tor/control.authcookie".into()]);
+        assert!(cookie_path(&listed, Some("/run/tor/control.authcookie")).is_ok());
+        for other in [
+            "",
+            "/net/attacker.invalid/control_auth_cookie",
+            "/net/attacker.invalid/control.authcookie",
+            "/srv/tor/control.authcookie",
+            "/run/tor/../tor/control.authcookie",
+            "/run/tor/./control.authcookie",
+            "/run//tor/control.authcookie",
+            "//run/tor/control.authcookie",
+            "/run/tor/control.authcookie/",
+            "/run/tor-evil/control.authcookie",
+            "/run/tor/control.authcookie2",
+            "/net/h/run/tor/control.authcookie",
+            "run/tor/control.authcookie",
+        ] {
+            assert!(cookie_path(&listed, Some(other)).is_err(), "{other:?}");
+        }
+        assert!(cookie_path(&listed, None).is_err());
+        assert!(cookie_path(&CookiePolicy::Listed(vec![]), Some("/x")).is_err());
+    }
 
     /// A directory holding a cookie file with Tor's default name.
     fn cookie_file(contents: &[u8]) -> (tempfile::TempDir, PathBuf) {

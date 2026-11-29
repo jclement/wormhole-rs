@@ -193,7 +193,7 @@ impl LaunchedTor {
             sleep(POLL_INTERVAL).await;
         }
         let listeners = control.socks_listeners().await?;
-        first_working(&usable_listeners(&listeners, &endpoint)).await
+        first_working(&usable_listeners(&listeners, &endpoint, None)).await
     }
 
     /// Waits for Tor to write down its control port (it does so in one rename, after creating

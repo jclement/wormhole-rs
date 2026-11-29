@@ -16,6 +16,7 @@ pub mod control;
 pub mod launch;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 
 use crate::net::socks::SocksProxy;
 use crate::net::{Dialer, Endpoint};
@@ -75,6 +76,44 @@ pub type TorProcess = std::convert::Infallible;
 pub struct Places {
     pub control: Vec<Endpoint>,
     pub socks: Vec<Endpoint>,
+    pub paths: KnownPaths,
+}
+
+/// The only paths a control port we found by ourselves can make us use. Any local program
+/// could be listening there, and merely looking up a path of its choice could contact another
+/// machine outside Tor (see [`control`]). Tor Browser has no entry: its folder depends on
+/// where it is installed, and by default it uses a random password, not a cookie.
+#[derive(Debug, Clone)]
+pub struct KnownPaths {
+    /// Cookie files.
+    pub cookies: Vec<PathBuf>,
+    /// Unix sockets that may be a SOCKS port.
+    pub sockets: Vec<PathBuf>,
+}
+
+impl Default for KnownPaths {
+    /// Debian's paths, and Tor's own default, which Homebrew's service uses as well.
+    #[cfg(unix)]
+    fn default() -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        // Tor does not use ~/.tor either if the home folder is `/`.
+        let home = home.filter(|home| home.is_absolute() && home.parent().is_some());
+        let mut cookies = vec![PathBuf::from("/run/tor/control.authcookie")];
+        cookies.extend(home.map(|home| home.join(".tor/control_auth_cookie")));
+        KnownPaths {
+            cookies,
+            sockets: vec!["/run/tor/socks".into()],
+        }
+    }
+
+    /// None: no cookie is ever read for a port we found, which leaves Tor's SOCKS ports.
+    #[cfg(not(unix))]
+    fn default() -> Self {
+        KnownPaths {
+            cookies: Vec::new(),
+            sockets: Vec::new(),
+        }
+    }
 }
 
 impl Default for Places {
@@ -88,6 +127,7 @@ impl Default for Places {
                 local(9151), // Tor Browser
             ],
             socks: vec![local(9050), local(9150)],
+            paths: KnownPaths::default(),
         }
     }
 }
@@ -98,7 +138,7 @@ pub async fn start(mode: &TorMode, status: &(dyn Fn(&str) + Sync)) -> Result<Tor
     match mode {
         TorMode::Find => find(&Places::default(), status).await,
         TorMode::ControlPort(endpoint) => {
-            let dialer = via_control_port(endpoint).await?;
+            let dialer = via_control_port(endpoint, None).await?;
             status(&format!(" using Tor via control port at {endpoint}"));
             Ok(Tor {
                 dialer,
@@ -135,7 +175,7 @@ pub async fn find(places: &Places, status: &(dyn Fn(&str) + Sync)) -> Result<Tor
         process: None,
     };
     for endpoint in &places.control {
-        if let Ok(dialer) = via_control_port(endpoint).await {
+        if let Ok(dialer) = via_control_port(endpoint, Some(&places.paths)).await {
             status(" using Tor via default control port");
             return Ok(found(dialer));
         }
@@ -148,18 +188,22 @@ pub async fn find(places: &Places, status: &(dyn Fn(&str) + Sync)) -> Result<Tor
 }
 
 /// Asks the Tor behind a control port for its SOCKS ports and takes the first that works.
-async fn via_control_port(endpoint: &Endpoint) -> Result<Dialer, TorError> {
+/// `paths` limits the paths the port may name. It is `None` only for a port the user named.
+async fn via_control_port(
+    endpoint: &Endpoint,
+    paths: Option<&KnownPaths>,
+) -> Result<Dialer, TorError> {
     let fail = |reason| TorError::Control {
         endpoint: endpoint.to_string(),
         reason,
     };
+    let cookies = paths.map_or(CookiePolicy::WellKnownName, |paths| {
+        CookiePolicy::Listed(paths.cookies.clone())
+    });
     let mut control = ControlConnection::open(endpoint).await.map_err(fail)?;
-    control
-        .authenticate(&CookiePolicy::WellKnownName)
-        .await
-        .map_err(fail)?;
+    control.authenticate(&cookies).await.map_err(fail)?;
     let listeners = control.socks_listeners().await.map_err(fail)?;
-    let usable = usable_listeners(&listeners, endpoint);
+    let usable = usable_listeners(&listeners, endpoint, paths);
     if usable.is_empty() {
         return Err(fail(
             "this Tor has no local SOCKS port (is SocksPort 0 in its torrc?)".into(),
@@ -186,8 +230,15 @@ async fn first_working(endpoints: &[Endpoint]) -> Result<Dialer, String> {
 /// Whatever answers on a control port must not be able to send our traffic to a proxy across
 /// the network: a TCP listener counts only on loopback or on the control port's own address
 /// (a Tor on another machine that the user named). Tor bound to every address is reached
-/// there too.
-pub(crate) fn usable_listeners(listeners: &[String], control: &Endpoint) -> Vec<Endpoint> {
+/// there too. Unix sockets are limited by `paths`, because connecting to one looks its path
+/// up; `None` is for a port the user named and for a Tor we launched.
+pub(crate) fn usable_listeners(
+    listeners: &[String],
+    control: &Endpoint,
+    paths: Option<&KnownPaths>,
+) -> Vec<Endpoint> {
+    #[cfg(not(unix))]
+    let _ = paths; // no Unix sockets to limit
     let control_ip = match control {
         Endpoint::Tcp(address) => address.ip(),
         #[cfg(unix)]
@@ -199,6 +250,10 @@ pub(crate) fn usable_listeners(listeners: &[String], control: &Endpoint) -> Vec<
         .filter_map(|text| text.strip_prefix("unix:"))
         .map(|path| path.trim_matches('"'))
         .filter(|path| path.starts_with('/'))
+        // `OsStr`, because `Path` ignores repeated slashes and `.` when it compares.
+        .filter(|path| {
+            paths.is_none_or(|known| known.sockets.iter().any(|s| s.as_os_str() == *path))
+        })
         .map(|path| Endpoint::Unix(path.into()));
     #[cfg(not(unix))]
     let unix = std::iter::empty();
@@ -282,6 +337,13 @@ mod tests {
         Endpoint::Tcp(text.parse().unwrap())
     }
 
+    fn no_paths() -> KnownPaths {
+        KnownPaths {
+            cookies: vec![],
+            sockets: vec![],
+        }
+    }
+
     async fn find_in(places: Places) -> (Result<Tor, TorError>, Vec<String>) {
         let lines = Mutex::new(Vec::new());
         let result = find(&places, &|line| lines.lock().unwrap().push(line.to_owned())).await;
@@ -335,12 +397,12 @@ mod tests {
         .map(str::to_owned)
         .to_vec();
         assert_eq!(
-            usable_listeners(&listeners, &tcp("127.0.0.1:9051")),
+            usable_listeners(&listeners, &tcp("127.0.0.1:9051"), None),
             [tcp("127.0.0.1:9050"), tcp("127.0.0.1:9052")]
         );
         // A Tor on another machine, which the user named, may offer its own address.
         assert_eq!(
-            usable_listeners(&listeners, &tcp("10.0.0.1:9051")),
+            usable_listeners(&listeners, &tcp("10.0.0.1:9051"), None),
             [
                 tcp("10.0.0.1:9050"),
                 tcp("127.0.0.1:9050"),
@@ -356,7 +418,7 @@ mod tests {
             .map(str::to_owned)
             .to_vec();
         assert_eq!(
-            usable_listeners(&listeners, &tcp("127.0.0.1:9051")),
+            usable_listeners(&listeners, &tcp("127.0.0.1:9051"), None),
             [
                 Endpoint::Unix("/run/a".into()),
                 Endpoint::Unix("/run/b c".into()),
@@ -378,6 +440,7 @@ mod tests {
         let (tor, lines) = find_in(Places {
             control: vec![closed_endpoint().await, control.endpoint()],
             socks: vec![],
+            paths: no_paths(),
         })
         .await;
         assert!(tor.unwrap().dialer.is_tor());
@@ -392,6 +455,7 @@ mod tests {
         let (tor, lines) = find_in(Places {
             control: vec![closed_endpoint().await],
             socks: vec![closed_endpoint().await, socks.endpoint()],
+            paths: no_paths(),
         })
         .await;
         assert!(tor.unwrap().dialer.is_tor());
@@ -406,6 +470,7 @@ mod tests {
         let (tor, _) = find_in(Places {
             control: vec![closed_endpoint().await],
             socks: vec![closed_endpoint().await],
+            paths: no_paths(),
         })
         .await;
         let err = tor.unwrap_err();
@@ -417,5 +482,130 @@ mod tests {
         let mode = TorMode::ControlPort(closed_endpoint().await);
         let err = start(&mode, &|_| {}).await.unwrap_err();
         assert!(matches!(err, TorError::Control { .. }), "{err}");
+    }
+
+    const COOKIE: [u8; 32] = [0x42; 32];
+
+    /// A cookie file that authentication would succeed with, in a folder of its own.
+    fn cookie_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("control_auth_cookie");
+        std::fs::write(&path, COOKIE).unwrap();
+        (dir, path)
+    }
+
+    /// Each refused path is never read, and the search goes on to SOCKS, where the connection
+    /// works by name. Where the file exists it is a valid cookie, so only the path check can
+    /// be what refuses it.
+    #[tokio::test]
+    async fn a_found_port_cannot_choose_the_cookie_path() {
+        let (_dir, real) = cookie_file();
+        let (_listed_dir, listed) = cookie_file();
+        let folder = listed.parent().unwrap().display().to_string();
+        let folder_name = listed.parent().unwrap().file_name().unwrap();
+        let folder_name = folder_name.to_string_lossy();
+        let named = [
+            PathBuf::from("/net/attacker.invalid/control_auth_cookie"),
+            real,
+            format!("{folder}/../{folder_name}/control_auth_cookie").into(),
+            format!("{folder}-lookalike/control_auth_cookie").into(),
+        ];
+        for path in named {
+            let echo = crate::testing::tor::echo_server().await;
+            let socks = FakeSocks::start(Script::Password).await;
+            socks.route("target.invalid", echo);
+            let control_socks = FakeSocks::start(Script::Password).await;
+            let control = FakeControl::safe_cookie(&control_socks.endpoint(), &path, COOKIE).await;
+            let (tor, lines) = find_in(Places {
+                control: vec![control.endpoint()],
+                socks: vec![socks.endpoint()],
+                paths: KnownPaths {
+                    cookies: vec![listed.clone()],
+                    sockets: vec![],
+                },
+            })
+            .await;
+            assert_eq!(control::tests::reads(), Vec::<PathBuf>::new(), "{path:?}");
+            assert_eq!(control.commands(), ["PROTOCOLINFO 1"], "{path:?}");
+            assert_eq!(control_socks.connections(), 0);
+            assert_eq!(
+                lines,
+                [" unable to find default Tor control port, using SOCKS"]
+            );
+            let dialer = tor.unwrap().dialer;
+            let trust = crate::net::Trust::Configured;
+            dialer.connect("target.invalid", 7, trust).await.unwrap();
+            assert_eq!(socks.requests().len(), 1, "only through the proxy");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_cookie_works_for_a_found_port() {
+        let (_dir, path) = cookie_file();
+        let socks = FakeSocks::start(Script::Password).await;
+        let control = FakeControl::safe_cookie(&socks.endpoint(), &path, COOKIE).await;
+        let (tor, lines) = find_in(Places {
+            control: vec![control.endpoint()],
+            socks: vec![],
+            paths: KnownPaths {
+                cookies: vec![path.clone()],
+                sockets: vec![],
+            },
+        })
+        .await;
+        assert!(tor.unwrap().dialer.is_tor());
+        assert_eq!(lines, [" using Tor via default control port"]);
+        assert_eq!(control::tests::reads(), [path]);
+    }
+
+    #[tokio::test]
+    async fn a_named_port_may_use_a_cookie_in_any_folder() {
+        let (_dir, path) = cookie_file();
+        let socks = FakeSocks::start(Script::Password).await;
+        let control = FakeControl::safe_cookie(&socks.endpoint(), &path, COOKIE).await;
+        let mode = TorMode::ControlPort(control.endpoint());
+        assert!(start(&mode, &|_| {}).await.unwrap().dialer.is_tor());
+        assert_eq!(control::tests::reads(), [path]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_found_port_cannot_choose_the_socks_socket_path() {
+        let control = tcp("127.0.0.1:9051");
+        let known = KnownPaths {
+            cookies: vec![],
+            sockets: vec!["/run/tor/socks".into()],
+        };
+        let refused: Vec<String> = [
+            "unix:/net/attacker.invalid/socks",
+            "unix:/run/tor/../tor/socks",
+            "unix:/run//tor/socks",
+            "unix:/run/tor/socks2",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(usable_listeners(&refused, &control, Some(&known)).is_empty());
+        let allowed = ["unix:/run/tor/socks".to_owned()];
+        assert_eq!(
+            usable_listeners(&allowed, &control, Some(&known)),
+            [Endpoint::Unix("/run/tor/socks".into())]
+        );
+        assert_eq!(usable_listeners(&refused[..1], &control, None).len(), 1);
+    }
+
+    #[test]
+    fn the_default_paths_are_fixed_and_empty_off_unix() {
+        let paths = KnownPaths::default();
+        let network = |path: &PathBuf| path.starts_with("/net");
+        assert!(!paths.sockets.iter().any(network));
+        if cfg!(unix) {
+            assert_eq!(
+                paths.cookies[0].to_str(),
+                Some("/run/tor/control.authcookie")
+            );
+            assert!(paths.cookies.len() <= 2, "{paths:?}");
+        } else {
+            assert!(paths.cookies.is_empty() && paths.sockets.is_empty());
+        }
     }
 }
