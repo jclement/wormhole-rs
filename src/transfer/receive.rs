@@ -3,8 +3,11 @@
 //!
 //! 1. Get a code: given on the command line, allocated here (`--allocate`, the sender then
 //!    types it), or typed at a prompt with tab completion.
-//! 2. Wait for the key, show the verifier, then read messages: the sender's `transit`
-//!    (answered at once with ours) and its `offer`.
+//! 2. Wait for the key. With `--verify`, ask the user to compare verifiers before reading
+//!    or sending anything else, so an impostor's text is never shown and our addresses never
+//!    leave; "no" sends `{"error": "receiver rejected verification check, abandoned
+//!    transfer"}`. Python only prints the verifier here. Then read messages: the sender's
+//!    `transit` (answered at once with ours) and its `offer`.
 //! 3. Text is printed and acknowledged. A file or directory is checked (destination name,
 //!    overwrite policy, free space), shown, and accepted with `file_ack` (asking the user
 //!    unless `--accept-file`) or refused with `{"error": "transfer rejected"}`.
@@ -58,6 +61,9 @@ pub struct ReceiveOptions {
     pub code: CodeSource,
     /// Accept files and directories without asking (`--accept-file`).
     pub accept_file: bool,
+    /// Ask the user to confirm the verifier before anything is shown or accepted
+    /// (`--verify`). `accept_file` does not skip this.
+    pub verify: bool,
     /// Destination override (`-o/--output-file`), relative to `cwd`.
     pub output: Option<PathBuf>,
     /// Refuse file and directory offers (`--only-text`). Upstream parses this flag but
@@ -150,6 +156,16 @@ async fn receive_established<P: Prompter>(
     prompter: &P,
     cancel: &CancelToken,
 ) -> Result<Received, TransferError> {
+    if options.verify {
+        let verifier = hex_lower(&wormhole.verifier());
+        if !ask(cancel, prompter.confirm_verifier(&verifier)).await? {
+            let reason = "receiver rejected verification check, abandoned transfer";
+            cancel
+                .guard(wormhole.send_json(&error_message(reason)))
+                .await?;
+            return Err(TransferError::Rejected(reason.into()));
+        }
+    }
     let mut transit: Option<(Transit, crate::transit::TransitMessage)> = None;
     loop {
         let message = PeerMessage::parse(&cancel.guard(wormhole.receive_json()).await?);
@@ -584,6 +600,7 @@ mod tests {
         ReceiveOptions {
             code: CodeSource::Given("1-a-b".into()),
             accept_file: true,
+            verify: false,
             output: output.map(PathBuf::from),
             only_text: false,
             cwd: cwd.to_owned(),

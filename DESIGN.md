@@ -307,7 +307,11 @@ harness drives every implementation the same way: global `--relay-url`, `--trans
 `ssh invite [-c N] [-u USER]`; `ssh accept CODE [-F PATH] [-y]`. Like Python, `--qr` is on
 by default (`WORMHOLE_QR=0` or `--no-qr` turns it off) and encodes
 `wormhole-transfer:<code>`, drawn with Python's half-block layout. `--accept-file` also
-reads `WORMHOLE_ACCEPT_FILE`. Differences: `--no-listen` means relay-only (our transit has
+reads `WORMHOLE_ACCEPT_FILE`. Differences: `receive --verify` asks for a `yes` to the full
+verifier before reading or sending anything after key confirmation (Python only prints it, so
+a text or an accept prompt can appear before anyone has compared; no wire change: "no" is an
+ordinary `error` message; on either side, a refusal or disconnect by the peer is only noticed
+once our own question is answered, because nothing from an unconfirmed peer is acted on); `--no-listen` means relay-only (our transit has
 no "dial but don't listen" mode); Tor flags are not accepted; received text is printed raw
 (Python prints `repr()`), with control characters escaped only when stdout is a terminal.
 

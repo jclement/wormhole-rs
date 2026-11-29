@@ -27,6 +27,7 @@ fn receive_options(cwd: &Path, code: CodeSource) -> ReceiveOptions {
     ReceiveOptions {
         code,
         accept_file: true,
+        verify: false,
         output: None,
         only_text: false,
         cwd: cwd.to_owned(),
@@ -392,5 +393,95 @@ async fn verify_yes_sends_and_no_aborts_on_both_ends() {
                 "{received:?}"
             );
         }
+    }
+}
+
+/// The receiver's own check: refusing stops both ends even with `--accept-file`, before the
+/// text is shown or our transit hints are sent.
+#[tokio::test]
+async fn receiver_verify_yes_receives_and_no_aborts_on_both_ends() {
+    let servers = Servers::start().await;
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("f"), b"data").unwrap();
+    for what in [SendWhat::Text("secret".into()), SendWhat::Path("f".into())] {
+        for ok in [true, false] {
+            let dst = tempfile::tempdir().unwrap();
+            let config = servers.config();
+            let (stx, mut srx) = events();
+            let (rtx, mut rrx) = events();
+            let cancel = CancelToken::never();
+            let options = send_options(src.path());
+            let yes = Scripted::accepting();
+            let sender = send(&config, what.clone(), &options, &stx, &yes, &cancel);
+            let prompter = Scripted {
+                verifier_ok: ok,
+                ..Scripted::accepting()
+            };
+            let recv = async {
+                let code = CodeSource::Given(next_code(&mut srx).await);
+                let mut opts = receive_options(dst.path(), code);
+                opts.verify = true;
+                receive(&config, &opts, &rtx, &prompter, &cancel).await
+            };
+            let (sent, received) = within(async { tokio::join!(sender, recv) }).await;
+            let seen = drain(&mut rrx);
+            if ok {
+                sent.unwrap();
+                received.unwrap();
+                continue;
+            }
+            assert!(
+                matches!(received, Err(TransferError::Rejected(ref e)) if e.contains("verification")),
+                "{received:?}"
+            );
+            assert!(
+                matches!(sent, Err(TransferError::PeerError(ref e)) if e.contains("verification")),
+                "{sent:?}"
+            );
+            assert!(
+                !seen
+                    .iter()
+                    .any(|e| matches!(e, Event::Offer { .. } | Event::TextReceived(_))),
+                "nothing from the peer is shown: {seen:?}"
+            );
+            assert!(listing(dst.path()).is_empty());
+        }
+    }
+}
+
+/// Both ends ask. One refusal is enough, whichever side it comes from; the other end learns
+/// of it once its own question has been answered.
+#[tokio::test]
+async fn both_verify_and_either_refusal_aborts() {
+    let servers = Servers::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    for (send_ok, recv_ok) in [(true, true), (true, false), (false, true)] {
+        let config = servers.config();
+        let (stx, mut srx) = events();
+        let (rtx, mut rrx) = events();
+        let cancel = CancelToken::never();
+        let answering = |ok| Scripted {
+            verifier_ok: ok,
+            ..Scripted::accepting()
+        };
+        let (send_prompter, recv_prompter) = (answering(send_ok), answering(recv_ok));
+        let mut options = send_options(dir.path());
+        options.verify = true;
+        let what = SendWhat::Text("v".into());
+        let sender = send(&config, what, &options, &stx, &send_prompter, &cancel);
+        let recv = async {
+            let code = CodeSource::Given(next_code(&mut srx).await);
+            let mut opts = receive_options(dir.path(), code);
+            opts.verify = true;
+            receive(&config, &opts, &rtx, &recv_prompter, &cancel).await
+        };
+        let (sent, received) = within(async { tokio::join!(sender, recv) }).await;
+        let all_ok = send_ok && recv_ok;
+        assert_eq!(sent.is_ok(), all_ok, "{sent:?}");
+        assert_eq!(received.is_ok(), all_ok, "{received:?}");
+        let shown = drain(&mut rrx)
+            .iter()
+            .any(|e| matches!(e, Event::TextReceived(_)));
+        assert_eq!(shown, all_ok);
     }
 }

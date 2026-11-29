@@ -402,6 +402,46 @@ async fn ctrl_c_while_waiting_closes_the_mailbox() {
 
 // ---- On a real terminal ----
 
+/// `receive --verify` asks on stdin before printing a text. "no" and end of input (a script
+/// that does not know about the question) both stop both ends without printing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn receive_verify_asks_before_printing_text() {
+    for (answer, ok) in [(Some("yes\n"), true), (Some("no\n"), false), (None, false)] {
+        let servers = Servers::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_owned();
+        let ((sc, _, serr), (rc, rout, rerr)) = tokio::task::spawn_blocking(move || {
+            pair(
+                &servers,
+                &d,
+                &["send", "--no-qr", "--text", "top secret"],
+                &d,
+                &["receive", "--verify"],
+                answer,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(asks_full_verifier(&rerr), "{rerr}");
+        if ok {
+            assert_eq!((sc, rc), (0, 0), "{serr}\n{rerr}");
+            assert_eq!(rout, "top secret\n");
+        } else {
+            assert_eq!((sc, rc), (1, 1), "{serr}\n{rerr}");
+            assert!(!rout.contains("top secret"), "{rout}");
+            assert!(serr.contains("receiver rejected verification"), "{serr}");
+        }
+    }
+}
+
+/// Whether `output` asks about a complete (64 hex digit) verifier.
+fn asks_full_verifier(output: &str) -> bool {
+    output.split("Verifier ").skip(1).any(|rest| {
+        rest.split_once(". ok? (yes/no): ")
+            .is_some_and(|(hex, _)| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
 /// Whether `script(1)` (our pseudo-terminal provider) is installed.
 #[cfg(unix)]
 fn have_script() -> bool {
@@ -517,6 +557,37 @@ fn ctrl_c_at_the_code_prompt_exits_130() {
     );
     assert_eq!(code, Some(130), "terminal output: {output:?}");
     assert!(!output.contains("no code was entered"), "{output:?}");
+}
+
+/// The TUI's panel shortens the verifier, so its prompt must show all of it on the receiving
+/// side too, and nothing from the peer may reach the terminal first.
+#[cfg(unix)]
+#[test]
+fn tui_receiver_is_asked_about_the_full_verifier() {
+    if !have_script() {
+        eprintln!("script(1) not available; skipping");
+        return;
+    }
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let servers = runtime.block_on(async { Servers::start().await });
+    let dir = tempfile::tempdir().unwrap();
+    let sender = run(
+        &servers,
+        dir.path(),
+        &["send", "--no-qr", "--text", "top secret"],
+        None,
+    );
+    let mut seen = Vec::new();
+    let code = sender.wait_for("Wormhole code is: ", &mut seen);
+    let mut args = server_args(&servers);
+    args.extend(["receive".into(), "--verify".into(), code]);
+    let (status, output) = run_on_pty(dir.path(), &args, Some(("ok? (yes/no): ", b"yes\n")));
+    let (sent, _, serr) = sender.finish(seen);
+    assert_eq!((sent, status), (0, Some(0)), "{serr}\n{output:?}");
+    assert!(asks_full_verifier(&output), "{output:?}");
+    let asked = output.find("ok? (yes/no): ").unwrap();
+    let shown = output.find("top secret").expect("the text is shown");
+    assert!(asked < shown, "{output:?}");
 }
 
 /// Review finding 1: in plain mode on a terminal, server- and peer-controlled text (the

@@ -27,6 +27,7 @@ fn recv_opts(cwd: &Path, code: String) -> ReceiveOptions {
     ReceiveOptions {
         code: CodeSource::Given(code),
         accept_file: true,
+        verify: false,
         output: None,
         only_text: false,
         cwd: cwd.to_owned(),
