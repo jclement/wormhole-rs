@@ -145,6 +145,9 @@ impl HttpClient {
         Err(HttpError::TooManyRedirects(MAX_REDIRECTS))
     }
 
+    /// One request, without following redirects. Connects directly on purpose: `update` has
+    /// no Tor option, and the background check does not run with Tor (`cli::run`).
+    #[allow(clippy::disallowed_methods)]
     async fn get_once(
         &self,
         target: &Target,

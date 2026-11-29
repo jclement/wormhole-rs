@@ -14,6 +14,8 @@
 //!
 //! Everything runs on 127.0.0.1; the public servers are never contacted.
 
+#![allow(clippy::disallowed_methods)] // tests may connect however they like
+
 mod process_support;
 
 use process_support::{Reaper, own_group};

@@ -12,6 +12,10 @@
 //!   **receiver** takes the first connection on which `go\n` arrives;
 //! - everything else is dropped (closed), and the whole race gives up after a timeout.
 //!
+//! With a Tor dialer there is no listener (interfaces are not even looked at), our message
+//! holds only relays, and the peer's direct and Tor hints are tried only where the dialer
+//! permits them (public addresses).
+//!
 //! Every candidate runs in a task owned by a `JoinSet` that lives only as long as
 //! [`Transit::connect`], so returning (success, failure or the caller dropping the future)
 //! aborts all of them: nothing outlives the race.
@@ -29,6 +33,8 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use super::handshake::{GO, Handshakes, negotiate};
 use super::hints::{DirectHint, Hint, RelayHint, TransitMessage, local_addresses};
+use crate::net::{Dialer, Stream, Trust};
+
 use super::{
     ConnectionPath, PathKind, RecordPipe, TransitConfig, TransitError, TransitKey, TransitRole,
 };
@@ -65,13 +71,14 @@ pub struct Transit {
 }
 
 impl Transit {
-    /// Prepares a transit for `role`. Unless direct connections are disabled this binds
-    /// ephemeral listening ports (IPv4, plus IPv6 where the host has it), so the hints in
+    /// Prepares a transit for `role`. Unless direct connections are disabled, or we connect
+    /// through Tor, this binds ephemeral listening ports (IPv4, plus IPv6 where the host has it), so the hints in
     /// [`message`](Self::message) are valid from now on. Connections that arrive before
     /// [`connect`](Self::connect) wait in the kernel's backlog.
     pub async fn new(role: TransitRole, config: TransitConfig) -> Result<Transit, TransitError> {
         let side = hex::encode(rand::random::<[u8; 8]>());
-        let (listeners, our_direct_hints) = if config.allow_direct {
+        let listen = config.allow_direct && !config.dialer.is_tor();
+        let (listeners, our_direct_hints) = if listen {
             let listeners = Listeners::bind(0)?;
             let addresses = config
                 .advertise_addresses
@@ -139,6 +146,7 @@ impl Transit {
         let mut race = Race::new(
             Handshakes::new(key, self.role, &self.side),
             self.config.handshake_timeout,
+            self.config.dialer.clone(),
         );
         for attempt in attempts {
             race.spawn_outbound(attempt);
@@ -186,7 +194,7 @@ impl Transit {
                 .map_err(|e| TransitError::io(format!("sending go on {path}"), e))?;
         }
         // Small records (the final ack) should not wait for Nagle; big ones fill segments anyway.
-        let _ = stream.set_nodelay(true);
+        stream.set_nodelay();
         let (read, write) = stream.into_split();
         Ok(RecordPipe::new(read, write, self.role, key, path))
     }
@@ -291,20 +299,35 @@ async fn accept(listeners: Option<&Listeners>) -> std::io::Result<(TcpStream, So
 struct Attempt {
     target: DirectHint,
     via_relay: bool,
+    /// The target came in a `tor-tcp-v1` hint (shown as `tor:` rather than `tcp:`).
+    tor_hint: bool,
+    /// Who chose the target; our own relays are [`Trust::Configured`].
+    trust: Trust,
     delay: Duration,
 }
 
 /// Decides which outbound connections to make and when (upstream `_connect`): all peer
 /// direct hints at once; relays (ours plus the peer's, de-duplicated) in priority tiers,
 /// highest first, each tier one `relay_delay` after the previous, the first tier delayed only
-/// if there was a direct hint to give a head start to. Tor hints are skipped.
+/// if there was a direct hint to give a head start to. Tor hints count as direct hints with
+/// a Tor dialer and are skipped otherwise. Targets the dialer does not permit are left out
+/// before anything is counted, so they neither delay the relays nor use up the limits.
 fn plan_attempts(config: &TransitConfig, peer: &TransitMessage) -> Vec<Attempt> {
     let mut attempts = Vec::new();
     if config.allow_direct {
-        for hint in dedup(peer.direct_hints().cloned(), MAX_DIRECT_ATTEMPTS) {
+        let dialer = &config.dialer;
+        let usable = peer.hints.iter().filter_map(|hint| match hint {
+            Hint::Direct(target) => Some((target.clone(), false)),
+            Hint::Tor(target) if dialer.is_tor() => Some((target.clone(), true)),
+            _ => None,
+        });
+        let permitted = usable.filter(|(target, _)| dialer.permits(&target.hostname, Trust::Peer));
+        for (target, tor_hint) in dedup(permitted, MAX_DIRECT_ATTEMPTS) {
             attempts.push(Attempt {
-                target: hint,
+                target,
                 via_relay: false,
+                tor_hint,
+                trust: Trust::Peer,
                 delay: Duration::ZERO,
             });
         }
@@ -312,45 +335,56 @@ fn plan_attempts(config: &TransitConfig, peer: &TransitMessage) -> Vec<Attempt> 
     if !config.allow_relay {
         return attempts;
     }
-    let relay_routes = config
+    let routes =
+        |relay: &RelayHint, trust| relay.hints.clone().into_iter().map(move |h| (h, trust));
+    // Ours come first, so a relay both sides name keeps our trust in it.
+    let ours = config
         .relays
         .iter()
-        .chain(peer.relay_hints())
-        .flat_map(|relay: &RelayHint| relay.hints.iter().cloned());
-    let mut relays = dedup(relay_routes, MAX_RELAY_ATTEMPTS);
-    relays.sort_by(|a, b| b.priority.total_cmp(&a.priority));
+        .flat_map(|relay| routes(relay, Trust::Configured));
+    let theirs = peer
+        .relay_hints()
+        .flat_map(|relay| routes(relay, Trust::Peer));
+    let permitted = ours
+        .chain(theirs)
+        .filter(|(target, trust)| config.dialer.permits(&target.hostname, *trust));
+    let mut relays = dedup(permitted, MAX_RELAY_ATTEMPTS);
+    relays.sort_by(|(a, _), (b, _)| b.priority.total_cmp(&a.priority));
     let mut delay = if attempts.is_empty() {
         Duration::ZERO
     } else {
         config.relay_delay
     };
-    let mut tier_priority = relays.first().map(|r| r.priority);
-    for hint in relays {
-        if Some(hint.priority) != tier_priority {
-            tier_priority = Some(hint.priority);
+    let mut tier_priority = relays.first().map(|(relay, _)| relay.priority);
+    for (target, trust) in relays {
+        if Some(target.priority) != tier_priority {
+            tier_priority = Some(target.priority);
             delay += config.relay_delay;
         }
         attempts.push(Attempt {
-            target: hint,
+            target,
             via_relay: true,
+            tor_hint: false,
+            trust,
             delay,
         });
     }
     attempts
 }
 
-/// Keeps the first occurrence of each host:port, up to `limit` entries.
-fn dedup(hints: impl Iterator<Item = DirectHint>, limit: usize) -> Vec<DirectHint> {
-    let mut kept: Vec<DirectHint> = Vec::new();
-    for hint in hints {
+/// Keeps the first occurrence of each host:port (and whatever goes with it), up to `limit`
+/// entries.
+fn dedup<T>(hints: impl Iterator<Item = (DirectHint, T)>, limit: usize) -> Vec<(DirectHint, T)> {
+    let mut kept: Vec<(DirectHint, T)> = Vec::new();
+    for (hint, extra) in hints {
         if kept.len() == limit {
             break;
         }
         if !kept
             .iter()
-            .any(|k| k.hostname == hint.hostname && k.port == hint.port)
+            .any(|(k, _)| k.hostname == hint.hostname && k.port == hint.port)
         {
-            kept.push(hint);
+            kept.push((hint, extra));
         }
     }
     kept
@@ -360,7 +394,7 @@ fn dedup(hints: impl Iterator<Item = DirectHint>, limit: usize) -> Vec<DirectHin
 
 /// A connection that has completed negotiation (and, for the receiver, seen `go`).
 struct Candidate {
-    stream: TcpStream,
+    stream: Stream,
     path: ConnectionPath,
 }
 
@@ -372,6 +406,7 @@ struct Race {
     tasks: JoinSet<AttemptResult>,
     handshakes: Arc<Handshakes>,
     handshake_timeout: Duration,
+    dialer: Dialer,
     failures: Vec<String>,
     failure_count: usize,
     /// Inbound negotiations currently running, against [`MAX_INBOUND_HANDSHAKES`].
@@ -389,11 +424,12 @@ impl Drop for InboundSlot {
 }
 
 impl Race {
-    fn new(handshakes: Handshakes, handshake_timeout: Duration) -> Self {
+    fn new(handshakes: Handshakes, handshake_timeout: Duration, dialer: Dialer) -> Self {
         Race {
             tasks: JoinSet::new(),
             handshakes: Arc::new(handshakes),
             handshake_timeout,
+            dialer,
             failures: Vec::new(),
             failure_count: 0,
             inbound_active: Arc::new(AtomicUsize::new(0)),
@@ -404,16 +440,15 @@ impl Race {
     fn spawn_outbound(&mut self, attempt: Attempt) {
         let handshakes = Arc::clone(&self.handshakes);
         let limit = self.handshake_timeout;
-        let description = if attempt.via_relay {
-            format!("->relay:{}", attempt.target)
-        } else {
-            format!("->{}", attempt.target)
-        };
+        let dialer = self.dialer.clone();
+        let via_tor = dialer.is_tor();
+        let description = describe(&attempt, via_tor);
         self.tasks.spawn(async move {
             sleep(attempt.delay).await;
             let fail = |e| (description.clone(), e);
-            let target = (attempt.target.hostname.as_str(), attempt.target.port);
-            let mut stream = match timeout(limit, TcpStream::connect(target)).await {
+            let DirectHint { hostname, port, .. } = &attempt.target;
+            let dial = dialer.connect(hostname, *port, attempt.trust);
+            let mut stream = match timeout(limit, dial).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(e)) => return Err(fail(TransitError::io("connecting", e))),
                 Err(_) => return Err(fail(TransitError::Handshake("timed out connecting".into()))),
@@ -428,7 +463,8 @@ impl Race {
             };
             let path = ConnectionPath {
                 kind,
-                remote: stream.peer_addr().ok(),
+                via_tor,
+                remote: stream.peer_addr().filter(|_| !via_tor),
                 inbound: false,
                 description: description.clone(),
             };
@@ -438,7 +474,7 @@ impl Race {
 
     /// Negotiates on a connection our listener accepted, unless [`MAX_INBOUND_HANDSHAKES`]
     /// are already running: then the connection is dropped (closed) immediately.
-    fn spawn_inbound(&mut self, mut stream: TcpStream, remote: SocketAddr) {
+    fn spawn_inbound(&mut self, stream: TcpStream, remote: SocketAddr) {
         if self.inbound_active.load(Ordering::SeqCst) >= MAX_INBOUND_HANDSHAKES {
             drop(stream);
             return;
@@ -455,11 +491,13 @@ impl Race {
         };
         self.tasks.spawn(async move {
             let _slot = slot;
+            let mut stream = Stream::Tcp(stream);
             negotiate_within(limit, &mut stream, &handshakes, false)
                 .await
                 .map_err(|e| (description.clone(), e))?;
             let path = ConnectionPath {
                 kind: PathKind::Direct,
+                via_tor: false,
                 remote: Some(remote),
                 inbound: true,
                 description,
@@ -512,11 +550,23 @@ impl Race {
     }
 }
 
+/// Upstream's `describe_hint_obj`: `->tcp:h:p` or `->relay:tcp:h:p`, with `tor` in front over
+/// Tor and `tor:` in place of `tcp:` for a Tor hint.
+fn describe(attempt: &Attempt, via_tor: bool) -> String {
+    let tor = if via_tor { "tor" } else { "" };
+    let relay = if attempt.via_relay { "relay:" } else { "" };
+    let mut target = attempt.target.to_string();
+    if attempt.tor_hint {
+        target = target.replacen("tcp:", "tor:", 1);
+    }
+    format!("{tor}->{relay}{target}")
+}
+
 /// [`negotiate`] bounded by `limit`, so a peer that connects and then says nothing (or
 /// trickles bytes) is dropped.
 async fn negotiate_within(
     limit: Duration,
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     handshakes: &Handshakes,
     via_relay: bool,
 ) -> Result<(), TransitError> {
@@ -562,6 +612,8 @@ mod tests {
             vec![Attempt {
                 target: DirectHint::new("r", 1),
                 via_relay: true,
+                tor_hint: false,
+                trust: Trust::Configured,
                 delay: Duration::ZERO
             }]
         );

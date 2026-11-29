@@ -9,6 +9,8 @@
 //! cargo test --test transit_interop_python -- --ignored --nocapture
 //! ```
 
+#![allow(clippy::disallowed_methods)] // tests may connect however they like
+
 mod process_support;
 
 use process_support::{Reaper, own_group};

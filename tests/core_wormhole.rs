@@ -2,6 +2,8 @@
 //! hand-driven raw peer) talking through the in-process mock mailbox server over real
 //! websockets. No network beyond 127.0.0.1.
 
+#![allow(clippy::disallowed_methods)] // tests may connect however they like
+
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -155,9 +157,14 @@ struct RawPeer {
 impl RawPeer {
     async fn join(server: &MockMailbox, code: &str) -> RawPeer {
         let side = random_side();
-        let mut mailbox = MailboxClient::connect(&server.url(), wormhole::APPID, &side)
-            .await
-            .unwrap();
+        let mut mailbox = MailboxClient::connect(
+            &wormhole::net::Dialer::direct(),
+            &server.url(),
+            wormhole::APPID,
+            &side,
+        )
+        .await
+        .unwrap();
         let nameplate = wordlist::parse_nameplate(code).unwrap();
         let mailbox_id = mailbox.claim(nameplate).await.unwrap();
         mailbox.open(&mailbox_id).await.unwrap();
@@ -241,9 +248,14 @@ async fn version_and_app_messages_before_pake_are_all_kept() {
         // Learn the key from the creator's pake first, then post version, 0 and 1 before our
         // own pake, so the creator sees them in exactly that order.
         let side = random_side();
-        let mut mailbox = MailboxClient::connect(&server.url(), wormhole::APPID, &side)
-            .await
-            .unwrap();
+        let mut mailbox = MailboxClient::connect(
+            &wormhole::net::Dialer::direct(),
+            &server.url(),
+            wormhole::APPID,
+            &side,
+        )
+        .await
+        .unwrap();
         let nameplate = wordlist::parse_nameplate(&code).unwrap();
         let mailbox_id = mailbox.claim(nameplate).await.unwrap();
         mailbox.open(&mailbox_id).await.unwrap();
@@ -565,7 +577,13 @@ async fn wss_urls_fail_cleanly_instead_of_panicking() {
         }
     });
     let url = format!("wss://127.0.0.1:{port}/v1");
-    let result = MailboxClient::connect(&url, "appid", &random_side()).await;
+    let result = MailboxClient::connect(
+        &wormhole::net::Dialer::direct(),
+        &url,
+        "appid",
+        &random_side(),
+    )
+    .await;
     assert!(
         result.is_err(),
         "a TLS handshake with a closed socket cannot succeed"

@@ -16,6 +16,8 @@ use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 use super::DilationError;
+use crate::net::{Dialer, Trust};
+
 use super::connection::{self, L2Connection, Params};
 use crate::transit::Listeners;
 use crate::transit::hints::{DirectHint, Hint, RelayHint, local_addresses};
@@ -38,9 +40,12 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub relays: Vec<RelayHint>,
+    /// Ignored (off) with a Tor dialer.
     pub listen: bool,
     pub advertise_addresses: Option<Vec<IpAddr>>,
     pub relay_delay: Duration,
+    /// The wormhole's own dialer, so dilation uses the network its mailbox connection does.
+    pub dialer: Dialer,
 }
 
 type AttemptResult = Result<L2Connection, (String, DilationError)>;
@@ -65,8 +70,9 @@ impl Connector {
     /// returns the hints to publish in a `connection-hints` message.
     pub fn start(
         params: Params,
-        settings: Settings,
+        mut settings: Settings,
     ) -> Result<(Connector, Vec<Hint>), DilationError> {
+        settings.listen &= !settings.dialer.is_tor();
         let mut hints = Vec::new();
         let listeners = if settings.listen {
             let listeners = Listeners::bind(0).map_err(|e| DilationError::Io(e.to_string()))?;
@@ -107,7 +113,7 @@ impl Connector {
             .flat_map(|r| r.hints.iter().cloned())
             .collect();
         for route in own {
-            connector.dial(route, true, delay);
+            connector.dial(route, true, delay, Trust::Configured);
         }
         Ok((connector, hints))
     }
@@ -117,7 +123,7 @@ impl Connector {
     pub fn got_hints(&mut self, hints: &[Hint]) {
         let (direct, relays) = super::messages::partition_hints(hints);
         for hint in direct {
-            if self.dial(hint, false, Duration::ZERO) {
+            if self.dial(hint, false, Duration::ZERO, Trust::Peer) {
                 self.made_direct = true;
             }
         }
@@ -127,7 +133,7 @@ impl Connector {
             Duration::ZERO
         };
         for route in relays {
-            self.dial(route, true, delay);
+            self.dial(route, true, delay, Trust::Peer);
         }
     }
 
@@ -176,9 +182,13 @@ impl Connector {
         &self.failures
     }
 
-    /// Starts one outbound attempt unless it is a repeat or over the limits. Returns whether
-    /// it was started.
-    fn dial(&mut self, target: DirectHint, via_relay: bool, delay: Duration) -> bool {
+    /// Starts one outbound attempt unless it is a repeat, over the limits, or not permitted by
+    /// the dialer. Returns whether it was started.
+    fn dial(&mut self, target: DirectHint, via_relay: bool, delay: Duration, trust: Trust) -> bool {
+        let dialer = self.settings.dialer.clone();
+        if !dialer.permits(&target.hostname, trust) {
+            return false;
+        }
         let key = (target.hostname.clone(), target.port, via_relay);
         let kind_count = self.dialled.iter().filter(|d| d.2 == via_relay).count();
         let limit = if via_relay {
@@ -191,21 +201,19 @@ impl Connector {
         }
         self.dialled.push(key);
         let params = Arc::clone(&self.params);
-        let description = if via_relay {
-            format!("->relay:{target}")
-        } else {
-            format!("->{target}")
-        };
+        let tor = if dialer.is_tor() { "tor" } else { "" };
+        let relay = if via_relay { "relay:" } else { "" };
+        let description = format!("{tor}->{relay}{target}");
         self.outbound.spawn(async move {
             sleep(delay).await;
-            let address = (target.hostname.as_str(), target.port);
-            let stream = tokio::time::timeout(params.timeout, TcpStream::connect(address))
+            let dial = dialer.connect(&target.hostname, target.port, trust);
+            let stream = tokio::time::timeout(params.timeout, dial)
                 .await
                 .map_err(|_| DilationError::Handshake("timed out connecting".into()))
                 .and_then(|r| r.map_err(|e| DilationError::io("connecting", e)));
             let result = match stream {
                 Ok(stream) => {
-                    let _ = stream.set_nodelay(true);
+                    stream.set_nodelay();
                     connection::establish(stream, &params, via_relay, description.clone()).await
                 }
                 Err(err) => Err(err),
@@ -275,6 +283,7 @@ mod tests {
             listen,
             advertise_addresses: Some(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
             relay_delay: Duration::from_millis(100),
+            dialer: Dialer::direct(),
         }
     }
 

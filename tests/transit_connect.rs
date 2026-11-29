@@ -2,6 +2,8 @@
 //! the transfer layer will, race their connections (directly, through the in-process relay,
 //! or both) and move records. No network beyond 127.0.0.1.
 
+#![allow(clippy::disallowed_methods)] // tests may connect however they like
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 

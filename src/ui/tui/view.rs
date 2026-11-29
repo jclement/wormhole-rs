@@ -352,7 +352,7 @@ impl LiveView<'_> {
     fn render_transfer(&self, area: Rect, buf: &mut Buffer, palette: &Palette) {
         let state = self.state;
         let ramp = match state.transit {
-            Some(TransitPath::Relay { .. }) => Ramp::Relay,
+            Some(TransitPath::Relay { .. } | TransitPath::Tor { .. }) => Ramp::Relay,
             _ => Ramp::Direct,
         };
         let graph_palette = palette.with_ramp(ramp);
@@ -469,6 +469,10 @@ impl LiveView<'_> {
         let (peer_label, peer) = match &state.transit {
             Some(TransitPath::Direct { peer }) => ("peer", peer.to_string()),
             Some(TransitPath::Relay { relay }) => ("via", relay_address(relay)),
+            Some(TransitPath::Tor { via_relay, address }) => (
+                if *via_relay { "via" } else { "peer" },
+                relay_address(address),
+            ),
             None => ("peer", "—".to_string()),
         };
         let peer_tone = if state.transit.is_some() {
@@ -505,7 +509,7 @@ impl LiveView<'_> {
         }
     }
 
-    /// `⚡ direct` / `↻ relay`, or a spinner while transit is still being negotiated.
+    /// `⚡ direct` / `↻ relay` / `↻ tor → relay` / `↻ tor → peer`, or a spinner while transit is still being negotiated.
     fn path_spans(&self, palette: &Palette) -> Vec<Span<'static>> {
         let glyphs = self.state.opts.glyphs;
         match self.state.transit {
@@ -515,6 +519,10 @@ impl LiveView<'_> {
             )],
             Some(TransitPath::Relay { .. }) => vec![Span::styled(
                 format!("{} relay", glyphs.relay),
+                palette.tone(Tone::Relay),
+            )],
+            Some(TransitPath::Tor { via_relay, .. }) => vec![Span::styled(
+                format!("{} {}", glyphs.relay, tor_label(via_relay)),
                 palette.tone(Tone::Relay),
             )],
             None => {
@@ -556,7 +564,7 @@ impl LiveView<'_> {
             Some(TransitPath::Direct { peer }) => {
                 path.push(Span::styled(format!(" {peer}"), palette.tone(Tone::Text)));
             }
-            Some(TransitPath::Relay { relay }) => {
+            Some(TransitPath::Relay { relay } | TransitPath::Tor { address: relay, .. }) => {
                 let relay = format!(" {}", relay_address(relay));
                 path.push(Span::styled(relay, palette.tone(Tone::Text)));
             }
@@ -1096,6 +1104,9 @@ fn progress_stages(state: &TuiState) -> Vec<Stage<'static>> {
                 (Step::Transit, Some(TransitPath::Relay { .. })) => {
                     Stage::new("relay", progress).with_done_glyph(glyphs.relay, Tone::Relay)
                 }
+                (Step::Transit, Some(TransitPath::Tor { .. })) => {
+                    Stage::new("tor", progress).with_done_glyph(glyphs.relay, Tone::Relay)
+                }
                 _ => Stage::new(step.label(), progress),
             }
         })
@@ -1153,7 +1164,7 @@ impl SummaryView<'_> {
         );
         let peak = samples.iter().copied().fold(0.0, f64::max);
         let ramp = match self.state.transit {
-            Some(TransitPath::Relay { .. }) => Ramp::Relay,
+            Some(TransitPath::Relay { .. } | TransitPath::Tor { .. }) => Ramp::Relay,
             _ => Ramp::Direct,
         };
         BrailleGraph::new(&samples, peak, palette.with_ramp(ramp))
@@ -1318,6 +1329,11 @@ fn path_segment(state: &TuiState, palette: &Palette) -> Option<Vec<Span<'static>
             format!("{} relay ", glyphs.relay),
             Tone::Relay,
             relay_address(relay),
+        ),
+        TransitPath::Tor { via_relay, address } => (
+            format!("{} {} ", glyphs.relay, tor_label(*via_relay)),
+            Tone::Relay,
+            relay_address(address),
         ),
     };
     Some(vec![
@@ -1616,10 +1632,22 @@ fn plural(count: u64, noun: &str) -> String {
     }
 }
 
+/// What the first hop out of Tor is: never called direct, since it is not.
+fn tor_label(via_relay: bool) -> &'static str {
+    if via_relay {
+        "tor → relay"
+    } else {
+        "tor → peer"
+    }
+}
+
 /// A relay hint as people write it: `transit.magic-wormhole.io:4001`, without the `tcp:` that
 /// the hint format puts in front.
 fn relay_address(relay: &str) -> String {
-    printable(relay.strip_prefix("tcp:").unwrap_or(relay))
+    let address = relay
+        .strip_prefix("tcp:")
+        .or_else(|| relay.strip_prefix("tor:"));
+    printable(address.unwrap_or(relay))
 }
 
 /// The host and port of a mailbox URL: `relay.magic-wormhole.io:4000`.

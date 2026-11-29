@@ -18,6 +18,8 @@
 //! §transfer; that minimal exchange is written out here so this test does not depend on
 //! `src/transfer/`.
 
+#![allow(clippy::disallowed_methods)] // tests may connect however they like
+
 use std::io::Read;
 use std::net::TcpStream;
 use std::path::PathBuf;

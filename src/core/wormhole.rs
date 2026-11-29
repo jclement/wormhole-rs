@@ -36,6 +36,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::crypto::{self, KEY_LENGTH};
 use super::mailbox::{MailboxClient, PeerMessage, Welcome, random_side};
 use super::wordlist;
+use crate::net::Dialer;
 
 /// How far ahead of the next expected application phase we buffer out-of-order messages.
 /// Bounds memory a hostile peer could make us hold; real peers are never more than a few
@@ -92,6 +93,9 @@ pub struct WormholeConfig {
     /// `dilation-abilities` (see `crate::dilation::enable`). An `app_versions` key here is
     /// ignored: the field above wins.
     pub wormhole_versions: Map<String, Value>,
+    /// How to connect to the mailbox server. If the wormhole is dilated, its peer connections
+    /// use this too.
+    pub dialer: Dialer,
 }
 
 impl WormholeConfig {
@@ -103,6 +107,7 @@ impl WormholeConfig {
             appid: crate::APPID.to_owned(),
             app_versions: json!({}),
             wormhole_versions: Map::new(),
+            dialer: Dialer::direct(),
         }
     }
 }
@@ -290,6 +295,7 @@ impl PendingWormhole {
         };
         let side = mailbox.side().to_owned();
         let mut wormhole = Wormhole {
+            dialer: config.dialer.clone(),
             mailbox,
             mailbox_id,
             side,
@@ -410,6 +416,8 @@ async fn abandon(
 /// An established wormhole: an encrypted, ordered JSON message channel to exactly one peer,
 /// and a shared key to derive sub-keys from.
 pub struct Wormhole {
+    /// What the mailbox connection was made with, for dilation's peer connections.
+    dialer: Dialer,
     mailbox: MailboxClient,
     mailbox_id: String,
     side: String,
@@ -427,11 +435,18 @@ pub struct Wormhole {
 }
 
 impl Wormhole {
+    /// The dialer this wormhole connected with.
+    pub(crate) fn dialer(&self) -> &Dialer {
+        &self.dialer
+    }
+
     /// Connects to the mailbox server and binds, for callers that want to list nameplates
     /// (tab completion) or show the code before waiting. See the module docs for the stages.
     pub async fn connect(config: WormholeConfig) -> Result<Rendezvous, WormholeError> {
         let side = random_side();
-        let mailbox = MailboxClient::connect(&config.mailbox_url, &config.appid, &side).await?;
+        let mailbox =
+            MailboxClient::connect(&config.dialer, &config.mailbox_url, &config.appid, &side)
+                .await?;
         Ok(Rendezvous { config, mailbox })
     }
 

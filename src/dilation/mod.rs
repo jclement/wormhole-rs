@@ -68,7 +68,8 @@ pub struct DilationConfig {
     /// default; [`DilationConfig::with_relay`] adds one.
     pub relays: Vec<RelayHint>,
     /// Listen for direct connections and offer direct hints (Python's `no_listen=False`).
-    /// We still dial the peer's direct hints when this is off.
+    /// We still dial the peer's direct hints when this is off. Always off when the wormhole
+    /// was made with a Tor dialer (`WormholeConfig::dialer`), which dilation reuses.
     pub listen: bool,
     /// Override the addresses in our direct hints (tests use 127.0.0.1). `None` means every
     /// local interface address, as transit does.

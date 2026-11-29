@@ -28,6 +28,15 @@ impl Renderer {
         }
     }
 
+    /// A line that matters in either mode (how Tor was found). It is printed before the TUI
+    /// starts, so it stays in scrollback above the panel.
+    pub fn notice(&self, line: &str) {
+        match self {
+            Renderer::Plain(plain) => plain.status(line),
+            Renderer::Tui(_) => eprintln!("{line}"),
+        }
+    }
+
     /// The TUI, if that is what this is (for the prompter).
     pub fn tui(&self) -> Option<&TuiRenderer> {
         match self {

@@ -2,6 +2,9 @@
 //!
 //! Layering (each layer only knows the one below it; see DESIGN.md):
 //!
+//! - [`net`]: the [`net::Dialer`] every outbound connection of a wormhole goes through: direct
+//!   TCP, or only Tor's SOCKS proxy. Every layer below it in this list uses it.
+//! - [`tor`]: finds or launches the Tor behind such a dialer (`--tor`).
 //! - [`core`]: codes, wordlist, SPAKE2, phase encryption, and the mailbox (rendezvous)
 //!   client. Produces a [`core::Wormhole`]: an encrypted, ordered JSON message channel to
 //!   exactly one peer, plus a shared key to derive sub-keys from.
@@ -17,8 +20,13 @@
 //!
 //! `main.rs`/`cli.rs` wire these together and own nothing but argument parsing.
 
+// Tests may open sockets however they like; see clippy.toml for the rule everywhere else.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod core;
 pub mod dilation;
+pub mod net;
+pub mod tor;
 pub mod transfer;
 pub mod transit;
 pub mod ui;
