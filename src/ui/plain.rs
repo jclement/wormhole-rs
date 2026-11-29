@@ -31,7 +31,8 @@ pub enum PlainRole {
 #[derive(Debug, Clone, Copy)]
 pub struct PlainOptions {
     pub role: PlainRole,
-    /// `--verify`: the receiver prints `Verifier <hex>.`; the sender's prompt shows it.
+    /// `--verify`: add it to the command the peer is told to run. The verifier itself is
+    /// shown by the prompt that asks about it, on either side.
     pub verify: bool,
     /// `-0`: no code to show (the peer uses `-0` too).
     pub zero_mode: bool,
@@ -150,15 +151,7 @@ impl PlainRenderer {
                 self.status(&format!("Server (at {url}) says:\n {}", lines.join("\n ")));
             }
             Event::Code(code) => self.render_code(&code),
-            Event::KeyEstablished { verifier } => {
-                let receiving = matches!(
-                    self.options.role,
-                    PlainRole::Receive | PlainRole::ReceiveAllocate
-                );
-                if self.options.verify && receiving {
-                    self.status(&format!("Verifier {verifier}."));
-                }
-            }
+            Event::KeyEstablished { .. } => {}
             Event::Offer { direction, kind } => self.render_offer(direction, kind),
             Event::TransitConnected { description, .. } => {
                 let verb = match self.lock_state().direction {

@@ -127,7 +127,7 @@ impl EventSink for mpsc::UnboundedSender<Event> {
 /// runtime). Rendering of the surrounding context is the [`EventSink`]'s job: the offer
 /// event is emitted before `accept_offer` is called.
 pub trait Prompter: Send + Sync {
-    /// Sender with `--verify`: "Verifier <hex>. ok? (yes/no)". `true` continues.
+    /// Either side with `--verify`: "Verifier <hex>. ok? (yes/no)". `true` continues.
     fn confirm_verifier(&self, verifier: &str) -> impl Future<Output = bool> + Send;
 
     /// Receiver without `--accept-file`: "ok? (Y/n)" for this offer. `true` accepts.

@@ -57,6 +57,10 @@ get plain lines in the Python client's format.
 Python flags work as-is (`--code`, `--code-length`, `--verify`, `--accept-file`, `-o`,
 `--only-text`, `--allocate`, `-0`, `--no-listen`, `--qr/--no-qr`), so scripts carry over.
 
+One difference: `receive --verify` asks you to confirm the full verifier, as `send --verify`
+does, before it shows a text, offers a file or sends your addresses (`--accept-file` does not
+skip this). Python only prints it. Scripts that use it must answer `yes` on stdin.
+
 ## Configuration
 
 | Flag | Env | Default |

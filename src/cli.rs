@@ -445,6 +445,7 @@ async fn run_receive(
     let options = ReceiveOptions {
         code,
         accept_file: args.accept_file,
+        verify: args.common.verify,
         output: args.output_file,
         only_text: args.only_text,
         cwd,
