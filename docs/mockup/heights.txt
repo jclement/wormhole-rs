@@ -1,0 +1,10 @@
+scene              rows@100  rows@60
+send-waiting             18       11
+connecting                9        9
+send-transfer             9        9
+receive-offer             8        8
+receive-transfer          9        9
+done                      5        6
+error                     6        7
+narrow                    9        9
+no-color                  9        9

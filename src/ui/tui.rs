@@ -6,15 +6,19 @@
 //! The pieces, each testable without a terminal:
 //!
 //! - [`state`]: [`TuiState`], the model folded from events (no I/O, no clock).
-//! - [`view`]: [`LiveView`] and [`SummaryView`], ratatui widgets over the state.
+//! - [`view`]: [`LiveView`] and [`SummaryView`], ratatui widgets over the state, and which
+//!   [`Screen`] (with its own height) the state calls for.
 //! - [`meter`]: throughput smoothing, ETA, and size/duration formatting.
 //! - `event_loop`: [`drive`], generic over the ratatui backend so tests run it against
-//!   `TestBackend`, including suspending the panel while a prompt owns the terminal.
+//!   `TestBackend`, including suspending the panel while a prompt owns the terminal and
+//!   resizing the inline viewport as the screen changes.
 //! - `control`: [`spawn`] / [`TuiSession`] / [`Suspender`], how the CLI runs the TUI beside
 //!   a transfer and borrows the terminal back for a question.
 //! - this file: the decision whether to use the TUI at all, and terminal setup and restore.
 //!
 //! - `input`: the copy keys, click-to-copy, and the clipboard (OSC 52 plus a local command).
+//! - [`widgets`]: the btop-style building blocks the view is drawn with (braille graph,
+//!   gradient gauge, titled panels, stage line, colour-depth palette, path glyphs).
 //!
 //! Terminal hygiene: the TUI never enables raw mode or the alternate screen. On the sending
 //! side (and `receive --allocate`) it clears stdin's canonical and echo modes so it can read
@@ -30,6 +34,7 @@ mod input;
 mod meter;
 mod state;
 mod view;
+pub mod widgets;
 
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
@@ -41,7 +46,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 pub use control::{Control, SuspendGuard, Suspender, TuiSession, spawn};
-pub use event_loop::{Channels, drive, drive_with_console};
+pub use event_loop::{Channels, InlineBackend, drive, drive_with_console};
 pub use input::{
     Console, MOUSE_OFF, MOUSE_ON, NoConsole, TermWriter, TtyConsole, UserInput, clipboard_command,
     find_on_path, osc52, restore_input, user_input,
@@ -50,15 +55,16 @@ pub use meter::{
     RATE_TIME_CONSTANT, RateMeter, STALL_GRACE, eta, format_bytes, format_clock, format_duration,
     format_rate, short_digest,
 };
-pub use state::{CopyTarget, Outcome, Progress, Step, TuiState};
+pub use state::{CopyTarget, HISTORY_STEP, Outcome, Progress, Step, TuiState};
 pub use view::{
-    COPIED_FLASH, LiveLayout, LiveView, MIN_BOXED_WIDTH, SummaryView, live_height, live_layout,
-    offer_text, qr_lines, used_rows,
+    COPIED_FLASH, LiveLayout, LiveView, MAX_WIDTH, MIN_OFFER_CARD, SIDE_BY_SIDE, Screen,
+    SummaryView, live_height, live_layout, offer_card, offer_text, qr_lines, screen,
+    summary_height, used_rows,
 };
+use widgets::{ColorDepth, Glyphs, Palette};
 
 use super::Event;
 use super::plain::escape_controls;
-use super::theme::Theme;
 
 // ---- Options and the TUI-or-plain decision ----
 
@@ -79,28 +85,40 @@ pub struct TuiOptions {
     /// `--verify`: show the verifier once the key is confirmed, and add `--verify` to the
     /// command the peer is told to run (as Python does).
     pub verify: bool,
-    /// `--qr`: draw the code as a QR beside the panel when the terminal is wide enough
-    /// (sending only, and never in no-code mode, like Python).
+    /// `--qr` (on by default; `--no-qr` turns it off): draw the code as a QR beside the panel
+    /// when the terminal is wide enough (sending only, and never in no-code mode, like Python).
     pub qr: bool,
     /// `-0`: the code is `0-`; the peer is told `wormhole receive -0`.
     pub zero_mode: bool,
     /// `receive --allocate`: we allocated the code, so the peer is told to `send --code` it.
     pub allocate: bool,
-    /// Colour on. [`TuiOptions::new`] sets it from `NO_COLOR`.
-    pub color: bool,
+    /// How many colours to draw with. [`TuiOptions::new`] reads it from `NO_COLOR`,
+    /// `COLORTERM` and `TERM` ([`ColorDepth::detect`]).
+    pub depth: ColorDepth,
+    /// The path symbols: `⚡`, or `↯` where the wide glyph is likely to break the line
+    /// ([`Glyphs::detect`]).
+    pub glyphs: Glyphs,
 }
 
 impl TuiOptions {
-    /// Options for `role` with every flag off and colour as `NO_COLOR` dictates.
+    /// Options for `role` with every flag off and the colour depth and glyphs the environment
+    /// asks for.
     pub fn new(role: Role) -> Self {
+        let depth = ColorDepth::detect();
         Self {
             role,
             verify: false,
             qr: false,
             zero_mode: false,
             allocate: false,
-            color: Theme::from_env().color,
+            depth,
+            glyphs: Glyphs::detect(depth),
         }
+    }
+
+    /// The palette for these options' colour depth.
+    pub fn palette(&self) -> Palette {
+        Palette::new(self.depth)
     }
 
     /// Whether a QR code is drawn: `--qr` when sending with a real code (Python shows none for
@@ -171,9 +189,9 @@ pub async fn run_with(
     interrupt: impl Future<Output = ()>,
 ) -> io::Result<Outcome> {
     install_panic_hook();
-    let theme = Theme::new(opts.color);
     let mut state = TuiState::new(opts.clone(), std::time::Instant::now());
-    let mut session = Session::start(live_height(opts.shows_qr()))?;
+    let width = crossterm::terminal::size().map_or(MAX_WIDTH, |(width, _)| width);
+    let mut session = Session::start(live_height(&state, width))?;
     let mut console = TtyConsole::open(opts.role == Role::Send || opts.allocate);
     let channels = Channels {
         events: &mut events,
@@ -184,7 +202,6 @@ pub async fn run_with(
         channels,
         &mut console,
         &mut state,
-        &theme,
         interrupt,
     )
     .await;

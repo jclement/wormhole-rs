@@ -339,7 +339,7 @@ the TUI with `ui::tui::should_use_tui(plain, hide_progress)`: stdout is a termin
 **`NO_COLOR` does not select plain**: it keeps the TUI and drops its colour (styles keep only
 bold/dim/reverse, so the code slab is reverse video).
 
-### TUI (`src/ui/tui.rs`, `src/ui/tui/`, `src/ui/theme.rs`)
+### TUI (`src/ui/tui.rs`, `src/ui/tui/`, `src/ui/theme.rs`) — redesigned 2026-11-28
 
 ```rust
 // cli.rs make_renderer() — THE UI SWITCH POINT; ssh always uses plain.
@@ -360,80 +360,134 @@ event, so pre-transfer prompts ("Text to send:") and usage errors stay plain lin
 **Prompts suspend the panel** rather than being drawn inside it (`CliPrompter` in
 `src/cli/render.rs`): the panel is cleared, the cursor shown at its top row, the existing
 terminal prompter asks (line editor with nameplate/word tab completion for the code; `ok?
-(Y/n)` preceded by `Receive <offer>?`; `Verifier <hex>. ok? (yes/no)`), and the panel
+(Y/n)` under a small boxed card naming the offer (`view::offer_card`, printed to stderr; it
+wraps between phrases, and inside a too-long name, so the size and file count always show,
+and is never wider than the terminal: unboxed below 20 columns);
+`Verifier <hex>. ok? (yes/no)`), and the panel
 re-anchors below the answer. Why: one tested line editor instead of a second one inside the
 panel, no raw mode for the whole run (the copy keys use cbreak mode, below, which the panel
 drops while a prompt has the terminal), and the question and answer stay in scrollback like
 Python's. Events arriving meanwhile are folded in; Ctrl-C while asking ends the panel on a
 fresh line under the half-answered prompt.
 
-- **Inline viewport, never the alternate screen**, so what it leaves stays in scrollback.
-  While running it draws a rounded panel with two columns of padding inside the border: a
-  row of air, the code as a three-row slab (spaces as padding, so a triple-click copies just
-  the code), `On the other computer: wormhole receive [--verify]
-  <code>` (sender, Python's wording), a stepper `mailbox ─ peer ─ transit ─ transfer ─ verified`
-  with a spinner on the active step (text transfers skip transit and verified), a status line
-  (what it is waiting for, then `⚡ direct` / `↻ relay` with Python's path description,
-  `<-ip:port`, `->tcp:h:p`, `->relay:tcp:h:p`), the offer, a gauge,
-  and `done / total · speed · ETA`, with a blank row either side of the stepper. The elapsed
-  clock sits in the border. When the viewport is shorter than the panel wants, the air goes
-  first (under the stepper, above it, under the border), then the copy hint, and only then is
-  content clipped from the bottom.
+- **Inline viewport, never the alternate screen**, so what it leaves stays in scrollback. The
+  look is btop's: rounded panels whose titles are cut into the border, a braille throughput
+  graph, a gradient gauge. Every piece is a widget in `src/ui/tui/widgets/` (pure functions of
+  their input, unit-tested in `tests/tui_widgets.rs`); `view.rs` composes them into screens.
+- **One screen per phase, each its own height** (`view::screen`, `view::live_height`):
+  - *Status* (connecting; the receiver waiting for the sender; a text message): the stage line
+    and a sentence, plus the offer and the server's MOTD when known. 4–6 rows.
+  - *Waiting* (the code is ours to pass on: sending, or `receive --allocate`): the code as a
+    three-row slab (spaces as padding, so a triple-click copies just the code), `On the other
+    computer:` and the command (Python's wording; broken before the code, or with `<code>`
+    standing in, when narrow), `✓ mailbox ── ⠋ waiting for the receiver`, the QR on the right,
+    and the copy keys in the bottom border. 11 rows, 18 with the QR.
+  - *Transfer* (a file or directory, from the confirmed key to the end): the stage line
+    `mailbox ── peer ── ⚡ direct ── transfer ── verify` (transit is named after the path once
+    up), the graph panel (title: role and name, current speed on the right; footer: peak and
+    average) beside a 42-column link panel (path, peer or relay, code, verifier with `--verify`
+    else "key ✓ confirmed", mailbox), and the gauge row (`41%  5.0 MiB / 12.0 MiB · ETA 0:01`,
+    or `checking sha256`). Below 80 columns the panels stack and the link panel shrinks to one
+    line. Before the first byte the graph says what it waits for. 9 rows throughout.
+  - *Done* / *Failed* cards, left in scrollback: green with what, time, average and peak, path
+    and short sha256 ✓, the saved-to path (hard-wrapped, never clipped: people copy it) and a
+    one-row braille sparkline of the whole run; red with the message rewrapped (no `ERROR:`),
+    the stage line stopped at `✗`, and "nothing was transferred" / "stopped at 41% · …" in the
+    border. 4–8 rows.
+  The event loop resizes the inline viewport before every frame (`event_loop::fit_viewport`):
+  ratatui fixes an inline viewport's height when the terminal is built, so a change clears the
+  old viewport's rows, puts the cursor on its top row and builds a new `Terminal` there
+  (`InlineBackend::reopen`: a new stdout handle, or a copy of the test backend). The rows are
+  cleared one by one, not "to end of screen": from the screen's first row that is a
+  whole-screen clear, and tmux (`scroll-on-clear`, default on) copies the screen into history,
+  so every earlier screen would pile up in scrollback. Width changes take the same path (before
+  ratatui's autoresize, which on a horizontal shrink clears the whole screen), clearing from
+  the old top to the screen's bottom since a narrower terminal may have rewrapped the old
+  frame downwards; so does re-anchoring after a prompt. What tmux itself pushes into history
+  when it rewraps on a shrink is outside any program's control.
+- **Width**: drawn in at most 100 columns (`MAX_WIDTH`) whatever the terminal: a wider graph
+  is prettier but the eye travels further. Long names are shortened in the middle (keeping the
+  extension, measured in display columns so CJK names fit too); when even a shortened name
+  (12+ columns) and the current speed do not both fit the graph's title, the speed moves to
+  the gauge row, where it outranks the ETA. Link-panel values are shortened in the middle too (an IPv6 peer
+  keeps its port).
+- **Colour depth** (`widgets::ColorDepth::detect`): a non-empty `NO_COLOR` → none (bold, dim
+  and reverse only; the shapes carry the meaning); `COLORTERM=truecolor|24bit` → truecolor;
+  `TERM=*256color*` → the nearest xterm-256 index; anything else → the 16 named colours, the
+  floor every colour terminal renders. The hues are `theme.rs`'s mid-tones, which read on dark
+  and light backgrounds; grey text at 16 colours is the DIM modifier (bright black vanishes on
+  some dark schemes). Graphs and gauges walk a gradient (`widgets::Ramp`): violet → cyan →
+  green for a direct connection, burnt orange → amber → gold through the relay, so the path
+  shows at a glance (16 colours: three bands, or yellow for the relay).
+- **`⚡` and `↯`** (`widgets::Glyphs`): `⚡` is a wide (emoji-presentation) glyph; a terminal
+  that draws it one column wide shifts the rest of the row. `↯` replaces it everywhere it
+  appears (stage line, link panel, card) when `TMUX` or `STY` is set or `TERM` starts with
+  `screen`/`tmux`, on the Linux console (`TERM=linux`), and at 16 colours or none. An
+  environment heuristic rather than a cursor-position probe: no round trip at start, no stdin
+  reads on the receiving side.
 - **Copying** (sender, and `receive --allocate`): `c` copies the code, `y` the peer command,
-  and a dim hint row says so while the code waits for the peer. In that phase only, mouse
+  and the bottom border says so while the code waits for the peer. In that phase only, mouse
   reporting is on (`?1000h` + SGR `?1006h`, clicks only: crossterm's `EnableMouseCapture`
-  also asks for every motion) and a click on the slab or the command row copies it; capture
+  also asks for every motion) and a click on the slab or the command row(s) copies it; capture
   goes off when the peer arrives, before a prompt, and on every exit (including errors, the
-  panic hook and `restore_terminal`). The hit regions come from the same layout function the
-  renderer uses (`view::live_layout`). The copy is OSC 52 (`ESC ] 52 ; c ; base64 BEL`) to the
+  panic hook and `restore_terminal`). The hit regions come from the same layout the renderer
+  uses (`view::live_layout`). The copy is OSC 52 (`ESC ] 52 ; c ; base64 BEL`) to the
   terminal, plus, when neither `SSH_CONNECTION` nor `SSH_TTY` is set, the first available of
   `pbcopy` / `wl-copy` (with `WAYLAND_DISPLAY`) / `xclip -selection clipboard`, `xsel -b`
   (with `DISPLAY`) / `clip.exe` (Windows, WSL), run without a shell on a background thread
-  and killed after 1 s. "copied ✓" shows beside what was copied for 1.5 s. Reading single
-  keys needs **cbreak mode** on stdin: `ICANON` and `ECHO` off, but `ISIG` and `OPOST` kept, so
-  Ctrl-C stays SIGINT for the CLI's one cancellation handler and `\n` keeps its carriage
-  return; raw mode would break both. Unix only (rustix `termios`); on Windows the panel has no
-  keys and shows no hint. The receiving side never touches stdin's modes.
-- **Finish**: the panel is replaced by a 2–4 line summary (what, size, time, average speed,
-  path, short sha256 marked ✓, saved-to path; failures in red with the human message and the
-  step it stopped at), and the cursor is parked on the next row. A received text message is
-  printed to stdout *after* teardown, unclipped, with control characters escaped (stdout is a
-  terminal whenever the TUI runs, and a hostile sender must not drive it; plain mode prints raw
-  when stdout is not a terminal).
+  and killed after 1 s. "copied ✓" shows beside what was copied for 1.5 s (in the border when
+  there is no room). Reading single keys needs **cbreak mode** on stdin: `ICANON` and `ECHO`
+  off, but `ISIG` and `OPOST` kept, so Ctrl-C stays SIGINT for the CLI's one cancellation
+  handler and `\n` keeps its carriage return; raw mode would break both. Unix only (rustix
+  `termios`); on Windows the panel has no keys and shows no hint. The receiving side never
+  touches stdin's modes.
+- **Finish**: the card replaces the live screen and the cursor is parked on the next row. A
+  received text message is printed to stdout *after* teardown, unclipped, with control
+  characters escaped (stdout is a terminal whenever the TUI runs, and a hostile sender must not
+  drive it; plain mode prints raw when stdout is not a terminal).
 - **Speed** is an EWMA with a 2 s time constant weighted by sample spacing
   (`alpha = 1 - e^(-dt/tau)`); after 1 s without progress it decays, so a stall stops claiming
-  its last speed. ETA = remaining / speed, unknown below 1 B/s.
-- **`--qr`**: Python's payload (`wormhole-transfer:<code>`, ECC M, one-module quiet zone) in
-  half-block characters beside the panel when there is room (≥ ~76 columns), with a cell of
-  margin all round and centred vertically; dropped, never clipped, when it does not fit.
+  its last speed. ETA = remaining / speed, unknown below 1 B/s. The graph samples the smoothed
+  speed every 250 ms (`HISTORY_STEP`, on progress events and on the loop's 100 ms tick, so a
+  stall shows as decay), keeping about 17 minutes. The average leaves out the bytes already
+  moved at the first progress event; the reported peak is never below the average (the samples
+  are smoothed, the true peak is not).
+- **QR** (on by default when sending; `--no-qr` or `WORMHOLE_QR=0` turns it off): Python's
+  payload (`wormhole-transfer:<code>`, ECC M, one-module quiet zone) in half-block characters
+  against the waiting panel's right edge when a 42-column text column still fits beside it
+  (from 79 columns), centred vertically; dropped, never clipped, when it does not fit.
   White-on-black in colour so it scans on light terminals. The QR is 31 module rows for a
   three-word code, so its last character row is `▀`: that row's lower half is drawn on the
-  terminal's own background (`Theme::qr_edge`), not the QR's black paper, which would show as
-  a bar under the quiet zone. With `NO_COLOR` the QR uses the terminal's colours, which is
-  inverted (and harder to scan) on a light terminal. Rendered with `qrcodegen` (Nayuki's encoder:
-  one file, no dependencies) — the reason for that dependency.
-- **Narrow terminals**: below 40 columns the border goes; long hints, the stepper, the
-  verifier and the summary each have a shorter fallback rather than clipping mid-word.
-  Resizes are picked up on the next frame (≤ 100 ms; ratatui re-measures on every draw).
+  terminal's own background, not the QR's black paper, which would show as a bar under the
+  quiet zone. With `NO_COLOR` the QR uses the terminal's colours, which is inverted (and
+  harder to scan) on a light terminal. Rendered with `qrcodegen` (Nayuki's encoder: one file,
+  no dependencies) — the reason for that dependency.
+- **Short terminals**: the viewport is never taller than the screen; the waiting screen drops
+  its air rows, then the QR, before clipping content; panels clip at the buffer's edge.
 - **Terminal hygiene**: no raw mode and no alternate screen; the state to restore is the hidden
   cursor and its row, plus (sending side) stdin's cbreak mode and mouse reporting. Drop guards
   restore on every return path; a panic hook does it on panic (release
   builds abort on panic, so destructors would not run). Ctrl-C is caught via tokio's signal
-  handler and becomes `Outcome::Interrupted` after the summary is drawn.
+  handler and becomes `Outcome::Interrupted` after the card is drawn.
 - **Untrusted text** (file names, relay hints, MOTD) has control characters replaced before it
   reaches a cell, so a hostile file name cannot emit escape sequences through the panel.
-- **Tests**: `tests/tui_render.rs` renders every stage into a ratatui buffer at 30/40/80/120
-  columns and compares with `tests/golden/*.txt` (`UPDATE_GOLDEN=1` to regenerate, then review
-  the diff), and checks the `NO_COLOR` theme yields identical text with no colour;
-  `tests/tui_loop.rs` runs the event loop on an inline `TestBackend`, including a prompt
-  borrowing the terminal and Ctrl-C mid-prompt; `tests/tui_input.rs` drives the loop with a
-  scripted console whose bytes go through the real `TermWriter` (OSC 52, mouse modes on only
-  while waiting and off on peer arrival, failure, Ctrl-C, a closed channel and around a
-  prompt; click hit-testing; receiver inert) and covers the clipboard-command choice and
-  which terminal events count; `tests/tui_meter.rs`
-  covers the speed/ETA maths, formatting and the TUI-or-plain decision.
-  `cargo run --example tui_demo [send|receive|text|fail] [--qr] [--verify]` replays scripted
-  transfers through the real TUI with no network.
+- **Tests**: `tests/tui_render.rs` renders every stage into a ratatui buffer at 30/40/60/80/120
+  columns, each at its screen's own height, and compares with `tests/golden/*.txt`
+  (`UPDATE_GOLDEN=1` to regenerate, then review the diff); it also checks that `NO_COLOR`
+  yields identical text with no colour, 16 colours only named colours and 256 no truecolor,
+  `↯` replacing `⚡` everywhere, the relay's amber gauge, each screen's height, the 100-column
+  cap, the offer card, and long values (IPv6 peer, saved-to path). `tests/tui_loop.rs` runs
+  the event loop on an inline `TestBackend`, including a prompt borrowing the terminal, Ctrl-C
+  mid-prompt, and the viewport shrinking (no stale rows) and growing at the bottom of the
+  screen (no copies); `tests/tui_input.rs` drives the loop with a scripted console whose bytes
+  go through the real `TermWriter` (OSC 52, mouse modes on only while waiting and off on peer
+  arrival, failure, Ctrl-C, a closed channel and around a prompt; click hit-testing; receiver
+  inert) and covers the clipboard-command choice and which terminal events count;
+  `tests/tui_meter.rs` covers the speed/ETA maths, the history sampling, formatting and the
+  TUI-or-plain decision. `cargo run --example tui_demo [send|receive|text|fail] [--qr]
+  [--verify]` replays scripted transfers through the real TUI with no network;
+  `cargo run --example tui_mockup` is the design's demo with fake data (frames in
+  `docs/mockup/`).
 
 ## update — self-update and the notice
 

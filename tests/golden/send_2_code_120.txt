@@ -1,15 +1,12 @@
-╭ wormhole-rs · send ──────────────────────────────────────────────────────────────────────────────────────────── 0:02 ╮
-│                                                                                                                      │
-│                                                                                                                      │
-│     7-crossover-clockwork                                                                                            │
-│                                                                                                                      │
-│  On the other computer: wormhole receive 7-crossover-clockwork                                                       │
-│                                                                                                                      │
-│  ✓ mailbox ─ ⠋ peer ─ ○ transit ─ ○ transfer ─ ○ verified                                                            │
-│                                                                                                                      │
-│  Waiting for the receiver                                                                                            │
-│  Server says: Welcome! Be nice.                                                                                      │
-│                                                                                                                      │
-│                                                                                                                      │
-│                                                                                                                      │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─┐ wormhole-rs ↑ send ┌──────────────────────────────────────────────────────────────────┐ 0:02 ┌─╮
+│                                                                                                  │
+│                                                                                                  │
+│     7-crossover-clockwork                                                                        │
+│                                                                                                  │
+│                                                                                                  │
+│  On the other computer:                                                                          │
+│  wormhole receive 7-crossover-clockwork                                                          │
+│                                                                                                  │
+│  ✓ mailbox ── ⠇ waiting for the receiver                                                         │
+│  Server says: Welcome! Be nice.                                                                  │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯

@@ -1,15 +1,9 @@
-╭ wormhole-rs · send ──────────────────────────────────────────────────── 0:04 ╮
-│                                                                              │
-│                                                                              │
-│     7-crossover-clockwork                                                    │
-│                                                                              │
-│  Verifier a3f0c1d2e4b5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f   │
-│                                                                              │
-│  ✓ mailbox ─ ✓ peer ─ ⠙ transit ─ ○ transfer ─ ○ verified                    │
-│                                                                              │
-│  Opening a transit connection                                                │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-│                                                                              │
-╰──────────────────────────────────────────────────────────────────────────────╯
+ ✓ mailbox ── ✓ peer ── ⠏ transit ── ○ transfer ── ○ verify
+╭─┐ ↑ send ┌────────────────────────╮ ╭─┐ link ┌──────────────────────┐ 0:04 ┌─╮
+│                                   │ │ path     ⠏ connecting                  │
+│                                   │ │ peer     —                             │
+│ ⠏ opening a transit connection    │ │ code     7-crossover-clockwork         │
+│                                   │ │ verifier a3f0c1d2e4b5…5a4b3c2d1e0f     │
+│                                   │ │ mailbox  relay.magic-wormhole.io:4000  │
+╰───────────────────────────────────╯ ╰────────────────────────────────────────╯
+ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0%

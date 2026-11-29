@@ -1,15 +1,11 @@
-╭ wormhole-rs · send ──────────── 0:00 ╮
+╭─┐ wormhole-rs ↑ send ┌──────┐ 0:00 ┌─╮
 │                                      │
 │                                      │
-│     0-                               │
-│                                      │
-│  On the other computer, run:         │
-│  wormhole receive -0                 │
-│                                      │
-│  ✓─⠋─○─○─○  peer                     │
-│                                      │
-│  Waiting for the receiver            │
+│    0-                                │
 │                                      │
 │                                      │
+│ On the other computer:               │
+│ wormhole receive -0                  │
 │                                      │
+│ ✓ ⠏  waiting for the receiver        │
 ╰──────────────────────────────────────╯

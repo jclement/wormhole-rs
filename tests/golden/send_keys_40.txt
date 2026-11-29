@@ -1,15 +1,13 @@
-╭ wormhole-rs · send ──────────── 0:02 ╮
+╭─┐ wormhole-rs ↑ send ┌──────┐ 0:02 ┌─╮
 │                                      │
 │                                      │
-│     7-crossover-clockwork            │
-│                                      │
-│  On the other computer, run:         │
-│  wormhole receive <code>             │
-│                                      │
-│  ✓─⠋─○─○─○  peer                     │
-│  Waiting for the receiver            │
-│  Server says: Welcome! Be nice.      │
+│    7-crossover-clockwork             │
 │                                      │
 │                                      │
-│  c copy code · y copy command        │
-╰──────────────────────────────────────╯
+│ On the other computer:               │
+│ wormhole receive                     │
+│ 7-crossover-clockwork                │
+│                                      │
+│ ✓ ⠇  waiting for the receiver        │
+│ Server says: Welcome! Be nice.       │
+╰─┐ c copy code · y copy command ┌─────╯

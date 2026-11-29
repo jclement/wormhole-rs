@@ -1,15 +1,9 @@
-╭ wormhole-rs · send ──────────── 0:04 ╮
+ ✓ ✓ ⠏ ○ ○  transit
+╭─┐ ↑ send ┌───────────────────────────╮
 │                                      │
-│                                      │
-│     7-crossover-clockwork            │
-│                                      │
-│  a3f0c1d2e4b5968778695a4b3c2d1e0f    │
-│  f0e1d2c3b4a5968778695a4b3c2d1e0f    │
-│                                      │
-│  ✓─✓─⠙─○─○  transit                  │
-│                                      │
-│  Opening a transit connection        │
-│                                      │
+│ ⠏ opening a transit connection       │
 │                                      │
 │                                      │
 ╰──────────────────────────────────────╯
+ ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0%
+ ⠏ connecting

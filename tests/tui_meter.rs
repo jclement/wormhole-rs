@@ -4,6 +4,8 @@
 
 use std::time::{Duration, Instant};
 
+use wormhole::ui::tui::HISTORY_STEP;
+use wormhole::ui::tui::widgets::{ColorDepth, Glyphs};
 use wormhole::ui::tui::{
     Outcome, RATE_TIME_CONSTANT, RateMeter, Role, STALL_GRACE, Step, TuiEnvironment, TuiOptions,
     TuiState, decide_tui, eta, format_bytes, format_clock, format_duration, format_rate, qr_lines,
@@ -222,7 +224,8 @@ fn tui_only_on_an_interactive_capable_terminal() {
 
 fn send_opts() -> TuiOptions {
     TuiOptions {
-        color: false,
+        depth: ColorDepth::Mono,
+        glyphs: Glyphs::WIDE,
         ..TuiOptions::new(Role::Send)
     }
 }
@@ -417,5 +420,54 @@ fn offer_text_for_prompts_is_plain_and_printable() {
     assert_eq!(
         wormhole::ui::tui::offer_text(&dir),
         "photos/ · 1 file · 3.0 MiB"
+    );
+}
+
+// ---- Throughput history ----
+
+#[test]
+fn the_history_samples_every_step_from_progress_and_ticks_and_stops_at_the_end() {
+    let t0 = Instant::now();
+    let mut state = TuiState::new(send_opts(), t0);
+    assert!(state.progress.history.samples().is_empty());
+    state.tick(t0 + ms(1000));
+    assert!(
+        state.progress.history.samples().is_empty(),
+        "nothing before the first byte"
+    );
+    // 1 MiB every 100 ms for a second: ten events, and a sample 250 ms after the first event
+    // and every 250 ms after that (350, 600, 850).
+    for step in 1..=10u64 {
+        let done = step * 1024 * 1024;
+        state.apply(
+            Event::Progress {
+                done,
+                total: 20 * 1024 * 1024,
+            },
+            t0 + ms(step * 100),
+        );
+    }
+    assert_eq!(state.progress.history.samples().len(), 3);
+    // A stall: the loop's tick keeps sampling, and the samples decay after the grace period.
+    state.tick(t0 + ms(1000) + HISTORY_STEP * 12);
+    let samples = state.progress.history.samples();
+    assert_eq!(samples.len(), 15, "1100 ms to 3850 ms: twelve more");
+    assert!(samples[14] < samples[2], "decaying: {samples:?}");
+    assert!(state.progress.history.peak() >= samples[2]);
+    // The average leaves out the bytes that had moved before the first event.
+    let average = state.average_speed(t0 + ms(1000)).expect("measurable");
+    assert!(close(average, 9.0 * 1024.0 * 1024.0 / 0.9), "{average}");
+    state.apply(
+        Event::Done {
+            saved_to: None,
+            sha256: None,
+        },
+        t0 + ms(5000),
+    );
+    state.tick(t0 + ms(9000));
+    assert_eq!(
+        state.progress.history.samples().len(),
+        15,
+        "frozen once the run ends"
     );
 }

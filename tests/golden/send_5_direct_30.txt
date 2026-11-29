@@ -1,12 +1,9 @@
-
-
-   7-crossover-clockwork
-
-✓ connected, key confirmed
-
-✓─✓─✓─⠼─○  transfer
-
-⚡ direct <-192.168.1.20:52144
-↑ report.pdf · 12.0 MiB
-██████████░░░░░░░░░░░░░░░  41%
-5.0 MiB / 12.0 MiB
+ ✓ ✓ ⚡ ⠙ ○  transfer
+╭─┐ ↑ send · report.pdf ┌────╮
+│                           ⢠│
+│                           ⢸│
+│                           ⢸│
+│                           ⢸│
+╰─┐ avg 8.9 MiB/s ┌──────────╯
+ █████████▏░░░░░░░░░░░░   41%
+ ⚡ direct 192.168.1.20:52144

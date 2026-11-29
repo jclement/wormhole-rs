@@ -24,10 +24,15 @@ wormhole-rs receive                       # prompts for the code, with tab compl
 wormhole-rs ssh invite                    # / ssh accept <code>: install an SSH key on a friend's box
 ```
 
-On a terminal you get an inline TUI: the code (and a QR code the mobile apps can scan), a stage
-line from mailbox → peer → transit (direct ⚡ or relay ↻) → transfer → verified, a progress gauge
-with throughput and ETA, and a summary that stays in your scrollback. While the code waits for
-the receiver, press `c` to copy the code or `y` to copy the whole `wormhole receive …` command,
+On a terminal you get an inline TUI in the style of btop, at most 100 columns wide. While the
+code waits for the receiver, the code and a QR code the mobile apps can scan fill the panel;
+once the peer is in, a nine-row screen shows the stages (mailbox → peer → direct ⚡ or relay ↻
+→ transfer → verify), a braille graph of the throughput beside the connection details, and a
+gradient progress gauge with ETA (amber when the bytes go through the relay). At the end a
+small card with the time, speeds, path, verified sha256 and a sparkline of the run stays in
+your scrollback. It adapts to 16 colours, 256 colours, `NO_COLOR` and narrow terminals, and
+uses `↯` instead of `⚡` inside tmux/screen and on the Linux console. While the code waits,
+press `c` to copy the code or `y` to copy the whole `wormhole receive …` command,
 or click either one (Shift-drag, or Option-drag in iTerm2, still selects text as usual). The
 copy goes through the terminal (OSC 52, so it works over SSH in iTerm2, kitty, WezTerm,
 Ghostty, foot, and tmux with `set-clipboard on`) and, on a local session, through `pbcopy`,

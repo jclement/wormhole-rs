@@ -1,6 +1,7 @@
-//! Golden snapshots of the TUI: every stage of a send and a receive, the summaries, and the QR,
-//! rendered at 40, 80 and 120 columns (plus 30, the unboxed fallback) into a ratatui buffer and
-//! compared with the text files under `tests/golden/`.
+//! Golden snapshots of the TUI: every stage of a send and a receive, the cards, and the QR,
+//! rendered at 30, 40, 60, 80 and 120 columns (60 is the stacked layout; 120 shows the
+//! 100-column cap) into a ratatui buffer at each screen's own height, and compared with the
+//! text files under `tests/golden/`.
 //!
 //! After an intended change to the look, regenerate and review the diff:
 //!
@@ -10,7 +11,8 @@
 //! ```
 //!
 //! Goldens hold text only. Colour is covered separately: every scenario is also rendered with
-//! `NO_COLOR`'s theme and must produce the same text with no colour in any cell.
+//! `NO_COLOR`'s palette and must produce the same text with no colour in any cell, and at 16
+//! and 256 colours with only colours those terminals have.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,14 +22,14 @@ use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::widgets::Widget;
-use wormhole::ui::theme::Theme;
+use wormhole::ui::tui::widgets::{ColorDepth, Glyphs};
 use wormhole::ui::tui::{
     COPIED_FLASH, CopyTarget, LiveView, Role, SummaryView, TuiOptions, TuiState, live_height,
     live_layout,
 };
 use wormhole::ui::{Direction, Event, OfferKind, TransitPath};
 
-const WIDTHS: [u16; 4] = [30, 40, 80, 120];
+const WIDTHS: [u16; 5] = [30, 40, 60, 80, 120];
 const CODE: &str = "7-crossover-clockwork";
 const VERIFIER: &str = "a3f0c1d2e4b5968778695a4b3c2d1e0ff0e1d2c3b4a5968778695a4b3c2d1e0f";
 const SHA256: &str = "3f2a9c1d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5e4b07a12";
@@ -46,7 +48,8 @@ struct Scenario {
 
 fn opts(role: Role) -> TuiOptions {
     TuiOptions {
-        color: true,
+        depth: ColorDepth::TrueColor,
+        glyphs: Glyphs::WIDE,
         ..TuiOptions::new(role)
     }
 }
@@ -356,30 +359,38 @@ fn build_state(scenario: &Scenario, base: Instant) -> (TuiState, Instant) {
 }
 
 fn render(scenario: &Scenario, width: u16, color: bool) -> Buffer {
+    render_at_depth(scenario, width, depth(color))
+}
+
+fn depth(color: bool) -> ColorDepth {
+    if color {
+        ColorDepth::TrueColor
+    } else {
+        ColorDepth::Mono
+    }
+}
+
+/// The scenario's last state at `width` columns and its screen's own height.
+fn render_at_depth(scenario: &Scenario, width: u16, depth: ColorDepth) -> Buffer {
     let base = Instant::now();
-    let (state, now) = build_state(scenario, base);
-    let height = live_height(scenario.opts.shows_qr());
-    render_state(&state, now, Rect::new(0, 0, width, height), color)
+    let (mut state, now) = build_state(scenario, base);
+    state.opts.depth = depth;
+    let height = live_height(&state, width);
+    render_with(&state, now, Rect::new(0, 0, width, height))
 }
 
 fn render_state(state: &TuiState, now: Instant, area: Rect, color: bool) -> Buffer {
-    let state = state.clone();
-    let theme = Theme::new(color);
+    let mut state = state.clone();
+    state.opts.depth = depth(color);
+    render_with(&state, now, area)
+}
+
+fn render_with(state: &TuiState, now: Instant, area: Rect) -> Buffer {
     let mut buf = Buffer::empty(area);
     if state.is_finished() {
-        SummaryView {
-            state: &state,
-            theme: &theme,
-            now,
-        }
-        .render(area, &mut buf);
+        SummaryView { state, now }.render(area, &mut buf);
     } else {
-        LiveView {
-            state: &state,
-            theme: &theme,
-            now,
-        }
-        .render(area, &mut buf);
+        LiveView { state, now }.render(area, &mut buf);
     }
     buf
 }
@@ -524,12 +535,20 @@ fn control_characters_in_peer_names_are_not_written_to_the_terminal() {
         ],
         render_after_ms: 0,
     };
+    for width in WIDTHS {
+        let text = buffer_text(&render(&scenario, width, true));
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+    }
+    let text = buffer_text(&render(&scenario, 120, true));
+    assert!(text.contains("evil�]0;pwned�.txt"), "{text}");
     let text = buffer_text(&render(&scenario, 80, true));
     assert!(
-        !text.chars().any(|c| c.is_control() && c != '\n'),
-        "{text:?}"
+        text.contains("evil�]0;…ned�.txt"),
+        "shortened in the middle at 80:\n{text}"
     );
-    assert!(text.contains("evil�]0;pwned�.txt"), "{text}");
     let mut before_offer = scenario;
     before_offer.events.truncate(2);
     let text = buffer_text(&render(&before_offer, 80, true));
@@ -561,7 +580,7 @@ fn the_copy_hint_shows_while_waiting_when_keys_work() {
     for qr in [false, true] {
         let (state, now) = waiting_with_keys(qr);
         for width in WIDTHS {
-            let area = Rect::new(0, 0, width, live_height(qr));
+            let area = Rect::new(0, 0, width, live_height(&state, width));
             let text = buffer_text(&render_state(&state, now, area, true));
             let name = if qr { "send_qr_keys" } else { "send_keys" };
             check_golden(&format!("{name}_{width}"), &text);
@@ -579,7 +598,7 @@ fn copying_flashes_beside_what_was_copied_then_clears() {
         let (mut state, now) = waiting_with_keys(false);
         state.copied = Some((target, now));
         for width in WIDTHS {
-            let area = Rect::new(0, 0, width, live_height(false));
+            let area = Rect::new(0, 0, width, live_height(&state, width));
             let text = buffer_text(&render_state(&state, now, area, true));
             check_golden(&format!("{name}_{width}"), &text);
             assert!(text.contains("copied ✓"), "{name} at {width}:\n{text}");
@@ -594,7 +613,7 @@ fn copying_flashes_beside_what_was_copied_then_clears() {
 fn the_hint_is_not_shown_without_keys_or_once_the_peer_is_here() {
     let (mut state, now) = waiting_with_keys(false);
     state.keys = false;
-    let area = Rect::new(0, 0, 80, live_height(false));
+    let area = Rect::new(0, 0, 80, live_height(&state, 80));
     assert!(!buffer_text(&render_state(&state, now, area, true)).contains("copy code"));
     let (mut state, now) = waiting_with_keys(false);
     state.apply(key(), now);
@@ -604,8 +623,9 @@ fn the_hint_is_not_shown_without_keys_or_once_the_peer_is_here() {
 #[test]
 fn the_clickable_regions_are_the_badge_and_the_command_rows() {
     let (state, _) = waiting_with_keys(false);
-    // Boxed at 80: border, a row of air, then the three-row badge two columns in.
-    let layout = live_layout(&state, Rect::new(0, 5, 80, live_height(false)));
+    // At 80 columns: the border, a row of air, then the three-row badge two columns in; air,
+    // the label, then the command on one row.
+    let layout = live_layout(&state, Rect::new(0, 5, 80, live_height(&state, 80)));
     let badge = layout.code.expect("badge");
     assert_eq!((badge.x, badge.y, badge.height), (3, 7, 3));
     assert_eq!(
@@ -616,7 +636,7 @@ fn the_clickable_regions_are_the_badge_and_the_command_rows() {
     let command = layout.command.expect("command");
     assert_eq!(
         (command.y, command.height),
-        (10, 1),
+        (12, 1),
         "one row at 80 columns"
     );
     assert_eq!(layout.hit(3, 7), Some(CopyTarget::Code));
@@ -627,23 +647,28 @@ fn the_clickable_regions_are_the_badge_and_the_command_rows() {
         "just right of the badge"
     );
     assert_eq!(layout.hit(3, 6), None, "the air above it");
-    assert_eq!(layout.hit(40, 10), Some(CopyTarget::Command));
-    assert_eq!(layout.hit(3, 11), None, "the air under the command");
+    assert_eq!(layout.hit(3, 11), None, "the label is not the command");
+    assert_eq!(layout.hit(40, 12), Some(CopyTarget::Command));
+    assert_eq!(layout.hit(3, 13), None, "the air under the command");
 
     // At 40 columns the command takes two rows; both are clickable.
-    let layout = live_layout(&state, Rect::new(0, 0, 40, live_height(false)));
+    let layout = live_layout(&state, Rect::new(0, 0, 40, live_height(&state, 40)));
     let command = layout.command.expect("command");
     assert_eq!(command.height, 2);
     assert_eq!(layout.hit(4, command.y + 1), Some(CopyTarget::Command));
 
-    // The receiver has nothing to copy.
+    // The receiver has nothing to copy, and once the peer is here nothing is clickable.
     let receiving = scenario("receive_1_waiting");
     let (state, _) = build_state(&receiving, Instant::now());
-    let layout = live_layout(&state, Rect::new(0, 0, 80, live_height(false)));
+    let layout = live_layout(&state, Rect::new(0, 0, 80, 24));
+    assert_eq!((layout.code, layout.command), (None, None));
+    let (mut state, now) = waiting_with_keys(false);
+    state.apply(key(), now);
+    let layout = live_layout(&state, Rect::new(0, 0, 80, 24));
     assert_eq!((layout.code, layout.command), (None, None));
 }
 
-// ---- The QR's last row ----
+// ---- The QR ----
 
 #[test]
 fn the_qr_leaves_no_strip_of_paper_under_itself() {
@@ -672,19 +697,17 @@ fn the_qr_leaves_no_strip_of_paper_under_itself() {
 }
 
 #[test]
-fn the_qr_keeps_a_margin_and_clears_the_timer() {
-    let buf = render(&scenario("send_qr"), 80, true);
-    let text = buffer_text(&buf);
+fn the_qr_keeps_a_cell_from_the_border_and_a_usable_text_column_beside_it() {
+    let text = buffer_text(&render(&scenario("send_qr"), 80, true));
     let lines: Vec<&str> = text.lines().collect();
-    let first_qr = lines.iter().position(|l| l.contains('█')).expect("QR");
-    assert!(
-        first_qr >= 2,
-        "a blank row between the border and the QR:\n{text}"
-    );
-    for line in &lines[first_qr..first_qr + 16] {
-        let before_border: String = line.chars().rev().skip(1).take(3).collect();
-        assert_eq!(before_border, "   ", "padding right of the QR: {line:?}");
+    assert_eq!(lines.len(), 18, "16 QR rows and the border:\n{text}");
+    for line in &lines[1..17] {
+        let before_border: String = line.chars().rev().skip(1).take(1).collect();
+        assert_eq!(before_border, " ", "a cell right of the QR: {line:?}");
     }
+    // 79 columns still leave the 42-cell text column; 78 do not.
+    let narrower = buffer_text(&render(&scenario("send_qr"), 78, true));
+    assert!(!narrower.contains('▀'), "no QR at 78:\n{narrower}");
 }
 
 // ---- Short terminals ----
@@ -692,16 +715,23 @@ fn the_qr_keeps_a_margin_and_clears_the_timer() {
 #[test]
 fn a_short_viewport_drops_air_before_content_and_the_qr_rather_than_clip_it() {
     let (state, now) = waiting_with_keys(false);
-    let full = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 15), true));
+    let full_height = live_height(&state, 80);
+    assert_eq!(full_height, 12, "nine rows, the MOTD and the border");
+    let full = buffer_text(&render_state(
+        &state,
+        now,
+        Rect::new(0, 0, 80, full_height),
+        true,
+    ));
     let content = |text: &str| -> Vec<String> {
         text.lines()
             .map(|l| l.trim_matches(|c| c == '│' || c == ' ').to_string())
             .filter(|l| !l.is_empty() && !l.starts_with('╭') && !l.starts_with('╰'))
             .collect()
     };
-    // 15 rows is the full budget; 12 has room for the content only (ten rows, two of them
-    // the badge's blank slab rows). One row less and the copy hint goes first.
-    for height in [15, 14, 13, 12] {
+    // Twelve rows is the full budget; nine has room for the content only (seven rows, two of
+    // them the badge's blank slab rows). One row less and the MOTD goes.
+    for height in [12, 11, 10, 9] {
         let text = buffer_text(&render_state(
             &state,
             now,
@@ -710,23 +740,20 @@ fn a_short_viewport_drops_air_before_content_and_the_qr_rather_than_clip_it() {
         ));
         assert_eq!(content(&text), content(&full), "height {height}:\n{text}");
     }
-    let tight = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 12), true));
+    let tight = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 9), true));
     check_golden("send_keys_80_tight", &tight);
-    let tighter = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 11), true));
+    let tighter = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 8), true));
     let mut expected = content(&full);
     assert!(
         expected
             .pop()
-            .is_some_and(|hint| hint.starts_with("c copy code"))
+            .is_some_and(|motd| motd.starts_with("Server says"))
     );
     assert_eq!(content(&tighter), expected, "{tighter}");
 
     let (state, now) = waiting_with_keys(true);
-    let roomy = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 20), true));
-    assert!(
-        roomy.contains('▀'),
-        "16 inner rows still fit the QR:\n{roomy}"
-    );
+    let roomy = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 18), true));
+    assert!(roomy.contains('▀'), "16 inner rows fit the QR:\n{roomy}");
     let short = buffer_text(&render_state(&state, now, Rect::new(0, 0, 80, 17), true));
     assert!(
         !short.contains('▀'),
@@ -736,4 +763,385 @@ fn a_short_viewport_drops_air_before_content_and_the_qr_rather_than_clip_it() {
         short.contains("wormhole receive 7-crossover-clockwork"),
         "{short}"
     );
+}
+
+// ---- Colour depths, glyphs and the relay palette ----
+
+/// Every colour in `buf`, foreground and background.
+fn colours(buf: &Buffer) -> Vec<Color> {
+    buf.content
+        .iter()
+        .flat_map(|cell| [cell.fg, cell.bg])
+        .collect()
+}
+
+#[test]
+fn sixteen_colours_use_only_named_colours_and_256_never_truecolor() {
+    for scenario in scenarios() {
+        for width in [60, 80] {
+            let buf = render_at_depth(&scenario, width, ColorDepth::Ansi16);
+            for colour in colours(&buf) {
+                assert!(
+                    !matches!(colour, Color::Rgb(..) | Color::Indexed(_)),
+                    "{} at {width}: {colour:?} in 16-colour mode",
+                    scenario.name
+                );
+            }
+            let buf = render_at_depth(&scenario, width, ColorDepth::Ansi256);
+            for colour in colours(&buf) {
+                assert!(
+                    !matches!(colour, Color::Rgb(..)),
+                    "{} at {width}: {colour:?} in 256-colour mode",
+                    scenario.name
+                );
+            }
+            // The text is the same at every depth: colour never carries words.
+            assert_eq!(
+                buffer_text(&render_at_depth(&scenario, width, ColorDepth::Ansi16)),
+                buffer_text(&render(&scenario, width, true)),
+                "{} at {width}",
+                scenario.name
+            );
+        }
+    }
+}
+
+#[test]
+fn the_narrow_glyph_replaces_the_wide_one_everywhere_it_appears() {
+    for name in ["send_5_direct", "send_7_done"] {
+        let mut scenario = scenario(name);
+        scenario.opts.glyphs = Glyphs::NARROW;
+        for width in WIDTHS {
+            let text = buffer_text(&render(&scenario, width, true));
+            assert!(!text.contains('⚡'), "{name} at {width}:\n{text}");
+            assert!(text.contains("↯ direct"), "{name} at {width}:\n{text}");
+        }
+    }
+    // With the narrow glyph every cell is one column wide, so no row has a blank tail cell.
+    let mut scenario = scenario("send_5_direct");
+    scenario.opts.glyphs = Glyphs::NARROW;
+    let buf = render(&scenario, 80, true);
+    assert!(buf.content.iter().all(|cell| cell.symbol() != "⚡"));
+}
+
+#[test]
+fn a_relay_transfer_draws_its_graph_and_gauge_in_amber() {
+    let warm =
+        |colour: Color| matches!(colour, Color::Rgb(r, _, b) if u16::from(r) > u16::from(b) + 64);
+    let gauge_row = |buf: &Buffer| -> Vec<Color> {
+        let width = usize::from(buf.area.width);
+        let row = usize::from(buf.area.height) - 1;
+        buf.content[row * width..(row + 1) * width]
+            .iter()
+            .filter(|cell| cell.symbol() == "█")
+            .map(|cell| cell.fg)
+            .collect()
+    };
+    let relay = render(&scenario("receive_2_relay_directory"), 80, true);
+    let relay_fill = gauge_row(&relay);
+    assert!(!relay_fill.is_empty(), "the relay gauge has filled cells");
+    assert!(relay_fill.iter().copied().all(warm), "{relay_fill:?}");
+    let direct = render(&scenario("send_5_direct"), 80, true);
+    let direct_fill = gauge_row(&direct);
+    assert!(!direct_fill.is_empty());
+    assert!(!direct_fill.iter().copied().any(warm), "{direct_fill:?}");
+}
+
+// ---- Heights ----
+
+#[test]
+fn each_screen_has_its_own_height() {
+    let height_of = |name: &str, width: u16| {
+        let (state, _) = build_state(&scenario(name), Instant::now());
+        live_height(&state, width)
+    };
+    assert_eq!(
+        height_of("send_2_code", 80),
+        12,
+        "waiting, with the MOTD row"
+    );
+    assert_eq!(height_of("send_qr", 80), 18, "waiting with the QR");
+    assert_eq!(height_of("send_qr", 60), 11, "no room for the QR");
+    for name in [
+        "send_3_key_verify",
+        "send_5_direct",
+        "receive_2_relay_directory",
+    ] {
+        for width in [60, 80, 120] {
+            assert_eq!(height_of(name, width), 9, "{name} at {width}");
+        }
+    }
+    assert_eq!(height_of("send_1_connecting", 80), 4);
+    assert_eq!(height_of("send_7_done", 120), 5, "the done card");
+}
+
+#[test]
+fn nothing_is_drawn_right_of_100_columns() {
+    for scenario in scenarios() {
+        let buf = render(&scenario, 140, true);
+        for row in buf.content.chunks(140) {
+            assert!(
+                row[100..].iter().all(|cell| cell.symbol() == " "),
+                "{}: drawn past column 100",
+                scenario.name
+            );
+        }
+    }
+}
+
+// ---- The offer card ----
+
+#[test]
+fn the_offer_card_names_the_offer_and_how_to_answer() {
+    use wormhole::ui::tui::offer_card;
+    use wormhole::ui::tui::widgets::Palette;
+    let kind = OfferKind::Directory {
+        name: "holiday\u{1b}[2Jphotos".into(),
+        zip_size: 310 * MIB,
+        total_bytes: 312 * MIB,
+        file_count: 37,
+    };
+    let card = offer_card(&kind, Palette::new(ColorDepth::Mono), 60);
+    let rows: Vec<String> = card.lines().map(strip_sgr).collect();
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+    assert!(
+        rows[0].starts_with("╭─┐ wormhole-rs ↓ incoming ┌"),
+        "{rows:#?}"
+    );
+    assert!(
+        rows[1].starts_with("│ ↓ holiday�[2Jphotos/ · 37 files · 312.0 MiB"),
+        "{rows:#?}"
+    );
+    assert!(rows[2].contains("enter accepts · n declines"), "{rows:#?}");
+    assert_eq!(rows[1].chars().count(), 60);
+    let colour = offer_card(&kind, Palette::new(ColorDepth::TrueColor), 200);
+    assert_eq!(
+        colour
+            .lines()
+            .map(strip_sgr)
+            .next()
+            .map(|r| r.chars().count()),
+        Some(100),
+        "capped at 100 columns"
+    );
+}
+
+/// `text` without its SGR escape sequences.
+fn strip_sgr(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+// ---- Long values found in real use ----
+
+#[test]
+fn a_long_saved_path_is_shown_whole_and_an_ipv6_peer_keeps_its_port() {
+    let peer: SocketAddr = "[2604:3d09:148c:8b00:a105:9e6f:6bfb:16ff]:59576"
+        .parse()
+        .expect("literal address");
+    let path = "/private/tmp/claude-501/a-rather-long-directory-name/with/several/levels/big.bin";
+    let scenario = Scenario {
+        name: "long_values",
+        opts: opts(Role::Receive),
+        events: [
+            vec![
+                (0, mailbox()),
+                (300, Event::Code(CODE.into())),
+                (400, key()),
+            ],
+            vec![
+                (450, file_offer(Direction::Receiving)),
+                (
+                    500,
+                    Event::TransitConnected {
+                        path: TransitPath::Direct { peer },
+                        description: format!("<-{peer}"),
+                    },
+                ),
+            ],
+            progress_until(500, 12 * MIB, 12 * MIB),
+        ]
+        .concat(),
+        render_after_ms: 0,
+    };
+    let live = buffer_text(&render(&scenario, 100, true));
+    assert!(
+        live.contains("peer     [2604:3d09:148c…fb:16ff]:59576"),
+        "{live}"
+    );
+
+    let mut done = scenario;
+    done.events.push((
+        1_800,
+        Event::Done {
+            saved_to: Some(PathBuf::from(path)),
+            sha256: Some(SHA256.into()),
+        },
+    ));
+    for width in [60, 100] {
+        let text = buffer_text(&render(&done, width, true));
+        let joined: String = text
+            .lines()
+            .map(|line| line.trim_matches(|c| c == '│' || c == ' '))
+            .collect();
+        assert!(joined.contains(path), "the whole path at {width}:\n{text}");
+        assert!(
+            text.lines()
+                .all(|line| line.chars().count() <= usize::from(width)),
+            "{text}"
+        );
+    }
+}
+
+// ---- Review fixes ----
+
+/// Display columns of `text` (wide glyphs count two).
+fn columns(text: &str) -> usize {
+    ratatui::text::Line::raw(text.to_string()).width()
+}
+
+#[test]
+fn the_offer_card_wraps_a_long_name_and_keeps_the_size() {
+    use wormhole::ui::tui::offer_card;
+    use wormhole::ui::tui::widgets::Palette;
+    let name = format!("{}.tar.zst", "a".repeat(72));
+    let kind = OfferKind::File {
+        name: name.clone(),
+        size: 12 * MIB,
+    };
+    let card = offer_card(&kind, Palette::new(ColorDepth::Mono), 80);
+    let rows: Vec<String> = card.lines().map(strip_sgr).collect();
+    let inside: String = rows[1..rows.len() - 1]
+        .iter()
+        .map(|row| row.trim_matches(|c| c == '│' || c == ' '))
+        .collect::<Vec<_>>()
+        .concat();
+    assert!(inside.contains(&name), "the whole name: {rows:#?}");
+    assert!(inside.contains("12.0 MiB"), "and the size: {rows:#?}");
+    assert!(rows.iter().all(|row| columns(row) <= 80), "{rows:#?}");
+    let directory = OfferKind::Directory {
+        name: "d".repeat(90),
+        zip_size: MIB,
+        total_bytes: 2 * MIB,
+        file_count: 37,
+    };
+    let card = offer_card(&directory, Palette::new(ColorDepth::Mono), 60);
+    let text: String = card.lines().map(strip_sgr).collect();
+    assert!(
+        text.contains("37 files") && text.contains("2.0 MiB"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_offer_card_is_never_wider_than_the_terminal() {
+    use wormhole::ui::tui::offer_card;
+    use wormhole::ui::tui::widgets::Palette;
+    let kind = OfferKind::File {
+        name: "report.pdf".into(),
+        size: 12 * MIB,
+    };
+    for width in [1, 5, 10, 19, 20, 40] {
+        let card = offer_card(&kind, Palette::new(ColorDepth::Mono), width);
+        let rows: Vec<String> = card.lines().map(strip_sgr).collect();
+        assert!(
+            rows.iter().all(|row| columns(row) <= usize::from(width)),
+            "at {width}: {rows:#?}"
+        );
+        let text: String = rows.concat();
+        assert!(
+            text.contains("12.0 MiB") || width < 10,
+            "at {width}: {rows:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_wide_character_name_moves_the_speed_to_the_gauge_rather_than_losing_it() {
+    let name = format!("{}.bin", "界".repeat(20));
+    let mut events = send_prefix();
+    events.extend([
+        (4_000, key()),
+        (
+            4_100,
+            Event::Offer {
+                direction: Direction::Sending,
+                kind: OfferKind::File {
+                    name,
+                    size: 12 * MIB,
+                },
+            },
+        ),
+        (4_600, direct()),
+    ]);
+    events.extend(progress_until(4_600, 5 * MIB, 12 * MIB));
+    let scenario = Scenario {
+        name: "wide_name",
+        opts: opts(Role::Send),
+        events,
+        render_after_ms: 0,
+    };
+    for width in [60, 80, 100] {
+        let text = buffer_text(&render(&scenario, width, true));
+        // The footer's peak/average does not count: the *current* speed must be in the
+        // title or on the gauge row.
+        let current = text
+            .lines()
+            .filter(|line| !line.starts_with('╰'))
+            .any(|line| line.contains("MiB/s"));
+        assert!(current, "the current speed somewhere at {width}:\n{text}");
+        assert!(
+            text.lines().all(|line| columns(line) <= usize::from(width)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_transfer_too_short_for_a_speed_has_no_empty_sparkline_row() {
+    let scenario = Scenario {
+        name: "instant",
+        opts: opts(Role::Send),
+        events: [
+            send_prefix(),
+            vec![
+                (4_000, key()),
+                (4_100, file_offer(Direction::Sending)),
+                (4_600, direct()),
+                (
+                    4_700,
+                    Event::Progress {
+                        done: 12 * MIB,
+                        total: 12 * MIB,
+                    },
+                ),
+                (
+                    4_710,
+                    Event::Done {
+                        saved_to: None,
+                        sha256: Some(SHA256.into()),
+                    },
+                ),
+            ],
+        ]
+        .concat(),
+        render_after_ms: 0,
+    };
+    let text = buffer_text(&render(&scenario, 80, true));
+    let blank_inside = text.lines().any(|line| {
+        line.starts_with('│') && line.trim_matches(|c| c == '│' || c == ' ').is_empty()
+    });
+    assert!(!blank_inside, "{text}");
 }

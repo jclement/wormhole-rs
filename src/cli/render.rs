@@ -101,6 +101,13 @@ impl TuiRenderer {
         }
     }
 
+    /// The incoming offer as a card in the TUI's colours, sized to the terminal, for the
+    /// accept prompt.
+    fn offer_card(&self, offer: &OfferKind) -> String {
+        let width = crossterm::terminal::size().map_or(tui::MAX_WIDTH, |(width, _)| width);
+        tui::offer_card(offer, self.opts.palette(), width)
+    }
+
     /// The suspender of the running TUI, if it has started.
     fn suspender(&self) -> Option<Suspender> {
         self.session
@@ -135,12 +142,13 @@ impl<P: Prompter> Prompter for CliPrompter<'_, P> {
     }
 
     async fn accept_offer(&self, offer: &OfferKind) -> bool {
-        let Some(suspender) = self.suspender() else {
+        let (Some(tui), Some(suspender)) = (self.tui, self.suspender()) else {
             return self.inner.accept_offer(offer).await;
         };
         let _terminal = suspender.suspend().await;
-        // The panel that described the offer is gone while we ask; say what is being accepted.
-        eprintln!("Receive {}?", tui::offer_text(offer));
+        // The panel is gone while we ask; the card says what is being accepted, and stays in
+        // scrollback above the answer like Python's question does.
+        eprint!("{}", tui.offer_card(offer));
         self.inner.accept_offer(offer).await
     }
 

@@ -1,0 +1,11 @@
+╭─┐ wormhole-rs ↑ send ┌──────────────────────────┐ 0:01 ┌─╮
+│                                                          │
+│                                                          │
+│     7-crossover-clockwork                                │
+│                                                          │
+│                                                          │
+│  On the other computer:                                  │
+│  wormhole receive 7-crossover-clockwork                  │
+│                                                          │
+│  ✓ mailbox ── ⠴ waiting for the receiver                 │
+╰──────────────────────────────────────────────────────────╯

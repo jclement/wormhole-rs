@@ -1,15 +1,9 @@
-╭ wormhole-rs · send ──────────── 0:05 ╮
-│                                      │
-│                                      │
-│     7-crossover-clockwork            │
-│                                      │
-│  ✓ connected, key confirmed          │
-│                                      │
-│  ✓─✓─✓─⠼─○  transfer                 │
-│                                      │
-│  ⚡ direct <-192.168.1.20:52144      │
-│  ↑ report.pdf · 12.0 MiB             │
-│  ████████████░░░░░░░░░░░░░░░░░  41%  │
-│  5.0 MiB / 12.0 MiB · 10.0 MiB/s     │
-│                                      │
-╰──────────────────────────────────────╯
+ ✓ ✓ ⚡ ⠙ ○  transfer
+╭─┐ ↑ send · report.pdf ┌──────────────╮
+│                                     ⢠│
+│                                     ⢸│
+│                                     ⢸│
+│                                     ⢸│
+╰─┐ peak 10.0 MiB/s · avg 8.9 MiB/s ┌──╯
+ █████░░░░░░░   41%  5.0 MiB / 12.0 MiB
+ ⚡ direct 192.168.1.20:52144 · key ✓

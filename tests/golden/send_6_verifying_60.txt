@@ -1,0 +1,9 @@
+ ✓ mailbox ── ✓ peer ── ⚡ direct ── ✓ transfer ── ⠋ verify
+╭─┐ ↑ send · report.pdf ┌───────────────────┐ 10.0 MiB/s ┌─╮
+│                                                        ⣤⣤│
+│                                                        ⣿⣿│
+│                                                        ⣿⣿│
+│                                                        ⣿⣿│
+╰─┐ peak 10.0 MiB/s · avg 9.6 MiB/s ┌──────────────────────╯
+ █████████████  100%  12.0 MiB / 12.0 MiB · checking sha256
+ ⚡ direct 192.168.1.20:52144 · key ✓
