@@ -1,0 +1,9 @@
+ ✓ mailbox ── ✓ peer ── ↻ tor ── ⠙ transfer ── ○ verify
+╭─┐ ↑ send · report.pdf ┌───────────╮ ╭─┐ link ┌──────────────────────┐ 0:05 ┌─╮
+│                                  ⢀│ │ path     ↻ tor → peer                  │
+│                                  ⢸│ │ peer     203.0.113.7:40000             │
+│                                  ⢸│ │ code     7-crossover-clockwork         │
+│                                  ⢸│ │ key      ✓ confirmed                   │
+│                                  ⢸│ │ mailbox  relay.magic-wormhole.io:4000  │
+╰─┐ avg 8.7 MiB/s ┌─────────────────╯ ╰────────────────────────────────────────╯
+ ███████████▋░░░░░░░░░░░░░░░░   41%  5.0 MiB / 12.0 MiB · 10.0 MiB/s · ETA 0:00

@@ -304,12 +304,8 @@ async fn run(cli: Cli) -> i32 {
         }
     });
     let renderer = make_renderer(&cli, &cancel);
-    // The update notice rides along with TUI runs only (a terminal, never --plain or a pipe),
-    // and is shown only if its background check is done by the time the summary is. Never
-    // with Tor: the check connects to GitHub directly, from the user's own address.
-    let tor_requested = cli.command.tor().is_some_and(TorArgs::requested);
-    let notice = (!tor_requested
-        && renderer.tui().is_some()
+    // Shown only if its background check is done by the time the summary is.
+    let notice = (wants_update_notice(&cli.command, renderer.tui().is_some())
         && wormhole::update::notice::notice_allowed_here(
             wormhole::update::CURRENT_VERSION,
             true,
@@ -328,6 +324,13 @@ async fn run(cli: Cli) -> i32 {
         eprintln!("{text}");
     }
     exit_code(&result, outcome.as_ref())
+}
+
+/// Whether this run may check for an update in the background: only with the TUI (a terminal,
+/// never `--plain` or a pipe), and never when Tor was asked for, because the check connects
+/// to GitHub directly and would show it the user's own address.
+fn wants_update_notice(command: &Command, has_tui: bool) -> bool {
+    has_tui && !command.tor().is_some_and(TorArgs::requested)
 }
 
 /// 0 on success, 130 when cancelled, 1 for any other failure. The TUI's view only matters when
@@ -823,6 +826,18 @@ mod tests {
         let cli = parse(&["send", "--tor", "--tor-control-port="]);
         assert!(cli.command.tor().unwrap().mode().is_err());
         assert!(cli.command.tor().unwrap().requested());
+    }
+
+    #[test]
+    fn the_update_check_never_runs_with_any_tor_option() {
+        let wanted = |args: &[&str]| wants_update_notice(&parse(args).command, true);
+        assert!(wanted(&["send", "x"]) && wanted(&["receive"]));
+        assert!(!wants_update_notice(&parse(&["send", "x"]).command, false));
+        for command in ["send", "receive"] {
+            for option in ["--tor", "--launch-tor", "--tor-control-port=nonsense"] {
+                assert!(!wanted(&[command, option]), "{command} {option}");
+            }
+        }
     }
 
     #[test]

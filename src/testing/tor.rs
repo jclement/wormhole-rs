@@ -321,7 +321,21 @@ fn info_replies(socks: &Endpoint) -> impl Fn(&str) -> String + Clone + Send + 's
         #[cfg(unix)]
         Endpoint::Unix(path) => format!("unix:{}", path.display()),
     };
+    // Halfway the first time it is asked, then ready.
+    let asked = Arc::new(Mutex::new(false));
     move |command| match command {
+        "GETINFO status/bootstrap-phase" => {
+            let ready = std::mem::replace(&mut *lock(&asked), true);
+            let (percent, summary) = if ready {
+                (100, "Done")
+            } else {
+                (45, "Halfway")
+            };
+            format!(
+                "250-status/bootstrap-phase=NOTICE BOOTSTRAP PROGRESS={percent} TAG=x \
+                 SUMMARY=\"{summary}\"\r\n250 OK\r\n"
+            )
+        }
         "GETINFO net/listeners/socks" => {
             format!("250-net/listeners/socks=\"{listener}\"\r\n250 OK\r\n")
         }
